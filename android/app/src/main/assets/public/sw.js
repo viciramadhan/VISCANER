@@ -87,7 +87,7 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
     "revision": "0a8827d0900293364cd1eeb147fec8de"
   }, {
     "url": "index.html",
-    "revision": "c7691b9b599280c7765b4259e4ebf14b"
+    "revision": "d4b7be60873aaf67906ae7a8ad6f41e7"
   }, {
     "url": "icon.svg",
     "revision": "6ab442e24dac02d70283ad48d8efc8c7"
@@ -98,31 +98,31 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
     "url": "assets/workbox-window.prod.es5-Bd17z0YL.js",
     "revision": null
   }, {
-    "url": "assets/web-HsrQma_U.js",
+    "url": "assets/web-fQz0N4_i.js",
     "revision": null
   }, {
-    "url": "assets/web-DqrVPzkM.js",
+    "url": "assets/web-_LlK8Dmk.js",
     "revision": null
   }, {
-    "url": "assets/web-CkHGBYrl.js",
+    "url": "assets/web-UfcND7xx.js",
     "revision": null
   }, {
-    "url": "assets/web-29DcqinJ.js",
+    "url": "assets/web-Cjstqywa.js",
     "revision": null
   }, {
     "url": "assets/purify.es-B_dfWLHp.js",
     "revision": null
   }, {
-    "url": "assets/index.es-DQ728lyf.js",
+    "url": "assets/index.es-DbzcJ4jO.js",
     "revision": null
   }, {
     "url": "assets/index-y4krDk-p.css",
     "revision": null
   }, {
-    "url": "assets/index-CZHcHIPG.js",
+    "url": "assets/index-DmL9T9sc.js",
     "revision": null
   }, {
-    "url": "assets/html2canvas-r2ZaqaKB.js",
+    "url": "assets/html2canvas-BdLhw8ws.js",
     "revision": null
   }, {
     "url": "assets/aistudio/image_a791ec20.png",

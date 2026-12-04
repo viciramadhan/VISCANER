@@ -12,7 +12,7 @@ on:
         required: false
         default: ''
       bundle_offline_opencv:
-        description: 'Bundle OpenCV.js locally inside APK assets for 100% offline OpenCV (adds ~3 MB compressed)'
+        description: 'Bundle OpenCV.js locally inside APK assets for offline OpenCV (adds ~3 MB compressed)'
         type: boolean
         required: false
         default: true
@@ -26,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22 (for Capacitor CLI & tooling compatibility)
+      - name: Set up Node.js 22 (for Capacitor CLI compatibility)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -69,15 +69,19 @@ jobs:
             ${{ runner.os }}-gradle-
 
       - name: Install dependencies (Bun frozen lockfile)
+        id: install
         run: bun install --frozen-lockfile
 
       - name: TypeScript typecheck
+        id: lint
         run: bun run lint
 
       - name: Unit tests
+        id: test
         run: bun run test
 
       - name: Bundle local OpenCV.js for offline APK (optional with Canvas-CV fallback)
+        id: opencv
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_offline_opencv != false }}
         run: |
           mkdir -p public/vendor
@@ -85,27 +89,33 @@ jobs:
             "https://docs.opencv.org/4.10.0/opencv.js" \
             -o public/vendor/opencv.js; then
             ls -lh public/vendor/opencv.js
+            echo "bundled=true" >> "$GITHUB_OUTPUT"
           else
             rm -f public/vendor/opencv.js
+            echo "bundled=false" >> "$GITHUB_OUTPUT"
             echo "::warning::Failed to download OpenCV.js; APK will use built-in offline Canvas-CV fallback."
           fi
 
       - name: Build production web assets
+        id: build
         env:
           VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
         run: bun run build
 
       - name: Sync Capacitor Android project
+        id: sync
         run: bunx cap sync android
 
       - name: Grant Gradle Wrapper execute permission
         run: chmod +x android/gradlew
 
       - name: Build Debug APK (Gradle assembleDebug)
+        id: gradle_debug
         working-directory: android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
       - name: Verify & Collect Debug APK artifact
+        id: verify_apk
         run: |
           set -euo pipefail
           mkdir -p release-artifacts
@@ -125,15 +135,29 @@ jobs:
             exit 1
           fi
 
-          # Verify APK archive integrity (valid ZIP structure with AndroidManifest.xml & classes.dex)
+          # 1. Verify valid ZIP/APK archive
           unzip -t "$SOURCE_APK" > /dev/null
+
+          # 2. Verify required Android & Capacitor web assets exist inside APK
           unzip -l "$SOURCE_APK" | grep -q "AndroidManifest.xml"
           unzip -l "$SOURCE_APK" | grep -q "assets/public/index.html"
+          unzip -l "$SOURCE_APK" | grep -q "assets/capacitor.config.json"
+
+          # 3. Verify Package ID using Android SDK aapt2
+          AAPT2="${ANDROID_HOME}/build-tools/35.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$SOURCE_APK")
+            echo "$BADGING" | head -n 5
+            echo "$BADGING" | grep -q "package: name='com.aidocumentscanner.app'"
+          fi
 
           cp "$SOURCE_APK" release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          APK_SIZE=$(du -h release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk | cut -f1)
+          echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
           ls -lh release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
 
       - name: Upload Debug APK Artifact
+        id: upload_debug
         uses: actions/upload-artifact@v4
         with:
           name: AI_DOCUMENT_SCANNER_V1.0_DEBUG
@@ -156,6 +180,7 @@ jobs:
           fi
 
       - name: Build Signed Release APK & AAB
+        id: gradle_release
         if: steps.signing.outputs.signed == 'true'
         working-directory: android
         env:
@@ -191,6 +216,7 @@ jobs:
           ls -lh release-artifacts/
 
       - name: Upload Signed Release APK Artifact
+        id: upload_release
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -205,3 +231,46 @@ jobs:
           name: AI_DOCUMENT_SCANNER_V1.0_AAB
           path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
           if-no-files-found: error
+
+      - name: Generate PASS / FAIL Build Report
+        if: always()
+        env:
+          ST_INSTALL: ${{ steps.install.outcome }}
+          ST_LINT: ${{ steps.lint.outcome }}
+          ST_TEST: ${{ steps.test.outcome }}
+          ST_OPENCV: ${{ steps.opencv.outputs.bundled || 'false' }}
+          ST_BUILD: ${{ steps.build.outcome }}
+          ST_SYNC: ${{ steps.sync.outcome }}
+          ST_GRADLE_DEBUG: ${{ steps.gradle_debug.outcome }}
+          ST_VERIFY_APK: ${{ steps.verify_apk.outcome }}
+          ST_UPLOAD_DEBUG: ${{ steps.upload_debug.outcome }}
+          ST_RELEASE: ${{ steps.upload_release.outcome }}
+          APK_SIZE: ${{ steps.verify_apk.outputs.apk_size || 'N/A' }}
+        run: |
+          fmt() {
+            case "$1" in
+              success) echo "PASS" ;;
+              failure) echo "FAIL" ;;
+              cancelled) echo "CANCELLED" ;;
+              *) echo "SKIPPED" ;;
+            esac
+          }
+
+          {
+            echo "## VISCANER — Android Build Report"
+            echo ""
+            echo "| Stage | Status |"
+            echo "| :--- | :---: |"
+            echo "| 1. Dependency Installation (\`bun install --frozen-lockfile\`) | **$(fmt "$ST_INSTALL")** |"
+            echo "| 2. TypeScript Lint (\`bun run lint\`) | **$(fmt "$ST_LINT")** |"
+            echo "| 3. Unit Tests (\`bun run test\`) | **$(fmt "$ST_TEST")** |"
+            echo "| 4. Vite Production Build (\`bun run build\`) | **$(fmt "$ST_BUILD")** |"
+            echo "| 5. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
+            echo "| 6. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
+            echo "| 7. APK Integrity & Package ID Check (\`com.aidocumentscanner.app\`) | **$(fmt "$ST_VERIFY_APK")** |"
+            echo "| 8. Debug APK Artifact Upload (\`AI_DOCUMENT_SCANNER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
+            echo "| 9. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
+            echo ""
+            echo "- **Debug APK Size**: \`${APK_SIZE}\`"
+            echo "- **Offline OpenCV.js Bundled in APK**: \`${ST_OPENCV}\` (Canvas-CV fallback always active offline)"
+          } >> "$GITHUB_STEP_SUMMARY"

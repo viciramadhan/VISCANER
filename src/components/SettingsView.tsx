@@ -23,6 +23,7 @@ import { isCameraSupported } from '../services/cameraService';
 import { dbService } from '../services/dbService';
 import { getRuntimePlatformLabel, isNativePlatform } from '../services/nativeBridge';
 import {
+  getOpenCVSource,
   getOpenCVStatus,
   loadOpenCV,
   subscribeOpenCVStatus,
@@ -253,12 +254,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       c.width = 0;
       c.height = 0;
       const cv = getOpenCVStatus();
+      const cvSource = getOpenCVSource();
+      const cvSourceText =
+        cvSource === 'local'
+          ? 'OpenCV lokal (/vendor/opencv.js — siap offline)'
+          : cvSource === 'cdn'
+            ? 'OpenCV via CDN (memerlukan internet saat muat awal; Canvas-CV fallback siap offline)'
+            : 'Canvas-CV lokal bawaan (aktif offline tanpa OpenCV CDN)';
       results.push({
         id: 'vision',
         label: 'Canvas 2D & Computer Vision Engine',
         status: canvasOk ? 'PASS' : 'FAIL',
         detail: canvasOk
-          ? `Canvas 2D aktif · OpenCV status: ${cv} (fallback lokal siap offline).`
+          ? `Canvas 2D aktif · Status OpenCV: ${cv} · Sumber: ${cvSourceText}.`
           : 'Canvas 2D context tidak tersedia.',
       });
     } catch {
