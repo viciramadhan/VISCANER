@@ -136,28 +136,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     nearQuotaLimit: boolean;
   } | null>(null);
 
+  const mountedRef = useRef(true);
+
   const refreshStats = async () => {
-    const [s, meta] = await Promise.all([
-      dbService.getStorageStats(),
-      dbService.getBackupMetadata(),
-    ]);
-    setStats(s);
-    setBackupMeta(meta);
+    try {
+      const [s, meta] = await Promise.all([
+        dbService.getStorageStats(),
+        dbService.getBackupMetadata(),
+      ]);
+      if (!mountedRef.current) return;
+      setStats(s);
+      setBackupMeta(meta);
+    } catch {
+      // Ignore transient storage stat read errors
+    }
   };
 
   const refreshServiceStatus = async () => {
     setCheckingService(true);
     try {
       const result = await checkAiOcrServiceStatus();
-      setServiceStatus(result);
+      if (mountedRef.current) {
+        setServiceStatus(result);
+      }
     } finally {
-      setCheckingService(false);
+      if (mountedRef.current) {
+        setCheckingService(false);
+      }
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshStats();
     void refreshServiceStatus();
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const handleLanguageChange = async (nextLang: AppLanguage) => {

@@ -166,11 +166,18 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     }
   };
 
-  const handleOcrToWord = () => {
+  const handleOcrToWord = async () => {
     const withOcr = activeDocuments.find((d) => d.ocrText.trim().length > 0);
     if (withOcr) {
-      exportTextAsWordDoc(withOcr.ocrText, withOcr.name, `${withOcr.name}_Word`);
-      onToast(`Dokumen Word (.doc) dari "${withOcr.name}" diunduh.`, 'success');
+      try {
+        await exportTextAsWordDoc(withOcr.ocrText, withOcr.name, `${withOcr.name}_Word`);
+        onToast(`Dokumen Word (.doc) dari "${withOcr.name}" disimpan.`, 'success');
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : 'Gagal menyimpan file Word (.doc).',
+          'error'
+        );
+      }
       return;
     }
     const target = activeDocuments.find((d) => d.pages.length > 0);
@@ -197,12 +204,18 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   };
 
   // --- PDF Tool Operations ---
+  const MAX_PDF_TOOL_BYTES = 50 * 1024 * 1024; // 50 MB safety cap for mobile WebView memory
+
   const handleAddMergeFiles = async (files: FileList) => {
     setPdfBusy(true);
     try {
       const added: QueuedPdfFile[] = [];
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
+        if (f.size > MAX_PDF_TOOL_BYTES) {
+          onToast(`"${f.name}" dilewati: ukuran melebihi batas 50 MB.`, 'error');
+          continue;
+        }
         const bytes = new Uint8Array(await f.arrayBuffer());
         const validation = await validatePdfBytes(bytes);
         if (!validation.valid) {
@@ -267,7 +280,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       if (!check.valid) throw new Error(check.error || 'Validasi PDF gabungan gagal.');
 
       const fileName = sanitizeFileName(mergeOutputName || 'VISCANER_Gabungan', 'pdf');
-      triggerBlobDownload(
+      await triggerBlobDownload(
         new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
         fileName
       );
@@ -283,6 +296,10 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   };
 
   const handleLoadSinglePdf = async (file: File) => {
+    if (file.size > MAX_PDF_TOOL_BYTES) {
+      onToast('Ukuran file PDF melebihi batas aman 50 MB.', 'error');
+      return;
+    }
     setPdfBusy(true);
     setOptimizeResult(null);
     try {
@@ -319,7 +336,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       const { bytes, pageCount } = await extractPdfPages(activePdf.bytes, indices);
       const base = activePdf.name.replace(/\.pdf$/i, '');
       const outName = sanitizeFileName(`${base}_hal_${splitRange.replace(/\s+/g, '')}`, 'pdf');
-      triggerBlobDownload(
+      await triggerBlobDownload(
         new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
         outName
       );
@@ -344,7 +361,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       const { bytes } = await rotatePdfBytes(activePdf.bytes, rotateAngle, targetIndices);
       const base = activePdf.name.replace(/\.pdf$/i, '');
       const outName = sanitizeFileName(`${base}_rot${rotateAngle}`, 'pdf');
-      triggerBlobDownload(
+      await triggerBlobDownload(
         new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
         outName
       );
@@ -364,7 +381,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       setOptimizeResult({ originalSize, optimizedSize: bytes.byteLength, pageCount });
       const base = activePdf.name.replace(/\.pdf$/i, '');
       const outName = sanitizeFileName(`${base}_compressed`, 'pdf');
-      triggerBlobDownload(
+      await triggerBlobDownload(
         new Blob([bytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
         outName
       );
@@ -408,7 +425,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
 
       const base = file.name.replace(/\.[^.]+$/, '');
       const outName = sanitizeFileName(`${base}_kompres`, 'jpg');
-      triggerBlobDownload(blob, outName);
+      await triggerBlobDownload(blob, outName);
       setCompressSummary({
         fileName: outName,
         originalSize: file.size,

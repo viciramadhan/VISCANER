@@ -372,6 +372,249 @@ function detectWithOpenCV(
   }
 }
 
+function cross2D(o: Point2D, a: Point2D, b: Point2D): number {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+/**
+ * Andrew's monotone chain 2D convex hull in O(n log n).
+ */
+function computeConvexHull(points: Point2D[]): Point2D[] {
+  if (points.length <= 3) return points;
+  const sorted = [...points].sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+  const lower: Point2D[] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross2D(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Point2D[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross2D(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/**
+ * Reduces a convex hull polygon down to 4 vertices by iteratively dropping
+ * the vertex whose removal causes the smallest triangular area loss.
+ */
+function simplifyHullToQuad(hull: Point2D[]): Point2D[] | null {
+  if (hull.length < 4) return null;
+  const poly = [...hull];
+  while (poly.length > 4) {
+    let minLoss = Infinity;
+    let removeIdx = 0;
+    const n = poly.length;
+    for (let i = 0; i < n; i++) {
+      const prev = poly[(i + n - 1) % n];
+      const curr = poly[i];
+      const next = poly[(i + 1) % n];
+      const triArea = Math.abs(cross2D(prev, curr, next)) * 0.5;
+      if (triArea < minLoss) {
+        minLoss = triArea;
+        removeIdx = i;
+      }
+    }
+    poly.splice(removeIdx, 1);
+  }
+  return poly;
+}
+
+function computeOtsuThreshold(values: Uint8Array): number {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < values.length; i++) {
+    hist[values[i]]++;
+  }
+  const total = values.length;
+  let sumTotal = 0;
+  for (let i = 0; i < 256; i++) sumTotal += i * hist[i];
+
+  let sumBg = 0;
+  let weightBg = 0;
+  let maxBetween = -1;
+  let bestThresh = 140;
+
+  for (let t = 0; t < 256; t++) {
+    weightBg += hist[t];
+    if (weightBg === 0) continue;
+    const weightFg = total - weightBg;
+    if (weightFg === 0) break;
+
+    sumBg += t * hist[t];
+    const meanBg = sumBg / weightBg;
+    const meanFg = (sumTotal - sumBg) / weightFg;
+    const diff = meanBg - meanFg;
+    const between = weightBg * weightFg * diff * diff;
+    if (between > maxBetween) {
+      maxBetween = between;
+      bestThresh = t;
+    }
+  }
+  return bestThresh;
+}
+
+/**
+ * Evaluates a candidate binary paper mask by finding contiguous regions via BFS,
+ * computing each region's convex hull -> 4-corner quad, and verifying fill ratio
+ * and interior-vs-exterior luminance contrast.
+ */
+function findBestDocumentQuadFromMask(
+  mask: Uint8Array,
+  gray: Uint8Array,
+  chromaBuf: Uint8Array,
+  w: number,
+  h: number
+): { corners: CornerPoints; score: number; area: number } | null {
+  const totalPixels = w * h;
+  const visited = new Uint8Array(totalPixels);
+  const queue = new Int32Array(totalPixels);
+
+  let best: { corners: CornerPoints; score: number; area: number } | null = null;
+
+  for (let start = 0; start < totalPixels; start++) {
+    if (!mask[start] || visited[start]) continue;
+
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+
+    let count = 0;
+    let lumSum = 0;
+    let chromaSum = 0;
+    let touchTop = false;
+    let touchBottom = false;
+    let touchLeft = false;
+    let touchRight = false;
+    const boundaryPts: Point2D[] = [];
+
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % w;
+      const y = (idx - x) / w;
+      count++;
+      lumSum += gray[idx];
+      chromaSum += chromaBuf[idx];
+
+      if (x <= 1) touchLeft = true;
+      if (x >= w - 2) touchRight = true;
+      if (y <= 1) touchTop = true;
+      if (y >= h - 2) touchBottom = true;
+
+      let isBoundary = x === 0 || y === 0 || x === w - 1 || y === h - 1;
+
+      if (x > 0) {
+        const nIdx = idx - 1;
+        if (mask[nIdx]) {
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
+          }
+        } else {
+          isBoundary = true;
+        }
+      }
+      if (x < w - 1) {
+        const nIdx = idx + 1;
+        if (mask[nIdx]) {
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
+          }
+        } else {
+          isBoundary = true;
+        }
+      }
+      if (y > 0) {
+        const nIdx = idx - w;
+        if (mask[nIdx]) {
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
+          }
+        } else {
+          isBoundary = true;
+        }
+      }
+      if (y < h - 1) {
+        const nIdx = idx + w;
+        if (mask[nIdx]) {
+          if (!visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue[tail++] = nIdx;
+          }
+        } else {
+          isBoundary = true;
+        }
+      }
+
+      if (isBoundary) {
+        boundaryPts.push({ x: x / w, y: y / h });
+      }
+    }
+
+    const compAreaRatio = count / totalPixels;
+    if (compAreaRatio < 0.09 || compAreaRatio > 0.92) continue;
+    // Reject background regions that touch all 4 outer borders of the photo
+    if (touchTop && touchBottom && touchLeft && touchRight && compAreaRatio > 0.72) continue;
+    if (boundaryPts.length < 16) continue;
+
+    const hull = computeConvexHull(boundaryPts);
+    const quadPts = simplifyHullToQuad(hull);
+    if (!quadPts) continue;
+
+    const ordered = orderCorners(quadPts);
+    const check = isConvincingDocumentQuad(ordered);
+    if (!check.valid) continue;
+
+    // A genuine sheet of paper fills most of its 4-corner bounding quad
+    const fillRatio = compAreaRatio / Math.max(0.001, check.area);
+    if (fillRatio < 0.62 || fillRatio > 1.08) continue;
+
+    // Verify interior is genuinely paper-like: bright enough, low color saturation, and brighter than background
+    const meanInside = lumSum / count;
+    const meanChroma = chromaSum / count;
+    if (meanInside < 120 || meanChroma > 58) continue;
+
+    let outsideSum = 0;
+    let outsideCount = 0;
+    const step = Math.max(2, Math.floor(Math.min(w, h) / 48));
+    for (let y = 0; y < h; y += step) {
+      for (let x = 0; x < w; x += step) {
+        const idx = y * w + x;
+        if (!mask[idx]) {
+          outsideSum += gray[idx];
+          outsideCount++;
+        }
+      }
+    }
+    const meanOutside = outsideCount > 0 ? outsideSum / outsideCount : meanInside;
+    const contrastDelta = meanInside - meanOutside;
+    if (contrastDelta < 20) continue;
+
+    const contrastScore = Math.min(1, contrastDelta / 65);
+    const fillScore = Math.min(1, fillRatio);
+    const combinedScore = Math.min(
+      0.99,
+      check.score * 0.45 + fillScore * 0.35 + contrastScore * 0.2
+    );
+
+    if (!best || combinedScore > best.score) {
+      best = { corners: ordered, score: combinedScore, area: check.area };
+    }
+  }
+
+  return best;
+}
+
 function detectWithCanvasCV(
   workCanvas: HTMLCanvasElement,
   metrics: { meanLuminance: number; blurScore: number }
@@ -391,45 +634,97 @@ function detectWithCanvasCV(
     };
   }
 
-  const w = workCanvas.width;
-  const h = workCanvas.height;
-  const data = ctx.getImageData(0, 0, w, h).data;
+  // Work on a compact grid (~220px max side) so morphological smoothing & BFS run in <8ms
+  const segScale = Math.min(1, 220 / Math.max(workCanvas.width, workCanvas.height));
+  const w = Math.max(32, Math.round(workCanvas.width * segScale));
+  const h = Math.max(32, Math.round(workCanvas.height * segScale));
 
-  const gray = new Float32Array(w * h);
-  let meanLum = 0;
+  const segCanvas = document.createElement('canvas');
+  segCanvas.width = w;
+  segCanvas.height = h;
+  const segCtx = segCanvas.getContext('2d', { willReadFrequently: true });
+  if (!segCtx) {
+    return {
+      detected: false,
+      corners: null,
+      confidence: 0,
+      areaRatio: 0,
+      meanLuminance: metrics.meanLuminance,
+      blurScore: metrics.blurScore,
+      guidance: 'SEARCHING',
+      engine: 'canvas-cv',
+      message: 'Canvas 2D tidak tersedia.',
+    };
+  }
+  segCtx.drawImage(workCanvas, 0, 0, w, h);
+  const data = segCtx.getImageData(0, 0, w, h).data;
+  segCanvas.width = 0;
+  segCanvas.height = 0;
+
+  return detectDocumentCornersFromRgba(data, w, h, metrics);
+}
+
+/**
+ * Pure RGBA pixel-buffer paper segmentation engine (Otsu + adaptive threshold +
+ * morphological closing + 4-connected BFS + convex hull -> 4-corner quad).
+ * Directly callable in unit tests without DOM canvas dependencies.
+ */
+export function detectDocumentCornersFromRgba(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  metrics: { meanLuminance: number; blurScore: number } = { meanLuminance: 140, blurScore: 100 }
+): DocumentDetectionResult {
+  // Compute paper-likeness channel: high luminance & low color saturation (strongly suppresses colored toys & wooden desks)
+  const rawScore = new Uint8Array(w * h);
+  const gray = new Uint8Array(w * h);
+  const chromaBuf = new Uint8Array(w * h);
+  let sumScore = 0;
   for (let i = 0; i < w * h; i++) {
     const idx = i * 4;
-    const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-    gray[i] = lum;
-    meanLum += lum;
+    const r = data[idx];
+    const g = data[idx + 1];
+    const b = data[idx + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const chroma = maxC - minC;
+    const paperScore = Math.max(0, Math.min(255, Math.round(lum - chroma * 0.85)));
+    gray[i] = Math.round(lum);
+    chromaBuf[i] = chroma;
+    rawScore[i] = paperScore;
+    sumScore += paperScore;
   }
-  meanLum /= w * h;
 
-  const grad = new Float32Array(w * h);
-  let maxGrad = 0;
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const gx =
-        -gray[(y - 1) * w + (x - 1)] +
-        gray[(y - 1) * w + (x + 1)] -
-        2 * gray[y * w + (x - 1)] +
-        2 * gray[y * w + (x + 1)] -
-        gray[(y + 1) * w + (x - 1)] +
-        gray[(y + 1) * w + (x + 1)];
-      const gy =
-        -gray[(y - 1) * w + (x - 1)] -
-        2 * gray[(y - 1) * w + x] -
-        gray[(y - 1) * w + (x + 1)] +
-        gray[(y + 1) * w + (x - 1)] +
-        2 * gray[(y + 1) * w + x] +
-        gray[(y + 1) * w + (x + 1)];
-      const mag = Math.hypot(gx, gy);
-      grad[y * w + x] = mag;
-      if (mag > maxGrad) maxGrad = mag;
+  // 3x3 box blur to eliminate handwriting strokes, spiral rings, and desk grain
+  const smooth = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      let cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          acc += rawScore[ny * w + nx];
+          cnt++;
+        }
+      }
+      smooth[y * w + x] = Math.round(acc / cnt);
     }
   }
 
-  if (maxGrad < 35) {
+  const meanScore = sumScore / (w * h);
+  let varAcc = 0;
+  for (let i = 0; i < smooth.length; i++) {
+    const d = smooth[i] - meanScore;
+    varAcc += d * d;
+  }
+  const stdScore = Math.sqrt(varAcc / smooth.length);
+
+  if (stdScore < 12) {
     const derived = deriveGuidanceStatus({
       detected: false,
       areaRatio: 0,
@@ -445,54 +740,66 @@ function detectWithCanvasCV(
       blurScore: metrics.blurScore,
       guidance: derived.guidance,
       engine: 'canvas-cv',
-      message: 'Kontras tepi dokumen terlalu rendah. Atur sudut secara manual.',
+      message: 'Kontras kertas dan latar belakang terlalu rendah. Sesuaikan sudut secara manual.',
     };
   }
 
-  const edgeThreshold = Math.max(45, maxGrad * 0.24);
-  const marginX = Math.max(4, Math.floor(w * 0.02));
-  const marginY = Math.max(4, Math.floor(h * 0.02));
+  const otsu = computeOtsuThreshold(smooth);
+  // Try Otsu plus slightly higher thresholds (handles white paper on medium-grey desks cleanly)
+  const candidateThresholds = Array.from(
+    new Set([
+      otsu,
+      Math.min(242, Math.round(otsu + stdScore * 0.35)),
+      Math.min(242, Math.round(meanScore + stdScore * 0.45)),
+    ])
+  );
 
-  let minSum = Infinity,
-    maxSum = -Infinity,
-    minDiff = Infinity,
-    maxDiff = -Infinity;
-  let tl: Point2D | null = null;
-  let br: Point2D | null = null;
-  let tr: Point2D | null = null;
-  let bl: Point2D | null = null;
-  let strongEdgeCount = 0;
+  let best: { corners: CornerPoints; score: number; area: number } | null = null;
+  const mask = new Uint8Array(w * h);
+  const closedMask = new Uint8Array(w * h);
 
-  for (let y = marginY; y < h - marginY; y++) {
-    for (let x = marginX; x < w - marginX; x++) {
-      const g = grad[y * w + x];
-      if (g < edgeThreshold) continue;
-      const lum = gray[y * w + x];
-      if (lum < meanLum * 0.65) continue;
+  for (const thresh of candidateThresholds) {
+    for (let i = 0; i < smooth.length; i++) {
+      mask[i] = smooth[i] >= thresh ? 1 : 0;
+    }
 
-      strongEdgeCount++;
-      const sum = x + y;
-      const diff = y - x;
-      if (sum < minSum) {
-        minSum = sum;
-        tl = { x: x / w, y: y / h };
+    // Morphological 3x3 closing (dilate then erode) bridges dark handwriting near paper edges
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        closedMask[i] =
+          mask[i] ||
+          mask[i - 1] ||
+          mask[i + 1] ||
+          mask[i - w] ||
+          mask[i + w]
+            ? 1
+            : 0;
       }
-      if (sum > maxSum) {
-        maxSum = sum;
-        br = { x: x / w, y: y / h };
+    }
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        mask[i] =
+          closedMask[i] &&
+          closedMask[i - 1] &&
+          closedMask[i + 1] &&
+          closedMask[i - w] &&
+          closedMask[i + w]
+            ? 1
+            : 0;
       }
-      if (diff < minDiff) {
-        minDiff = diff;
-        tr = { x: x / w, y: y / h };
-      }
-      if (diff > maxDiff) {
-        maxDiff = diff;
-        bl = { x: x / w, y: y / h };
-      }
+    }
+
+    const found = findBestDocumentQuadFromMask(mask, gray, chromaBuf, w, h);
+    if (found && (!best || found.score > best.score)) {
+      best = found;
     }
   }
 
-  if (!tl || !tr || !br || !bl || strongEdgeCount < 80) {
+  if (!best || best.score < 0.56) {
     const derived = deriveGuidanceStatus({
       detected: false,
       areaRatio: 0,
@@ -512,34 +819,18 @@ function detectWithCanvasCV(
     };
   }
 
-  const ordered = orderCorners([tl, tr, br, bl]);
-  const check = isConvincingDocumentQuad(ordered);
   const derived = deriveGuidanceStatus({
-    detected: check.valid,
-    areaRatio: check.area,
+    detected: true,
+    areaRatio: best.area,
     meanLuminance: metrics.meanLuminance,
     blurScore: metrics.blurScore,
   });
 
-  if (!check.valid) {
-    return {
-      detected: false,
-      corners: null,
-      confidence: 0,
-      areaRatio: check.area,
-      meanLuminance: metrics.meanLuminance,
-      blurScore: metrics.blurScore,
-      guidance: derived.guidance,
-      engine: 'canvas-cv',
-      message: 'Tidak ditemukan bidang kertas yang meyakinkan. Sesuaikan sudut manual.',
-    };
-  }
-
   return {
     detected: true,
-    corners: ordered,
-    confidence: check.score,
-    areaRatio: check.area,
+    corners: best.corners,
+    confidence: best.score,
+    areaRatio: best.area,
     meanLuminance: metrics.meanLuminance,
     blurScore: metrics.blurScore,
     guidance: derived.guidance,

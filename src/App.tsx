@@ -19,6 +19,7 @@ import {
   DEFAULT_USER_PROFILE,
   generateDefaultDocName,
   generateId,
+  resolveSuggestedDocumentName,
 } from './services/dbService';
 import {
   inspectUploadedPdfFile,
@@ -72,6 +73,7 @@ export default function App() {
   } | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCompleteOnboarding = useCallback(() => {
@@ -106,10 +108,14 @@ export default function App() {
 
   const showToast = useCallback(
     (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       const id = Date.now();
       setToast({ id, message, tone });
-      window.setTimeout(() => {
+      toastTimerRef.current = window.setTimeout(() => {
         setToast((curr) => (curr?.id === id ? null : curr));
+        toastTimerRef.current = null;
       }, 3800);
     },
     []
@@ -250,6 +256,9 @@ export default function App() {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
   }, [handleCompleteOnboarding, loadInitialData, showToast]);
 
@@ -292,8 +301,11 @@ export default function App() {
       for (let i = 0; i < files.length; i++) {
         try {
           const result = await processUploadedImageFile(files[i]);
-          if (i === 0 && result.originalFileName && !targetDocumentId) {
-            suggestedName = result.originalFileName;
+          if (i === 0 && !targetDocumentId) {
+            suggestedName = resolveSuggestedDocumentName(
+              result.originalFileName,
+              profile.fileNamePrefix
+            );
           }
           drafts.push({
             id: generateId('page'),
@@ -318,7 +330,7 @@ export default function App() {
         });
       }
     },
-    [showToast]
+    [profile.fileNamePrefix, showToast]
   );
 
   const handleImportPdf = useCallback(
@@ -533,14 +545,21 @@ export default function App() {
 
   const handleRenameDocument = useCallback(
     async (id: string, newName: string) => {
-      const updated = await trackPersistence(() => dbService.renameDocument(id, newName));
-      if (updated) {
-        setDocuments((prev) =>
-          prev
-            .map((d) => (d.id === id ? updated : d))
-            .sort((a, b) => b.updatedAt - a.updatedAt)
+      try {
+        const updated = await trackPersistence(() => dbService.renameDocument(id, newName));
+        if (updated) {
+          setDocuments((prev) =>
+            prev
+              .map((d) => (d.id === id ? updated : d))
+              .sort((a, b) => b.updatedAt - a.updatedAt)
+          );
+          showToast('Nama dokumen berhasil diubah.', 'success');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal mengubah nama dokumen.',
+          'error'
         );
-        showToast('Nama dokumen berhasil diubah.', 'success');
       }
     },
     [showToast, trackPersistence]
@@ -554,8 +573,11 @@ export default function App() {
           setDocuments((prev) => [copy, ...prev]);
           showToast(`Salinan "${copy.name}" berhasil dibuat.`, 'success');
         }
-      } catch {
-        showToast('Gagal menduplikasi dokumen.', 'error');
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menduplikasi dokumen.',
+          'error'
+        );
       }
     },
     [showToast, trackPersistence]
@@ -563,14 +585,21 @@ export default function App() {
 
   const handleToggleFavorite = useCallback(
     async (doc: ScannedDocument) => {
-      const updated = await trackPersistence(() => dbService.toggleFavorite(doc.id));
-      if (updated) {
-        setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      try {
+        const updated = await trackPersistence(() => dbService.toggleFavorite(doc.id));
+        if (updated) {
+          setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+          showToast(
+            updated.isFavorite
+              ? `"${updated.name}" ditandai sebagai Favorit.`
+              : `"${updated.name}" dihapus dari Favorit.`,
+            'info'
+          );
+        }
+      } catch (err) {
         showToast(
-          updated.isFavorite
-            ? `"${updated.name}" ditandai sebagai Favorit.`
-            : `"${updated.name}" dihapus dari Favorit.`,
-          'info'
+          err instanceof Error ? err.message : 'Gagal memperbarui status favorit.',
+          'error'
         );
       }
     },
@@ -602,25 +631,39 @@ export default function App() {
         setPendingPermanentDeleteDoc(doc);
         return;
       }
-      void trackPersistence(() => dbService.moveToTrash(doc.id)).then((updated) => {
-        if (updated) {
-          setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
-          if (view.kind === 'preview' && view.documentId === doc.id) {
-            setView({ kind: 'tab', tab: 'home' });
+      void trackPersistence(() => dbService.moveToTrash(doc.id))
+        .then((updated) => {
+          if (updated) {
+            setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+            if (view.kind === 'preview' && view.documentId === doc.id) {
+              setView({ kind: 'tab', tab: 'home' });
+            }
+            showToast(`"${doc.name}" dipindahkan ke Sampah.`, 'info');
           }
-          showToast(`"${doc.name}" dipindahkan ke Sampah.`, 'info');
-        }
-      });
+        })
+        .catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'Gagal memindahkan dokumen ke Sampah.',
+            'error'
+          );
+        });
     },
     [showToast, trackPersistence, view]
   );
 
   const handleRestoreDocument = useCallback(
     async (doc: ScannedDocument) => {
-      const restored = await trackPersistence(() => dbService.restoreFromTrash(doc.id));
-      if (restored) {
-        setDocuments((prev) => prev.map((d) => (d.id === restored.id ? restored : d)));
-        showToast(`"${restored.name}" berhasil dipulihkan.`, 'success');
+      try {
+        const restored = await trackPersistence(() => dbService.restoreFromTrash(doc.id));
+        if (restored) {
+          setDocuments((prev) => prev.map((d) => (d.id === restored.id ? restored : d)));
+          showToast(`"${restored.name}" berhasil dipulihkan.`, 'success');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal memulihkan dokumen dari Sampah.',
+          'error'
+        );
       }
     },
     [showToast, trackPersistence]
@@ -630,38 +673,59 @@ export default function App() {
     if (!pendingPermanentDeleteDoc) return;
     const target = pendingPermanentDeleteDoc;
     setPendingPermanentDeleteDoc(null);
-    await trackPersistence(() => dbService.deleteDocumentPermanently(target.id));
-    setDocuments((prev) => prev.filter((d) => d.id !== target.id));
-    if (view.kind === 'preview' && view.documentId === target.id) {
-      setView({ kind: 'tab', tab: 'home' });
+    try {
+      await trackPersistence(() => dbService.deleteDocumentPermanently(target.id));
+      setDocuments((prev) => prev.filter((d) => d.id !== target.id));
+      if (view.kind === 'preview' && view.documentId === target.id) {
+        setView({ kind: 'tab', tab: 'home' });
+      }
+      showToast(`Dokumen "${target.name}" dihapus permanen.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus dokumen secara permanen.',
+        'error'
+      );
     }
-    showToast(`Dokumen "${target.name}" dihapus permanen.`, 'success');
   };
 
   const handleDeleteMultiple = useCallback(
     async (ids: string[], permanent: boolean) => {
-      if (permanent) {
-        await trackPersistence(() => dbService.deleteMultipleDocuments(ids));
-        setDocuments((prev) => prev.filter((d) => !ids.includes(d.id)));
-        showToast(`${ids.length} dokumen dihapus permanen.`, 'success');
-      } else {
-        await trackPersistence(async () => {
-          for (const id of ids) {
-            await dbService.moveToTrash(id);
-          }
-        });
-        const refreshed = await dbService.listDocuments(true);
-        setDocuments(refreshed);
-        showToast(`${ids.length} dokumen dipindahkan ke Sampah.`, 'info');
+      try {
+        if (permanent) {
+          await trackPersistence(() => dbService.deleteMultipleDocuments(ids));
+          setDocuments((prev) => prev.filter((d) => !ids.includes(d.id)));
+          showToast(`${ids.length} dokumen dihapus permanen.`, 'success');
+        } else {
+          await trackPersistence(async () => {
+            for (const id of ids) {
+              await dbService.moveToTrash(id);
+            }
+          });
+          const refreshed = await dbService.listDocuments(true);
+          setDocuments(refreshed);
+          showToast(`${ids.length} dokumen dipindahkan ke Sampah.`, 'info');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menghapus beberapa dokumen.',
+          'error'
+        );
       }
     },
     [showToast, trackPersistence]
   );
 
   const handleEmptyTrash = useCallback(async () => {
-    const count = await trackPersistence(() => dbService.emptyTrash());
-    setDocuments((prev) => prev.filter((d) => !d.isTrashed));
-    showToast(`${count} dokumen di Sampah dihapus permanen.`, 'success');
+    try {
+      const count = await trackPersistence(() => dbService.emptyTrash());
+      setDocuments((prev) => prev.filter((d) => !d.isTrashed));
+      showToast(`${count} dokumen di Sampah dihapus permanen.`, 'success');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal mengosongkan Sampah.',
+        'error'
+      );
+    }
   }, [showToast, trackPersistence]);
 
   const handleCreateFolder = useCallback(
@@ -681,21 +745,35 @@ export default function App() {
 
   const handleDeleteFolder = useCallback(
     async (folderId: string) => {
-      await trackPersistence(() => dbService.deleteFolder(folderId));
-      setFolders((prev) => prev.filter((f) => f.id !== folderId));
-      setDocuments((prev) =>
-        prev.map((d) => (d.folderId === folderId ? { ...d, folderId: null } : d))
-      );
-      showToast('Folder dihapus. Dokumen di dalamnya tetap tersimpan.', 'info');
+      try {
+        await trackPersistence(() => dbService.deleteFolder(folderId));
+        setFolders((prev) => prev.filter((f) => f.id !== folderId));
+        setDocuments((prev) =>
+          prev.map((d) => (d.folderId === folderId ? { ...d, folderId: null } : d))
+        );
+        showToast('Folder dihapus. Dokumen di dalamnya tetap tersimpan.', 'info');
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menghapus folder.',
+          'error'
+        );
+      }
     },
     [showToast, trackPersistence]
   );
 
   const handleClearAllDocuments = useCallback(async () => {
-    await trackPersistence(() => dbService.clearAllDocuments());
-    setDocuments([]);
-    setFolders([]);
-    showToast('Seluruh dokumen dan folder lokal telah dihapus.', 'info');
+    try {
+      await trackPersistence(() => dbService.clearAllDocuments());
+      setDocuments([]);
+      setFolders([]);
+      showToast('Seluruh dokumen dan folder lokal telah dihapus.', 'info');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Gagal menghapus seluruh dokumen lokal.',
+        'error'
+      );
+    }
   }, [showToast, trackPersistence]);
 
   const handleShareDocument = useCallback(

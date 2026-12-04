@@ -139,8 +139,16 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const handleOcrToWordShortcut = () => {
     const docWithOcr = activeDocuments.find((d) => d.ocrText.trim().length > 0);
     if (docWithOcr) {
-      exportTextAsWordDoc(docWithOcr.ocrText, docWithOcr.name, `${docWithOcr.name}_OCR`);
-      onToast(`File Word (.doc) dari "${docWithOcr.name}" berhasil diekspor.`, 'success');
+      void exportTextAsWordDoc(docWithOcr.ocrText, docWithOcr.name, `${docWithOcr.name}_OCR`)
+        .then(() =>
+          onToast(`File Word (.doc) dari "${docWithOcr.name}" berhasil diekspor.`, 'success')
+        )
+        .catch((err) =>
+          onToast(
+            err instanceof Error ? err.message : 'Gagal mengekspor dokumen Word (.doc).',
+            'error'
+          )
+        );
       return;
     }
     const firstImageDoc = activeDocuments.find((d) => d.pages.length > 0);

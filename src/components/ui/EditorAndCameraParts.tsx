@@ -183,7 +183,7 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
 
   return (
     <div
-      className={`relative flex items-center justify-center w-full p-6 select-none ${
+      className={`relative flex items-center justify-center w-full px-5 py-3 sm:p-6 select-none ${
         lockStageTouch ? 'touch-none overflow-hidden' : 'touch-pan-y overflow-visible'
       }`}
       onPointerMove={onPointerMove}
@@ -204,7 +204,7 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
           alt="Pratinjau crop dokumen"
           referrerPolicy="no-referrer"
           draggable={false}
-          className="block max-w-full max-h-[52vh] sm:max-h-[60vh] object-contain rounded-xl bg-white pointer-events-none select-none"
+          className="block max-w-full max-h-[44vh] sm:max-h-[56vh] object-contain rounded-xl bg-white pointer-events-none select-none"
         />
 
         <svg

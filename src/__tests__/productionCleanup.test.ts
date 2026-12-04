@@ -140,4 +140,33 @@ describe('Android Native Camera & Manifest Verification', () => {
     expect(res.status).toBe('error');
     expect(res.message).toMatch(/Android/i);
   });
+
+  it('provides direct OS camera capture fallback for mobile browsers and preview iframes', () => {
+    const root = process.cwd();
+    const cameraSrc = fs.readFileSync(
+      path.join(root, 'src/components/CameraScannerView.tsx'),
+      'utf8'
+    );
+    expect(cameraSrc).toContain('capture="environment"');
+    expect(cameraSrc).toContain('Ambil Foto dengan Kamera HP');
+    expect(cameraSrc).toContain('handleOpenDeviceCamera');
+  });
 });
+
+describe('Mobile Camera File Validation', () => {
+  it('accepts standard JPEG, HEIC, and extensionless Android camera captures while rejecting PDFs', async () => {
+    const { validateImageFile } = await import('../services/cameraService');
+    const jpeg = new File([new Uint8Array([1, 2, 3])], 'IMG_001.jpg', { type: 'image/jpeg' });
+    const heic = new File([new Uint8Array([1, 2, 3])], 'IMG_002.heic', { type: 'image/heic' });
+    const androidIntent = new File([new Uint8Array([1, 2, 3])], '1000012345', { type: '' });
+    const pdf = new File([new Uint8Array([1, 2, 3])], 'doc.pdf', { type: 'application/pdf' });
+    const empty = new File([], 'empty.jpg', { type: 'image/jpeg' });
+
+    expect(validateImageFile(jpeg)).toBeNull();
+    expect(validateImageFile(heic)).toBeNull();
+    expect(validateImageFile(androidIntent)).toBeNull();
+    expect(validateImageFile(pdf)).toMatch(/tidak didukung/i);
+    expect(validateImageFile(empty)).toMatch(/kosong/i);
+  });
+});
+

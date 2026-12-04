@@ -74,12 +74,23 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
   const lastCornersRef = useRef<CornerPoints | null>(null);
   const stableSinceRef = useRef<number | null>(null);
   const lastCaptureAtRef = useRef<number>(0);
   const mountedRef = useRef(true);
   const initRequestIdRef = useRef(0);
   const nativeActionActiveRef = useRef(false);
+  const detectedCornersRef = useRef<CornerPoints | null>(null);
+  const handleLiveCaptureRef = useRef<() => void>(() => {});
+
+  const isInIframe = (() => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
 
   // On Android APK, default to reliable Native Capacitor Camera mode so WebView getUserMedia
   // never traps the user on "MENYALAKAN KAMERA...". Users can switch to Live View anytime.
@@ -100,8 +111,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     'Arahkan kamera ke dokumen di atas permukaan kontras.'
   );
   const [stabilityProgress, setStabilityProgress] = useState(0);
+  const [videoAspect, setVideoAspect] = useState<number>(3 / 4);
   const [initializing, setInitializing] = useState(!nativeAndroid);
-  const [slowInit, setSlowInit] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
@@ -125,17 +136,10 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     async (mode: 'environment' | 'user', resPreset: CaptureResolutionPreset) => {
       const requestId = ++initRequestIdRef.current;
       setInitializing(true);
-      setSlowInit(false);
       setCameraError(null);
       setTorchOn(false);
 
       stopActiveStream();
-
-      const slowTimer = window.setTimeout(() => {
-        if (mountedRef.current && requestId === initRequestIdRef.current) {
-          setSlowInit(true);
-        }
-      }, 2400);
 
       try {
         const { stream, capabilities: caps } = await startCameraStream(mode, resPreset);
@@ -151,6 +155,9 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
         if (videoRef.current) {
           await attachStreamToVideo(videoRef.current, stream);
+          if (videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
+            setVideoAspect(videoRef.current.videoWidth / videoRef.current.videoHeight);
+          }
         }
 
         if (!mountedRef.current || requestId !== initRequestIdRef.current) {
@@ -163,10 +170,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
           setCameraError(formatCameraErrorMessage(err));
         }
       } finally {
-        window.clearTimeout(slowTimer);
         if (mountedRef.current && requestId === initRequestIdRef.current) {
           setInitializing(false);
-          setSlowInit(false);
         }
       }
     },
@@ -189,7 +194,6 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       initRequestIdRef.current += 1;
       stopActiveStream();
       setInitializing(false);
-      setSlowInit(false);
       setCameraError(null);
       return;
     }
@@ -250,7 +254,14 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
   const handleLiveCapture = useCallback(() => {
     const video = videoRef.current;
-    if (!video || video.readyState < 2 || video.videoWidth === 0 || capturing) return;
+    if (capturing) return;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
+      onToast(
+        'Kamera live belum siap menerima gambar. Ketuk tombol Kamera HP atau tunggu sebentar.',
+        'info'
+      );
+      return;
+    }
 
     const now = Date.now();
     if (now - lastCaptureAtRef.current < 450) return;
@@ -262,13 +273,14 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       setShutterFlash(true);
       window.setTimeout(() => setShutterFlash(false), 140);
 
+      const latestCorners = detectedCornersRef.current;
       const newDraft: DraftCapturePage = {
         id: generateId('page'),
         originalImage: frame.dataUrl,
         width: frame.width,
         height: frame.height,
-        settings: detectedCorners
-          ? { corners: detectedCorners, applyPerspective: true }
+        settings: latestCorners
+          ? { corners: latestCorners, applyPerspective: true }
           : undefined,
       };
 
@@ -278,7 +290,9 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     } finally {
       setCapturing(false);
     }
-  }, [appendCapturedDraft, capturing, detectedCorners, onToast, resolution]);
+  }, [appendCapturedDraft, capturing, onToast, resolution]);
+
+  handleLiveCaptureRef.current = handleLiveCapture;
 
   /**
    * Captures a real photo via @capacitor/camera on Android.
@@ -290,7 +304,6 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
     setEngineMode('native');
     setInitializing(false);
-    setSlowInit(false);
     setCameraError(null);
     setNativeError(null);
     setNativeBusy(true);
@@ -337,49 +350,64 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }
   }, [appendCapturedDraft, nativeBusy, onToast, resolution, stopActiveStream]);
 
-  // Live document edge detection loop (runs strictly in live mode)
+  // Live document edge detection loop (runs strictly in live mode; uses refs so interval never resets on corner updates)
   useEffect(() => {
     if (engineMode !== 'live' || initializing || cameraError || nativeBusy) return;
 
+    const autoEnabled = autoCapture || captureMode === 'batch';
+
     const timer = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+      if (!video || video.videoWidth === 0 || video.videoHeight === 0) return;
 
       try {
         const result = detectDocumentCorners(video);
-        setAlignmentMessage(result.message);
 
         if (result.detected && result.corners) {
+          detectedCornersRef.current = result.corners;
           setDetectedCorners(result.corners);
 
           if (result.guidance === 'DOCUMENT DETECTED') {
-            const prev = lastCornersRef.current;
-            if (prev && cornersDistance(prev, result.corners) < 0.032) {
-              if (!stableSinceRef.current) {
-                stableSinceRef.current = Date.now();
-              }
-              const elapsed = Date.now() - stableSinceRef.current;
-              const pct = Math.min(100, Math.round((elapsed / 1200) * 100));
-              setStabilityProgress(pct);
-              setGuidanceStatus(pct >= 65 ? 'READY TO CAPTURE' : 'HOLD STEADY');
-
-              if ((autoCapture || captureMode === 'batch') && elapsed >= 1200) {
-                handleLiveCapture();
-              }
+            if (!autoEnabled) {
+              // Manual mode: never show fake HOLD STEADY auto-capture progress bar
+              stableSinceRef.current = null;
+              setStabilityProgress(0);
+              setGuidanceStatus('READY TO CAPTURE');
+              setAlignmentMessage('Dokumen terdeteksi — ketuk tombol kamera biru untuk memotret.');
+              lastCornersRef.current = result.corners;
             } else {
-              stableSinceRef.current = Date.now();
-              setStabilityProgress(15);
-              setGuidanceStatus('HOLD STEADY');
+              setAlignmentMessage(result.message);
+              const prev = lastCornersRef.current;
+              if (prev && cornersDistance(prev, result.corners) < 0.032) {
+                if (!stableSinceRef.current) {
+                  stableSinceRef.current = Date.now();
+                }
+                const elapsed = Date.now() - stableSinceRef.current;
+                const pct = Math.min(100, Math.round((elapsed / 1200) * 100));
+                setStabilityProgress(pct);
+                setGuidanceStatus(pct >= 65 ? 'READY TO CAPTURE' : 'HOLD STEADY');
+
+                if (elapsed >= 1200) {
+                  handleLiveCaptureRef.current();
+                }
+              } else {
+                stableSinceRef.current = Date.now();
+                setStabilityProgress(15);
+                setGuidanceStatus('HOLD STEADY');
+              }
+              lastCornersRef.current = result.corners;
             }
-            lastCornersRef.current = result.corners;
           } else {
+            setAlignmentMessage(result.message);
             setGuidanceStatus(result.guidance);
             stableSinceRef.current = null;
             setStabilityProgress(0);
             lastCornersRef.current = result.corners;
           }
         } else {
+          detectedCornersRef.current = null;
           setDetectedCorners(null);
+          setAlignmentMessage(result.message);
           setGuidanceStatus(result.guidance);
           lastCornersRef.current = null;
           stableSinceRef.current = null;
@@ -391,7 +419,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }, 320);
 
     return () => window.clearInterval(timer);
-  }, [autoCapture, cameraError, captureMode, engineMode, handleLiveCapture, initializing, nativeBusy]);
+  }, [autoCapture, cameraError, captureMode, engineMode, initializing, nativeBusy]);
 
   const handleToggleTorch = async () => {
     const next = !torchOn;
@@ -477,6 +505,54 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     stopActiveStream,
   ]);
 
+  const handleOpenDeviceCamera = useCallback(() => {
+    if (nativeAndroid) {
+      void handleNativeAndroidCapture();
+      return;
+    }
+    // If live preview is still trying to initialize when the user opts for Device Camera,
+    // cancel the pending live stream attempt so cancelling the OS camera never leaves a spinner.
+    if (initializing) {
+      initRequestIdRef.current += 1;
+      stopActiveStream();
+      setInitializing(false);
+      setCameraError(
+        'Mode Kamera HP aktif. Ketuk tombol di bawah untuk memotret dokumen atau ketuk Coba Lagi untuk pratinjau langsung.'
+      );
+    }
+    cameraCaptureInputRef.current?.click();
+  }, [handleNativeAndroidCapture, initializing, nativeAndroid, stopActiveStream]);
+
+  const handleSystemCameraCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    setCapturing(true);
+    try {
+      const file = files[0];
+      const res = await processUploadedImageFile(file, resolution);
+      if (!mountedRef.current) return;
+
+      const newDraft: DraftCapturePage = {
+        id: generateId('page'),
+        originalImage: res.dataUrl,
+        width: res.width,
+        height: res.height,
+      };
+      appendCapturedDraft(newDraft);
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Gagal membaca foto dari kamera perangkat.',
+        'error'
+      );
+    } finally {
+      e.target.value = '';
+      if (mountedRef.current) {
+        setCapturing(false);
+      }
+    }
+  };
+
   const handleGalleryUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -523,7 +599,6 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       initRequestIdRef.current += 1;
       stopActiveStream();
       setInitializing(false);
-      setSlowInit(false);
     }
     setEngineMode(nextMode);
   };
@@ -543,12 +618,17 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         ? 'text-[#F2B94B]'
         : 'text-[#287FF5]';
 
-  const shutterReady =
-    engineMode === 'native' ? !nativeBusy : !cameraError && !initializing;
+  // Shutter is ALWAYS actionable (except while actively encoding a capture):
+  // - Native mode -> @capacitor/camera
+  // - Active live stream -> instant canvas frame capture
+  // - Live still initializing or unavailable -> launches device camera directly
+  const shutterReady = !capturing && !nativeBusy;
   const handleShutterPress =
     engineMode === 'native'
       ? () => void handleNativeAndroidCapture()
-      : handleLiveCapture;
+      : cameraError || initializing
+        ? handleOpenDeviceCamera
+        : handleLiveCapture;
 
   return (
     <div className="fixed inset-0 z-40 bg-[#172033] flex flex-col">
@@ -558,6 +638,14 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         accept="image/*"
         multiple
         onChange={(e) => void handleGalleryUpload(e)}
+        className="sr-only"
+      />
+      <input
+        ref={cameraCaptureInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={(e) => void handleSystemCameraCapture(e)}
         className="sr-only"
       />
 
@@ -647,6 +735,18 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
           {engineMode === 'live' && (
             <>
+              {!nativeAndroid && (
+                <button
+                  type="button"
+                  onClick={handleOpenDeviceCamera}
+                  className="btn-press inline-flex items-center gap-1 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-2.5 py-1.5 text-xs font-semibold text-[#287FF5] min-h-[38px] whitespace-nowrap"
+                  title="Buka aplikasi kamera bawaan HP"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  Kamera HP
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setAutoCapture((v) => !v)}
@@ -674,7 +774,11 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       </header>
 
       {/* Main Viewfinder / Native Android Camera Stage */}
-      <div className="relative flex-1 bg-[#0E1624] overflow-y-auto flex items-center justify-center p-4">
+      <div
+        className={`relative flex-1 bg-[#0E1624] flex items-center justify-center ${
+          engineMode === 'live' && !cameraError ? 'overflow-hidden p-0' : 'overflow-y-auto p-4'
+        }`}
+      >
         {engineMode === 'native' ? (
           <div className="max-w-md w-full rounded-3xl bg-white border border-[#E8EDF4] p-6 sm:p-7 text-center space-y-4 shadow-xl">
             <div
@@ -763,30 +867,31 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
               Kamera Live Tidak Tersedia
             </h2>
             <p className="text-sm text-[#7A8495] leading-relaxed">{cameraError}</p>
-            <div className="pt-2 flex flex-col gap-2.5">
-              {nativeAndroid && (
-                <button
-                  type="button"
-                  disabled={nativeBusy}
-                  onClick={() => void handleNativeAndroidCapture()}
-                  className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] px-5 py-3 text-sm font-semibold text-white min-h-[48px]"
-                >
-                  <Camera className="w-4 h-4" />
-                  Gunakan Kamera Native Android
-                </button>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {!nativeAndroid && isInIframe && (
+              <p className="text-xs text-[#4F6380] bg-[#F7F9FC] border border-[#E8EDF4] rounded-2xl px-3.5 py-2.5 leading-relaxed">
+                Pratinjau kamera langsung dibatasi di dalam bingkai Preview browser. Gunakan tombol{' '}
+                <span className="font-semibold text-[#172033]">Ambil Foto dengan Kamera HP</span> di
+                bawah atau buka aplikasi di tab baru / APK Android.
+              </p>
+            )}
+            <div className="pt-1 flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={nativeBusy || capturing}
+                onClick={handleOpenDeviceCamera}
+                className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] disabled:opacity-55 px-5 py-3.5 text-sm font-semibold text-white min-h-[48px]"
+              >
+                <Camera className="w-4 h-4" />
+                {nativeAndroid ? 'Gunakan Kamera Native Android' : 'Ambil Foto dengan Kamera HP'}
+              </button>
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => void handleOpenGallery()}
-                  className={`btn-press inline-flex items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-semibold min-h-[46px] ${
-                    nativeAndroid
-                      ? 'border border-[#E8EDF4] bg-[#F7F9FC] text-[#172033] hover:bg-[#EAF3FF]'
-                      : 'bg-[#287FF5] hover:bg-[#1C6FE0] text-white'
-                  }`}
+                  className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] text-[#172033] hover:bg-[#EAF3FF] px-4 py-3 text-sm font-semibold min-h-[46px]"
                 >
-                  <Upload className="w-4 h-4" />
-                  Pilih dari Galeri
+                  <Upload className="w-4 h-4 text-[#287FF5]" />
+                  Galeri
                 </button>
                 <button
                   type="button"
@@ -801,78 +906,94 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
           </div>
         ) : (
           <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              autoPlay
-              onClick={() => capabilities?.hasFocusMode && void handleTapFocus()}
-              className="w-full h-full object-contain"
-            />
-
-            {shutterFlash && (
-              <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
-            )}
-
-            {/* Blue Document Detection Overlay */}
-            <svg
-              viewBox="0 0 100 100"
-              preserveAspectRatio="none"
-              className="pointer-events-none absolute inset-0 w-full h-full"
+            {/* Aspect-matched video + SVG overlay box so blue quad always aligns with the actual video frame */}
+            <div
+              className="relative max-w-full max-h-full w-auto h-full flex items-center justify-center"
+              style={{ aspectRatio: String(videoAspect) }}
             >
-              {!detectedCorners && (
-                <g stroke="rgba(255,255,255,0.55)" strokeWidth="0.45" fill="none">
-                  <path d="M12 20 V12 H20" />
-                  <path d="M80 12 H88 V20" />
-                  <path d="M12 80 V88 H20" />
-                  <path d="M88 80 V88 H80" />
-                </g>
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    setVideoAspect(v.videoWidth / v.videoHeight);
+                  }
+                }}
+                onClick={() => capabilities?.hasFocusMode && void handleTapFocus()}
+                className="w-full h-full object-contain"
+              />
+
+              {shutterFlash && (
+                <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
               )}
 
-              {detectedCorners && (
-                <>
-                  <polygon
-                    points={polygonPoints}
-                    fill={
-                      guidanceStatus === 'READY TO CAPTURE'
-                        ? 'rgba(56, 184, 124, 0.18)'
-                        : 'rgba(40, 127, 245, 0.18)'
-                    }
-                    stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
-                    strokeWidth="0.65"
-                  />
-                  {[
-                    detectedCorners.topLeft,
-                    detectedCorners.topRight,
-                    detectedCorners.bottomRight,
-                    detectedCorners.bottomLeft,
-                  ].map((pt, idx) => (
-                    <circle
-                      key={idx}
-                      cx={pt.x * 100}
-                      cy={pt.y * 100}
-                      r="1.2"
-                      fill="#FFFFFF"
+              {/* Blue Document Detection Overlay aligned strictly to video bounds */}
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 w-full h-full"
+              >
+                {!detectedCorners && (
+                  <g stroke="rgba(255,255,255,0.55)" strokeWidth="0.45" fill="none">
+                    <path d="M12 20 V12 H20" />
+                    <path d="M80 12 H88 V20" />
+                    <path d="M12 80 V88 H20" />
+                    <path d="M88 80 V88 H80" />
+                  </g>
+                )}
+
+                {detectedCorners && (
+                  <>
+                    <polygon
+                      points={polygonPoints}
+                      fill={
+                        guidanceStatus === 'READY TO CAPTURE'
+                          ? 'rgba(56, 184, 124, 0.18)'
+                          : 'rgba(40, 127, 245, 0.18)'
+                      }
                       stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
-                      strokeWidth="0.45"
+                      strokeWidth="0.65"
                     />
-                  ))}
-                </>
-              )}
-            </svg>
+                    {[
+                      detectedCorners.topLeft,
+                      detectedCorners.topRight,
+                      detectedCorners.bottomRight,
+                      detectedCorners.bottomLeft,
+                    ].map((pt, idx) => (
+                      <circle
+                        key={idx}
+                        cx={pt.x * 100}
+                        cy={pt.y * 100}
+                        r="1.3"
+                        fill="#FFFFFF"
+                        stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
+                        strokeWidth="0.45"
+                      />
+                    ))}
+                  </>
+                )}
+              </svg>
+            </div>
 
             {/* Clean White Floating Guidance Card */}
             <div className="absolute top-3 inset-x-3 flex flex-col items-center gap-2 pointer-events-none">
               <div className="rounded-2xl bg-white border border-[#E8EDF4] shadow-soft px-4 py-2 text-center max-w-sm">
                 <p className={`font-mono text-[11px] font-bold tracking-wide ${guidanceColor}`}>
-                  {initializing ? 'MENYALAKAN KAMERA...' : guidanceStatus}
+                  {initializing
+                    ? 'MENYALAKAN KAMERA...'
+                    : guidanceStatus === 'READY TO CAPTURE' && !autoCapture && captureMode !== 'batch'
+                      ? 'SIAP DIPINDAI'
+                      : guidanceStatus}
                 </p>
                 <p className="text-xs text-[#172033] mt-0.5">
                   {initializing
                     ? 'Meminta akses kamera & menyiapkan pratinjau langsung...'
                     : alignmentMessage}
                 </p>
-                {stabilityProgress > 0 && !initializing && (
+                {stabilityProgress > 0 && (autoCapture || captureMode === 'batch') && !initializing && (
                   <div className="mt-1.5 h-1.5 w-full bg-[#EAF3FF] rounded-full overflow-hidden">
                     <div
                       className="h-full bg-[#287FF5] transition-all duration-200"
@@ -882,19 +1003,17 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 )}
               </div>
 
-              {/* Non-blocking escape hatch if live camera takes > 2.4s */}
-              {initializing && slowInit && (
+              {/* Immediate non-blocking device camera & gallery controls while live stream initializes */}
+              {initializing && (
                 <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-2xl bg-white border border-[#E8EDF4] px-3 py-2 shadow-lg">
-                  {nativeAndroid && (
-                    <button
-                      type="button"
-                      onClick={() => void handleNativeAndroidCapture()}
-                      className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-[#287FF5] px-3 py-2 text-xs font-semibold text-white min-h-[38px]"
-                    >
-                      <Camera className="w-3.5 h-3.5" />
-                      Kamera Native
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={handleOpenDeviceCamera}
+                    className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] px-3.5 py-2 text-xs font-semibold text-white min-h-[38px]"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    {nativeAndroid ? 'Kamera Native' : 'Buka Kamera HP'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleOpenGallery()}

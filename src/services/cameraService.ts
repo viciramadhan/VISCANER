@@ -54,8 +54,8 @@ export async function listVideoDevices(): Promise<MediaDeviceInfo[]> {
   }
 }
 
-export const CAMERA_STREAM_TIMEOUT_MS = 8000;
-export const VIDEO_READY_TIMEOUT_MS = 6000;
+export const CAMERA_STREAM_TIMEOUT_MS = 4500;
+export const VIDEO_READY_TIMEOUT_MS = 4000;
 
 export class CameraTimeoutError extends Error {
   constructor(message = 'Kamera tidak merespons dalam batas waktu.') {
@@ -127,6 +127,26 @@ export async function startCameraStream(
     throw new Error(perm.message || 'Izin kamera ditolak oleh pengguna.');
   }
 
+  // Fail immediately if the browser has already explicitly denied camera permission
+  if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+    try {
+      const permStatus = await navigator.permissions.query({
+        name: 'camera' as PermissionName,
+      });
+      if (permStatus.state === 'denied') {
+        throw new DOMException(
+          'Izin akses kamera ditolak oleh browser.',
+          'NotAllowedError'
+        );
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        throw err;
+      }
+      // Some browsers/WebViews do not support querying 'camera' permission
+    }
+  }
+
   const preset = RESOLUTION_PRESETS[resolution] ?? RESOLUTION_PRESETS.hd;
   const attempts: Array<{ constraints: MediaStreamConstraints; timeout: number }> = [
     {
@@ -145,11 +165,11 @@ export async function startCameraStream(
         audio: false,
         video: { facingMode: { ideal: facingMode } },
       },
-      timeout: Math.min(timeoutMs, 6000),
+      timeout: Math.min(timeoutMs, 3500),
     },
     {
       constraints: { audio: false, video: true },
-      timeout: Math.min(timeoutMs, 5500),
+      timeout: Math.min(timeoutMs, 3000),
     },
   ];
 
@@ -163,7 +183,11 @@ export async function startCameraStream(
       break;
     } catch (err) {
       lastError = err;
-      // Do not retry if user explicitly denied permission or device has no camera
+      // Do not stack multiple retries when permission is denied, camera is missing,
+      // or getUserMedia itself hung/timed out (common in restricted mobile iframes).
+      if (err instanceof CameraTimeoutError) {
+        throw err;
+      }
       if (
         err instanceof DOMException &&
         (err.name === 'NotAllowedError' ||
@@ -237,10 +261,32 @@ export async function attachStreamToVideo(
   stream: MediaStream,
   timeoutMs = VIDEO_READY_TIMEOUT_MS
 ): Promise<void> {
-  video.srcObject = stream;
   video.muted = true;
   video.playsInline = true;
+  if (typeof video.setAttribute === 'function') {
+    video.setAttribute('muted', '');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('autoplay', '');
+  }
+  video.srcObject = stream;
 
+  // Kick off playback immediately so mobile Chromium starts decoding frames right away
+  let initialPlaySucceeded = false;
+  if (typeof video.play === 'function') {
+    const initialPlay = video.play();
+    if (initialPlay && typeof initialPlay.then === 'function') {
+      void initialPlay.then(
+        () => {
+          initialPlaySucceeded = true;
+        },
+        () => {
+          // Final play check runs below once metadata arrives
+        }
+      );
+    }
+  }
+
+  let cleanupWait: (() => void) | null = null;
   const waitReady = new Promise<void>((resolve, reject) => {
     if (video.readyState >= 2 && video.videoWidth > 0) {
       resolve();
@@ -253,32 +299,48 @@ export async function attachStreamToVideo(
     };
     const onError = () => {
       cleanup();
-      reject(new Error('Pratinjau video kamera gagal dimuat oleh WebView.'));
+      reject(new Error('Pratinjau video kamera gagal dimuat oleh browser.'));
     };
+    const poll = globalThis.setInterval(() => {
+      if (video.videoWidth > 0 && video.readyState >= 2) {
+        cleanup();
+        resolve();
+      }
+    }, 150);
     const cleanup = () => {
+      globalThis.clearInterval(poll);
       video.removeEventListener('loadedmetadata', onReady);
       video.removeEventListener('canplay', onReady);
+      video.removeEventListener('playing', onReady);
       video.removeEventListener('error', onError);
     };
+    cleanupWait = cleanup;
 
-    video.addEventListener('loadedmetadata', onReady, { once: true });
-    video.addEventListener('canplay', onReady, { once: true });
+    video.addEventListener('loadedmetadata', onReady);
+    video.addEventListener('canplay', onReady);
+    video.addEventListener('playing', onReady);
     video.addEventListener('error', onError, { once: true });
   });
 
-  await withCameraTimeout(
-    waitReady,
-    timeoutMs,
-    'Pratinjau kamera tidak menerima frame video dalam batas waktu.'
-  );
-
-  const playPromise = video.play();
-  if (playPromise && typeof playPromise.then === 'function') {
+  try {
     await withCameraTimeout(
-      playPromise,
-      Math.min(timeoutMs, 4000),
-      'Pemutaran pratinjau kamera diblokir atau melebihi batas waktu.'
+      waitReady,
+      timeoutMs,
+      'Pratinjau kamera tidak menerima frame video dalam batas waktu.'
     );
+  } finally {
+    cleanupWait?.();
+  }
+
+  if ((video.paused || !initialPlaySucceeded) && typeof video.play === 'function') {
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      await withCameraTimeout(
+        playPromise,
+        Math.min(timeoutMs, 2500),
+        'Pemutaran pratinjau kamera diblokir oleh browser.'
+      );
+    }
   }
 }
 
@@ -375,12 +437,15 @@ export function captureVideoFrame(
 
 export function validateImageFile(file: File): string | null {
   const mime = file.type.toLowerCase();
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  const validMime = (ACCEPTED_IMAGE_TYPES as readonly string[]).includes(mime);
-  const validExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+  const ext = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() ?? '' : '';
+  const validMime =
+    (ACCEPTED_IMAGE_TYPES as readonly string[]).includes(mime) || mime.startsWith('image/');
+  const validExt = ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'bmp', 'avif'].includes(ext);
+  // Some Android Chrome camera intents return an empty MIME type and numeric filename without extension
+  const isUnlabeledCameraFile = mime === '' && ext === '';
 
-  if (!validMime && !validExt) {
-    return `Format "${file.name}" tidak didukung. Gunakan JPG, JPEG, PNG, atau WebP.`;
+  if (!validMime && !validExt && !isUnlabeledCameraFile) {
+    return `Format "${file.name}" tidak didukung. Gunakan foto JPG, JPEG, PNG, atau WebP.`;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
     return `Ukuran "${file.name}" melebihi batas 20 MB.`;

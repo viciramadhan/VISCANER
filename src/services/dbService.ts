@@ -121,6 +121,43 @@ export function generateDefaultDocName(prefix?: string): string {
   return `${cleanPrefix}_${y}${m}${d}_${hh}${mm}`;
 }
 
+const GENERIC_CAMERA_NAME_PATTERNS: RegExp[] = [
+  /^\d+$/, // Raw Android MediaStore IDs (e.g., 1002624536)
+  /^(img|pxl|dsc|dcim|mvimg|vid|cam|photo|image|pic|capture|scan)[-_ ]?\d+/i,
+  /^screenshot[-_ ]?/i,
+  /^whatsapp[-_ ]?(image|img)/i,
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, // UUID
+  /^[0-9a-f]{16,}$/i, // Long hex hash
+];
+
+/**
+ * Resolves a human-friendly document title from an uploaded image filename.
+ * Rejects raw Android media IDs (like "1002624536") or generic camera dump names
+ * so imported documents receive a clean, meaningful VISCANER title.
+ */
+export function resolveSuggestedDocumentName(
+  originalFileName?: string,
+  prefix?: string
+): string {
+  const cleaned = (originalFileName || '')
+    .replace(/\.[^.]+$/, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length < 3) {
+    return generateDefaultDocName(prefix);
+  }
+
+  for (const pattern of GENERIC_CAMERA_NAME_PATTERNS) {
+    if (pattern.test(cleaned)) {
+      return generateDefaultDocName(prefix);
+    }
+  }
+
+  return cleaned.slice(0, 80);
+}
+
 export function estimateDocumentBytes(
   doc: Pick<ScannedDocument, 'pages' | 'ocrText' | 'name'> & {
     pdfMetadata?: { importedPdfDataUrl?: string };

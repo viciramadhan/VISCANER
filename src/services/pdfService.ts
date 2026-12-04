@@ -444,10 +444,8 @@ export async function inspectUploadedPdfFile(
   };
 }
 
-export function triggerBlobDownload(blob: Blob, fileName: string): void {
-  void saveBlobToDevice(blob, fileName).catch((err) => {
-    console.error('[VISCANER] Failed to save/download file:', err);
-  });
+export async function triggerBlobDownload(blob: Blob, fileName: string): Promise<void> {
+  await saveBlobToDevice(blob, fileName);
 }
 
 export async function exportPagesAsPdf(
@@ -459,26 +457,54 @@ export async function exportPagesAsPdf(
   return { fileName, validation };
 }
 
-export function exportPageAsImage(
+export async function exportPageAsImage(
   imageDataUrl: string,
   fileName: string,
   format: 'jpg' | 'png' = 'jpg'
-): void {
+): Promise<void> {
   const safeName = sanitizeFileName(fileName, format);
-  void fetch(imageDataUrl)
-    .then((res) => res.blob())
-    .then((blob) => saveBlobToDevice(blob, safeName))
-    .catch((err) => {
-      console.error('[VISCANER] Failed to export image:', err);
-    });
+  let targetDataUrl = imageDataUrl;
+
+  const isSourcePng = imageDataUrl.startsWith('data:image/png');
+  const isSourceJpeg =
+    imageDataUrl.startsWith('data:image/jpeg') || imageDataUrl.startsWith('data:image/jpg');
+
+  if ((format === 'png' && !isSourcePng) || (format === 'jpg' && !isSourceJpeg)) {
+    const img = await loadImageElement(imageDataUrl);
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      if (format === 'jpg') {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(img, 0, 0);
+      targetDataUrl =
+        format === 'png'
+          ? canvas.toDataURL('image/png')
+          : canvas.toDataURL('image/jpeg', 0.92);
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  const res = await fetch(targetDataUrl);
+  const blob = await res.blob();
+  await saveBlobToDevice(blob, safeName);
 }
 
-export function exportTextAsTxt(text: string, fileName: string): void {
+export async function exportTextAsTxt(text: string, fileName: string): Promise<void> {
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-  triggerBlobDownload(blob, sanitizeFileName(fileName, 'txt'));
+  await triggerBlobDownload(blob, sanitizeFileName(fileName, 'txt'));
 }
 
-export function exportTextAsWordDoc(text: string, title: string, fileName: string): void {
+export async function exportTextAsWordDoc(
+  text: string,
+  title: string,
+  fileName: string
+): Promise<void> {
   const escapeHtml = (input: string) =>
     input
       .replace(/&/g, '&amp;')
@@ -508,7 +534,7 @@ export function exportTextAsWordDoc(text: string, title: string, fileName: strin
 </html>`;
 
   const blob = new Blob(['\ufeff', html], { type: 'application/msword;charset=utf-8' });
-  triggerBlobDownload(blob, sanitizeFileName(fileName, 'doc'));
+  await triggerBlobDownload(blob, sanitizeFileName(fileName, 'doc'));
 }
 
 export async function sharePdfBlob(

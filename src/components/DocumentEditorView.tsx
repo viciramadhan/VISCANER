@@ -222,9 +222,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 : item
             )
           );
-          setDetectionNote(
-            `Sudut kertas terdeteksi (${result.engine === 'opencv' ? 'OpenCV.js' : 'Canvas CV'}).`
-          );
+          setDetectionNote('Sudut kertas terdeteksi otomatis. Geser titik biru jika perlu.');
           if (!silent) onToast('Sudut kertas berhasil dideteksi.', 'success');
         } else {
           setDetectionNote('Batas kertas belum terlihat jelas — geser 4 titik biru secara manual.');
@@ -576,9 +574,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       {/* Main White/Soft-Gray Document Workspace */}
       <div className="flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
         {/* Central Large Document Preview Stage */}
-        <div className="relative flex-1 bg-[#F7F9FC] p-3 sm:p-6 flex flex-col items-center justify-center min-h-[320px] lg:overflow-hidden">
+        <div className="relative flex-1 bg-[#F7F9FC] px-3 py-3 sm:p-6 flex flex-col items-center justify-start lg:justify-center min-h-[300px] lg:overflow-hidden">
           {editorTab === 'crop' ? (
-            <div className="w-full h-full flex flex-col items-center justify-center gap-3">
+            <div className="w-full flex-1 flex flex-col items-center justify-start lg:justify-center gap-2.5">
               {/* Zoom & Auto-Detect Floating Controls */}
               <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-white border border-[#E8EDF4] shadow-soft px-2.5 py-1.5 text-xs z-20">
                 <button

@@ -150,6 +150,14 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [generatingPreviewPdf, setGeneratingPreviewPdf] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const safeIdx = Math.min(selectedPageIdx, Math.max(0, doc.pages.length - 1));
   const currentPage = doc.pages[safeIdx];
@@ -326,15 +334,19 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       let anyCompleted = false;
 
       for (let step = 0; step < indices.length; step++) {
+        if (!mountedRef.current) return;
         const idx = indices[step];
         const pg = updatedPages[idx];
         setOcrProgressLabel(`Membaca teks halaman ${idx + 1} dari ${doc.pages.length}...`);
         const ocrResult = await ocrService.extractTextFromPage(pg.processedImage, idx + 1);
+        if (!mountedRef.current) return;
         updatedPages[idx] = { ...pg, ocr: ocrResult, updatedAt: Date.now() };
         if (idx === 0 || !detectedType) detectedType = ocrResult.documentType;
         if (ocrResult.ocrStatus === 'Partially Readable') anyPartial = true;
         if (ocrResult.ocrStatus === 'Completed') anyCompleted = true;
       }
+
+      if (!mountedRef.current) return;
 
       const combinedStructured = updatedPages
         .map((pg, idx) => {
@@ -361,7 +373,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           : 'Failed';
 
       await onUpdateDocument({
-        ...doc,
+        ...latestDocRef.current,
         pages: updatedPages,
         ocrText: combinedStructured,
         rawOcrText: combinedRaw,
@@ -373,16 +385,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             : doc.category,
       });
 
+      if (!mountedRef.current) return;
       if (!combinedStructured && !combinedRaw) {
         onToast('Tidak ada teks terbaca pada halaman ini.', 'info');
       } else {
         onToast('Ekstraksi AI OCR selesai dan tersimpan.', 'success');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Gagal menjalankan AI OCR.', 'error');
+      if (mountedRef.current) {
+        onToast(err instanceof Error ? err.message : 'Gagal menjalankan AI OCR.', 'error');
+      }
     } finally {
-      setOcrLoading(false);
-      setOcrProgressLabel('');
+      if (mountedRef.current) {
+        setOcrLoading(false);
+        setOcrProgressLabel('');
+      }
     }
   };
 
@@ -498,11 +515,18 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
   const handleExportPdf = async () => {
     if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
-      const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
-      const blob = await resp.blob();
-      triggerBlobDownload(blob, sanitizeFileName(pdfFileName || doc.name, 'pdf'));
-      handleClosePdfModal();
-      onToast('PDF berhasil diunduh.', 'success');
+      setExportingPdf(true);
+      try {
+        const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
+        const blob = await resp.blob();
+        await triggerBlobDownload(blob, sanitizeFileName(pdfFileName || doc.name, 'pdf'));
+        handleClosePdfModal();
+        onToast('PDF berhasil diunduh.', 'success');
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Gagal menyimpan file PDF.', 'error');
+      } finally {
+        setExportingPdf(false);
+      }
       return;
     }
 
@@ -807,16 +831,32 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          exportPageAsImage(
+                        onClick={() => {
+                          const imgFmt =
+                            profile.defaultExportFormat === 'png' ? 'png' : 'jpg';
+                          void exportPageAsImage(
                             currentPage.processedImage,
                             `${doc.name}_hal${safeIdx + 1}`,
-                            'jpg'
+                            imgFmt
                           )
-                        }
+                            .then(() =>
+                              onToast(
+                                `Gambar halaman ${safeIdx + 1} (${imgFmt.toUpperCase()}) disimpan.`,
+                                'success'
+                              )
+                            )
+                            .catch((err) =>
+                              onToast(
+                                err instanceof Error ? err.message : 'Gagal menyimpan gambar.',
+                                'error'
+                              )
+                            );
+                        }}
                         aria-label="Unduh gambar halaman ini"
                         className="btn-press p-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] min-w-[36px] min-h-[36px] flex items-center justify-center"
-                        title="Unduh JPG"
+                        title={
+                          profile.defaultExportFormat === 'png' ? 'Unduh PNG' : 'Unduh JPG'
+                        }
                       >
                         <ImageIcon className="w-3.5 h-3.5 text-[#7A8495]" />
                       </button>
@@ -997,16 +1037,32 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     </SecondaryButton>
                     <SecondaryButton
                       size="sm"
-                      onClick={() =>
-                        exportTextAsWordDoc(activeDisplayedText, doc.name, `${doc.name}_OCR`)
-                      }
+                      onClick={() => {
+                        void exportTextAsWordDoc(activeDisplayedText, doc.name, `${doc.name}_OCR`)
+                          .then(() => onToast('Dokumen Word (.doc) berhasil disimpan.', 'success'))
+                          .catch((err) =>
+                            onToast(
+                              err instanceof Error ? err.message : 'Gagal menyimpan file Word.',
+                              'error'
+                            )
+                          );
+                      }}
                     >
                       <FileType2 className="w-3.5 h-3.5 text-[#287FF5]" />
                       Export Word (.doc)
                     </SecondaryButton>
                     <SecondaryButton
                       size="sm"
-                      onClick={() => exportTextAsTxt(activeDisplayedText, `${doc.name}_OCR`)}
+                      onClick={() => {
+                        void exportTextAsTxt(activeDisplayedText, `${doc.name}_OCR`)
+                          .then(() => onToast('File teks (.txt) berhasil disimpan.', 'success'))
+                          .catch((err) =>
+                            onToast(
+                              err instanceof Error ? err.message : 'Gagal menyimpan file teks.',
+                              'error'
+                            )
+                          );
+                      }}
                     >
                       <Download className="w-3.5 h-3.5 text-[#7A8495]" />
                       Unduh .TXT
@@ -1469,11 +1525,22 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                           {formatBytes(pdfPreviewValidation.byteLength)}
                         </p>
                       )}
-                      <iframe
-                        src={pdfPreviewUrl}
-                        title="Pratinjau PDF"
-                        className="w-full h-56 rounded-2xl border border-[#E8EDF4]"
-                      />
+                      {isNativeAndroid() ? (
+                        <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-4 text-center space-y-2">
+                          <p className="text-xs font-semibold text-[#172033]">
+                            Dokumen PDF siap disimpan atau dibagikan
+                          </p>
+                          <p className="text-[11px] text-[#7A8495]">
+                            Android WebView tidak menampilkan pratinjau PDF inline. Ketuk &ldquo;Unduh PDF&rdquo; untuk menyimpan atau buka melalui menu Bagikan.
+                          </p>
+                        </div>
+                      ) : (
+                        <iframe
+                          src={pdfPreviewUrl}
+                          title="Pratinjau PDF"
+                          className="w-full h-56 rounded-2xl border border-[#E8EDF4]"
+                        />
+                      )}
                     </div>
                   )}
                 </>
