@@ -1,4 +1,5 @@
 import type { DocumentAiSummary, PageOcrResult } from '../types/document';
+import { resolveApiUrl } from './apiConfig';
 
 const REQUEST_TIMEOUT_MS = 38_000;
 
@@ -14,10 +15,17 @@ function extractBase64Payload(dataUrl: string): { base64: string; mimeType: stri
 }
 
 async function fetchJsonWithRetry<T>(
-  url: string,
+  path: string,
   body: Record<string, unknown>,
   retries = 2
 ): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error(
+      'Perangkat sedang offline. Fitur pemindaian, filter, dan PDF tetap aktif; sambungkan internet untuk menggunakan AI OCR.'
+    );
+  }
+
+  const url = resolveApiUrl(path);
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();

@@ -27,12 +27,15 @@
     color: #172033;
     -webkit-tap-highlight-color: transparent;
     overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    touch-action: manipulation;
   }
 
   body {
     background-color: #F7F9FC;
     color: #172033;
     overflow-x: hidden;
+    overscroll-behavior-y: contain;
   }
 
   h1, h2, h3, h4, .font-display {

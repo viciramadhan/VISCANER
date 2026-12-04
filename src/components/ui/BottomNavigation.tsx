@@ -42,7 +42,7 @@ export const BottomNavigation: React.FC<BottomNavigationProps> = ({
           type="button"
           onClick={onStartScan}
           aria-label="Pindai dokumen dengan kamera"
-          className="lg:hidden btn-press fixed right-4 bottom-[74px] z-30 w-14 h-14 rounded-full bg-[#287FF5] hover:bg-[#1C6FE0] text-white shadow-fab ring-4 ring-white flex items-center justify-center"
+          className="lg:hidden btn-press fixed right-4 bottom-[calc(74px+env(safe-area-inset-bottom,0px))] z-30 w-14 h-14 rounded-full bg-[#287FF5] hover:bg-[#1C6FE0] text-white shadow-fab ring-4 ring-white flex items-center justify-center"
         >
           <Camera className="w-6 h-6" />
         </button>

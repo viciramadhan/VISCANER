@@ -14,8 +14,14 @@ import {
   X,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
+import {
+  getApiBaseUrl,
+  resolveApiUrl,
+  saveCustomApiBaseUrl,
+} from '../services/apiConfig';
 import { isCameraSupported } from '../services/cameraService';
 import { dbService } from '../services/dbService';
+import { getRuntimePlatformLabel, isNativePlatform } from '../services/nativeBridge';
 import {
   getOpenCVStatus,
   loadOpenCV,
@@ -88,6 +94,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   } | null>(null);
 
   const [qaRunning, setQaRunning] = useState(false);
+  const [apiProxyInput, setApiProxyInput] = useState(() => getApiBaseUrl());
   const [qaChecks, setQaChecks] = useState<QaCheckItem[]>([
     {
       id: 'idb',
@@ -212,7 +219,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
 
     try {
-      const resp = await fetch('/api/health');
+      const healthUrl = resolveApiUrl('/api/health');
+      const resp = await fetch(healthUrl);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as { ok?: boolean; service?: string; version?: string };
       const ok = json.ok === true;
@@ -597,14 +605,58 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </SecondaryButton>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
-          <div>
-            <p className="text-sm font-semibold text-[#172033]">Instalasi Aplikasi PWA</p>
-            <p className="text-xs text-[#7A8495]">
-              Pasang ke layar utama ponsel atau desktop untuk akses cepat.
-            </p>
+        {!isNativePlatform() && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
+            <div>
+              <p className="text-sm font-semibold text-[#172033]">Instalasi Aplikasi PWA</p>
+              <p className="text-xs text-[#7A8495]">
+                Pasang ke layar utama ponsel atau desktop untuk akses cepat.
+              </p>
+            </div>
+            <PWAInstallButton variant="card" />
           </div>
-          <PWAInstallButton variant="card" />
+        )}
+
+        <div className="py-2 border-b border-[#E8EDF4] space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-sm font-semibold text-[#172033]">
+                Server Proxy AI OCR (Mode APK Android)
+              </p>
+              <p className="text-xs text-[#7A8495]">
+                Runtime: {getRuntimePlatformLabel()} · Kunci Gemini API tetap aman di server, tidak pernah ditanam di APK.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="url"
+              value={apiProxyInput}
+              onChange={(e) => setApiProxyInput(e.target.value)}
+              placeholder="https://backend-anda.run.app (kosongkan untuk origin web bawaan)"
+              className="flex-1 rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] px-3.5 py-2.5 text-xs text-[#172033] placeholder:text-[#7A8495] focus:bg-white focus:border-[#287FF5] focus:outline-none min-h-[42px]"
+            />
+            <SecondaryButton
+              size="sm"
+              onClick={() => {
+                const res = saveCustomApiBaseUrl(apiProxyInput);
+                if (!res.ok) {
+                  onToast(res.error || 'URL backend tidak valid.', 'error');
+                  return;
+                }
+                setApiProxyInput(res.normalized);
+                onToast(
+                  res.normalized
+                    ? `Server proxy AI OCR diatur ke ${res.normalized}`
+                    : 'Server proxy dikembalikan ke origin bawaan.',
+                  'success'
+                );
+              }}
+            >
+              <Check className="w-3.5 h-3.5 text-[#287FF5]" />
+              Simpan URL
+            </SecondaryButton>
+          </div>
         </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">

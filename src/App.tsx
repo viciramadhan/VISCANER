@@ -26,6 +26,7 @@ import {
   shareDocumentFile,
   triggerBlobDownload,
 } from './services/pdfService';
+import { exitAndroidApp, initializeNativeAndroidApp } from './services/nativeBridge';
 import type {
   AppView,
   DocumentFolder,
@@ -153,14 +154,71 @@ export default function App() {
     }
   }, [showToast]);
 
+  const lastBackPressRef = useRef<number>(0);
+  const backStateRef = useRef({
+    showOnboarding,
+    view,
+    hasPendingDelete: Boolean(pendingPermanentDeleteDoc),
+    hasDuplicateAlert: Boolean(duplicateAlert),
+  });
+
+  backStateRef.current = {
+    showOnboarding,
+    view,
+    hasPendingDelete: Boolean(pendingPermanentDeleteDoc),
+    hasDuplicateAlert: Boolean(duplicateAlert),
+  };
+
   useEffect(() => {
     void loadInitialData();
+    const teardownNative = initializeNativeAndroidApp(() => {
+      const state = backStateRef.current;
+
+      if (state.hasPendingDelete) {
+        setPendingPermanentDeleteDoc(null);
+        return;
+      }
+      if (state.hasDuplicateAlert) {
+        setDuplicateAlert(null);
+        return;
+      }
+      if (state.showOnboarding) {
+        handleCompleteOnboarding();
+        return;
+      }
+      if (state.view.kind === 'camera' || state.view.kind === 'editor') {
+        if (state.view.targetDocumentId) {
+          setView({ kind: 'preview', documentId: state.view.targetDocumentId });
+        } else {
+          setView({ kind: 'tab', tab: 'home' });
+        }
+        return;
+      }
+      if (state.view.kind === 'preview') {
+        setView({ kind: 'tab', tab: 'home' });
+        return;
+      }
+      if (state.view.kind === 'tab' && state.view.tab !== 'home') {
+        setView({ kind: 'tab', tab: 'home' });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        exitAndroidApp();
+      } else {
+        lastBackPressRef.current = now;
+        showToast('Tekan tombol kembali sekali lagi untuk keluar aplikasi.', 'info');
+      }
+    });
+
     return () => {
+      teardownNative();
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
     };
-  }, [loadInitialData]);
+  }, [handleCompleteOnboarding, loadInitialData, showToast]);
 
   const handleUploadFiles = useCallback(
     async (files: FileList, targetDocumentId?: string) => {

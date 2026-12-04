@@ -8,6 +8,7 @@ import type {
   PdfQualityPreset,
 } from '../types/document';
 import { loadImageElement } from './cameraService';
+import { saveBlobToDevice, shareBlobViaNativeSheet } from './nativeBridge';
 
 export interface PdfExportConfig {
   fileName: string;
@@ -444,14 +445,9 @@ export async function inspectUploadedPdfFile(
 }
 
 export function triggerBlobDownload(blob: Blob, fileName: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  void saveBlobToDevice(blob, fileName).catch((err) => {
+    console.error('[VISCANER] Failed to save/download file:', err);
+  });
 }
 
 export async function exportPagesAsPdf(
@@ -459,7 +455,7 @@ export async function exportPagesAsPdf(
   config: PdfExportConfig
 ): Promise<{ fileName: string; validation: PdfValidationReport }> {
   const { blob, fileName, validation } = await generateMultiPagePdfBlob(pages, config);
-  triggerBlobDownload(blob, fileName);
+  await saveBlobToDevice(blob, fileName);
   return { fileName, validation };
 }
 
@@ -469,12 +465,12 @@ export function exportPageAsImage(
   format: 'jpg' | 'png' = 'jpg'
 ): void {
   const safeName = sanitizeFileName(fileName, format);
-  const link = document.createElement('a');
-  link.href = imageDataUrl;
-  link.download = safeName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  void fetch(imageDataUrl)
+    .then((res) => res.blob())
+    .then((blob) => saveBlobToDevice(blob, safeName))
+    .catch((err) => {
+      console.error('[VISCANER] Failed to export image:', err);
+    });
 }
 
 export function exportTextAsTxt(text: string, fileName: string): void {
@@ -526,26 +522,10 @@ export async function shareDocumentFile(
     quality: 0.86,
   });
 
-  const file = new File([blob], fileName, { type: 'application/pdf' });
-  if (
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    (!navigator.canShare || navigator.canShare({ files: [file] }))
-  ) {
-    try {
-      await navigator.share({
-        title: documentName,
-        text: `Dokumen pindaian dari VISCANER (${pages.length} halaman)`,
-        files: [file],
-      });
-      return 'shared';
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return 'shared';
-      }
-    }
-  }
-
-  triggerBlobDownload(blob, fileName);
-  return 'downloaded';
+  return shareBlobViaNativeSheet(
+    blob,
+    fileName,
+    documentName,
+    `Dokumen pindaian dari AI Document Scanner (${pages.length} halaman)`
+  );
 }

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Document Sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,26 L64,26 L74,36 L74,80 C74,82.2 72.2,84 70,84 L38,84 C35.8,84 34,82.2 34,80 Z" />
+    <!-- Folded Corner -->
+    <path
+        android:fillColor="#D9E8FF"
+        android:pathData="M64,26 L64,36 L74,36 Z" />
+    <!-- Document Lines -->
+    <path
+        android:fillColor="#287FF5"
+        android:pathData="M42,42 L60,42 L60,45.5 L42,45.5 Z" />
+    <path
+        android:fillColor="#94BDFC"
+        android:pathData="M42,50 L66,50 L66,53 L42,53 Z" />
+    <path
+        android:fillColor="#94BDFC"
+        android:pathData="M42,57.5 L62,57.5 L62,60.5 L42,60.5 Z" />
+    <!-- Scan Beam -->
+    <path
+        android:fillColor="#38B87C"
+        android:pathData="M29,65 L79,65 L79,69 L29,69 Z" />
+    <!-- Corner Brackets -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M25,35 L25,25 L35,25" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M83,35 L83,25 L73,25" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M25,73 L25,83 L35,83" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M83,73 L83,83 L73,83" />
+</vector>

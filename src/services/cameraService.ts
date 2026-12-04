@@ -1,4 +1,5 @@
 import type { CaptureResolutionPreset, ImageQualityReport } from '../types/document';
+import { ensureAndroidCameraPermission } from './nativeBridge';
 
 export const ACCEPTED_IMAGE_TYPES = [
   'image/jpeg',
@@ -61,6 +62,11 @@ export async function startCameraStream(
     throw new Error(
       'Browser atau perangkat ini tidak mendukung akses kamera MediaDevices API.'
     );
+  }
+
+  const perm = await ensureAndroidCameraPermission();
+  if (!perm.granted) {
+    throw new Error(perm.message || 'Izin kamera ditolak oleh pengguna.');
   }
 
   const preset = RESOLUTION_PRESETS[resolution] ?? RESOLUTION_PRESETS.hd;

@@ -1,0 +1,122 @@
+name: Build Android APK & AAB
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Public HTTPS backend proxy URL for Gemini OCR (optional, never put API keys here)'
+        required: false
+        default: ''
+
+jobs:
+  build-android:
+    name: Build AI Document Scanner Android V1.0
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: TypeScript check & Unit tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build production web assets
+        env:
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
+        run: npm run build
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Grant Gradle Wrapper execute permission
+        run: chmod +x android/gradlew
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Collect Debug APK artifact
+        run: |
+          mkdir -p release-artifacts
+          cp android/app/build/outputs/apk/debug/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          ls -lh release-artifacts/
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI_DOCUMENT_SCANNER_V1.0_DEBUG
+          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          if-no-files-found: error
+
+      - name: Decode Release Keystore (if signing secrets are configured)
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Signed Release APK & AAB
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Collect Release APK & AAB artifacts
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          cp android/app/build/outputs/apk/release/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
+          cp android/app/build/outputs/bundle/release/app-release.aab release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
+          rm -f "${RUNNER_TEMP}/release.keystore"
+          ls -lh release-artifacts/
+
+      - name: Upload Signed Release APK Artifact
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI_DOCUMENT_SCANNER_V1.0_RELEASE
+          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
+          if-no-files-found: error
+
+      - name: Upload Play Store AAB Artifact
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI_DOCUMENT_SCANNER_V1.0_AAB
+          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
+          if-no-files-found: error

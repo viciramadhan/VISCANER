@@ -25,7 +25,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       .join('') || 'VS';
 
   return (
-    <header className="lg:hidden sticky top-0 z-30 h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8EDF4] px-4 flex items-center justify-between gap-3 pt-safe">
+    <header className="lg:hidden sticky top-0 z-30 min-h-[56px] bg-white/95 backdrop-blur-md border-b border-[#E8EDF4] px-4 py-1.5 flex items-center justify-between gap-3 pt-safe">
       <div className="flex items-center gap-2.5 min-w-0">
         <div className="w-8 h-8 rounded-xl bg-[#287FF5] flex items-center justify-center shrink-0">
           <ScanLine className="w-4 h-4 text-white" />
