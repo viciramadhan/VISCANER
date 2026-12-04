@@ -1,10 +1,10 @@
-# AI Document Scanner Android V1.0 — Build & Installation Guide
+# VISCANER Android — Build & Installation Guide
 
-Dokumen ini menjelaskan cara membangun dan menginstal aplikasi Android **AI Document Scanner** (`com.aidocumentscanner.app`) dari source code Capacitor yang sudah dikonfigurasi.
+Dokumen ini menjelaskan cara membangun dan menginstal aplikasi Android **VISCANER** (`com.aidocumentscanner.app`) dari source code Capacitor yang sudah dikonfigurasi.
 
 ## 1. Identitas & Konfigurasi Android
 
-- **App Name**: `AI Document Scanner`
+- **App Name**: `VISCANER`
 - **Application ID**: `com.aidocumentscanner.app`
 - **Version**: `1.0` (`versionCode: 1`)
 - **Capacitor**: `v7.4.x` (`@capacitor/core`, `@capacitor/android`, `@capacitor/app`, `@capacitor/camera`, `@capacitor/filesystem`, `@capacitor/keyboard`, `@capacitor/share`, `@capacitor/splash-screen`, `@capacitor/status-bar`)
@@ -94,4 +94,4 @@ Hasil output:
 2. Ketuk file `.apk` di aplikasi **Files / Pengelola File** Android.
 3. Jika muncul peringatan instalasi dari sumber tidak dikenal, ketuk **Pengaturan (Settings)** → aktifkan **Izinkan dari sumber ini (Allow from this source)**.
 4. Ketuk **Instal (Install)** dan tunggu selesai.
-5. Buka aplikasi **AI Document Scanner** dari layar utama. Saat menekan tombol kamera pertama kali, pilih **Izinkan saat aplikasi digunakan** agar kamera dapat langsung memindai dokumen.
+5. Buka aplikasi **VISCANER** dari layar utama. Saat menekan tombol kamera pertama kali, pilih **Izinkan saat aplikasi digunakan** agar kamera dapat langsung memindai dokumen.

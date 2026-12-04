@@ -3,7 +3,7 @@ import { KeyboardResize } from '@capacitor/keyboard';
 
 const config: CapacitorConfig = {
   appId: 'com.aidocumentscanner.app',
-  appName: 'AI Document Scanner',
+  appName: 'VISCANER',
   webDir: 'dist',
   server: {
     androidScheme: 'https',
@@ -12,7 +12,7 @@ const config: CapacitorConfig = {
   android: {
     backgroundColor: '#F7F9FC',
     allowMixedContent: false,
-    captureInput: true,
+    captureInput: false,
     webContentsDebuggingEnabled: false,
   },
   plugins: {

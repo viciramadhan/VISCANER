@@ -328,7 +328,7 @@ export async function generateMultiPagePdfBlob(
 
   pdf.setProperties({
     title: config.documentTitle || config.fileName,
-    creator: 'VISCANER AI Document Scanner',
+    creator: 'VISCANER',
     subject: `Exported ${dateStamp}`,
   });
 
@@ -518,8 +518,8 @@ export async function sharePdfBlob(
 ): Promise<'shared' | 'downloaded'> {
   const fileName = sanitizeFileName(documentName, 'pdf');
   const description = pageCount
-    ? `Dokumen PDF dari AI Document Scanner (${pageCount} halaman)`
-    : 'Dokumen PDF dari AI Document Scanner';
+    ? `Dokumen PDF dari VISCANER (${pageCount} halaman)`
+    : 'Dokumen PDF dari VISCANER';
   return shareBlobViaNativeSheet(blob, fileName, documentName, description);
 }
 
@@ -538,6 +538,6 @@ export async function shareDocumentFile(
     blob,
     fileName,
     documentName,
-    `Dokumen pindaian dari AI Document Scanner (${pages.length} halaman)`
+    `Dokumen pindaian dari VISCANER (${pages.length} halaman)`
   );
 }

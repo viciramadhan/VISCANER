@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ArrowRight, Check } from 'lucide-react';
 import { PrimaryButton } from './DesignPrimitives';
+import { ViscanerLogo } from './ViscanerLogo';
 
 interface OnboardingScreenProps {
   onComplete: () => void;
@@ -103,9 +104,14 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({ onComplete }
   const isLast = step === SLIDES.length - 1;
 
   return (
-    <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 sm:p-10 animate-view-in">
+    <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 sm:p-10 overflow-y-auto overscroll-contain animate-view-in">
       <div className="max-w-md w-full mx-auto flex items-center justify-between pt-safe">
-        <span className="font-display text-sm font-bold text-[#287FF5]">VISCANER</span>
+        <div className="flex items-center gap-2">
+          <ViscanerLogo size="sm" />
+          <span className="font-display text-sm font-extrabold tracking-tight text-[#172033]">
+            VISCANER
+          </span>
+        </div>
         <button
           type="button"
           onClick={onComplete}

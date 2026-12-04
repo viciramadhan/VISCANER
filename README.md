@@ -1,4 +1,4 @@
-# VISCANER — AI Document Scanner
+# VISCANER — Professional Document Scanner & OCR
 
 **Professional Document Scanning, OCR & Management System.**
 
@@ -256,7 +256,7 @@ The results above confirm automated compilation, unit tests, static checks, and 
 2. Under **Artifacts**, download **`AI_DOCUMENT_SCANNER_V1.0_DEBUG`** and extract `AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk`.
 3. Transfer the `.apk` file to your Android phone (or download it directly on the device) and tap it in the **Files** app.
 4. When prompted for unknown app installation, open **Settings** and enable **Allow from this source**.
-5. Tap **Install**, open **AI Document Scanner**, and grant camera permission when prompted.
+5. Tap **Install**, open **VISCANER**, and grant camera permission when prompted.
 
 ### Build Artifact Types
 

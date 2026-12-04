@@ -46,6 +46,7 @@ import {
   sanitizeFileName,
   type PdfValidationReport,
 } from '../services/pdfService';
+import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import {
   DEFAULT_CATEGORIES,
   type DocumentFolder,
@@ -70,6 +71,7 @@ interface DocumentPreviewViewProps {
   onUpdateDocument: (doc: ScannedDocument) => Promise<void>;
   onAddPageCamera: () => void;
   onAddPageUpload: (files: FileList) => void;
+  onAddPageDataUrls?: (dataUrls: string[]) => void;
   onReeditPage: (page: DocumentPage) => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -85,6 +87,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   onUpdateDocument,
   onAddPageCamera,
   onAddPageUpload,
+  onAddPageDataUrls,
   onReeditPage,
   onToast,
 }) => {
@@ -550,12 +553,25 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     return activeDisplayedText.toLowerCase().split(q).length - 1;
   }, [activeDisplayedText, ocrSearchQuery]);
 
+  const handlePickAddPagePhotos = async () => {
+    setAddPageSheetOpen(false);
+    if (isNativeAndroid() && onAddPageDataUrls) {
+      const res = await pickNativeAndroidGalleryImages(true);
+      if (res.status === 'ok' && res.dataUrls.length > 0) {
+        onAddPageDataUrls(res.dataUrls);
+        return;
+      }
+      if (res.status === 'cancelled') return;
+    }
+    fileInputRef.current?.click();
+  };
+
   return (
-    <div className="min-h-screen bg-[#F7F9FC] text-[#172033] flex flex-col">
+    <div className="min-h-[100dvh] bg-[#F7F9FC] text-[#172033] flex flex-col">
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp"
+        accept="image/*"
         multiple
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
@@ -563,11 +579,11 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             e.target.value = '';
           }
         }}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Minimalist White Top Header (Back — Document Name — More Options) */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8EDF4] px-3 sm:px-5 h-[60px] flex items-center justify-between gap-2 pt-safe">
+      <header className="sticky top-0 z-30 bg-white border-b border-[#E8EDF4] px-3 sm:px-5 min-h-[60px] flex items-center justify-between gap-2 pt-safe">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
@@ -685,15 +701,48 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         {activeTab === 'document' && (
           <div className="space-y-4 animate-view-in">
             {doc.pdfMetadata.importedPdfDataUrl && doc.pages.length === 0 ? (
-              <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-3">
-                <p className="text-xs text-[#7A8495]">
-                  PDF Impor ({doc.pageCount} halaman). Anda dapat melihat pratinjau di bawah atau memprosesnya melalui menu Tools.
-                </p>
-                <iframe
-                  src={doc.pdfMetadata.importedPdfDataUrl}
-                  title={`Pratinjau ${doc.name}`}
-                  className="w-full h-[64vh] rounded-2xl border border-[#E8EDF4]"
-                />
+              <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 h-12 rounded-2xl bg-[#EAF3FF] text-[#287FF5] flex items-center justify-center shrink-0">
+                      <FileText className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <p className="font-display text-sm font-bold text-[#172033]">
+                        {doc.pdfMetadata.lastFileName || `${doc.name}.pdf`}
+                      </p>
+                      <p className="text-xs text-[#7A8495]">
+                        PDF Impor · {doc.pageCount} halaman · {formatBytes(doc.fileSizeBytes || 0)}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <PrimaryButton size="sm" loading={sharing} onClick={() => void handleShare()}>
+                      <Share2 className="w-3.5 h-3.5" />
+                      Buka / Bagikan PDF
+                    </PrimaryButton>
+                    <SecondaryButton size="sm" onClick={() => void handleExportPdf()}>
+                      <Download className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Simpan PDF
+                    </SecondaryButton>
+                  </div>
+                </div>
+                {isNativeAndroid() ? (
+                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-6 text-center space-y-2">
+                    <p className="text-sm font-semibold text-[#172033]">
+                      Dokumen PDF tersimpan aman di arsip lokal VISCANER
+                    </p>
+                    <p className="text-xs text-[#7A8495] max-w-md mx-auto">
+                      Android WebView tidak menampilkan pratinjau PDF inline. Ketuk &ldquo;Buka / Bagikan PDF&rdquo; untuk membukanya dengan penampil PDF Android atau olah di menu Alat.
+                    </p>
+                  </div>
+                ) : (
+                  <iframe
+                    src={doc.pdfMetadata.importedPdfDataUrl}
+                    title={`Pratinjau ${doc.name}`}
+                    className="w-full h-[64vh] rounded-2xl border border-[#E8EDF4]"
+                  />
+                )}
               </div>
             ) : currentPage ? (
               <>
@@ -1078,7 +1127,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       </main>
 
       {/* Clean White Sticky Bottom Action Bar (Add Page | Edit | OCR | Share | Export PDF) */}
-      <footer className="fixed bottom-0 inset-x-0 z-30 bg-white/96 backdrop-blur-md border-t border-[#E8EDF4] pb-safe">
+      <footer className="fixed bottom-0 inset-x-0 z-30 bg-white border-t border-[#E8EDF4] pb-safe shadow-[0_-4px_18px_-8px_rgba(23,32,51,0.08)]">
         <div className="max-w-3xl mx-auto grid grid-cols-5 h-[62px] px-1">
           <button
             type="button"
@@ -1156,10 +1205,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setAddPageSheetOpen(false);
-              fileInputRef.current?.click();
-            }}
+            onClick={() => void handlePickAddPagePhotos()}
             className="btn-press rounded-2xl border border-[#E8EDF4] hover:border-[#287FF5] bg-[#F7F9FC] p-4 flex flex-col items-center gap-2 text-center"
           >
             <div className="w-11 h-11 rounded-full bg-[#EAF8F1] text-[#38B87C] flex items-center justify-center">

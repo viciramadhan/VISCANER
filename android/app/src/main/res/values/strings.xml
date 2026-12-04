@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">AI Document Scanner</string>
-    <string name="title_activity_main">AI Document Scanner</string>
+    <string name="app_name">VISCANER</string>
+    <string name="title_activity_main">VISCANER</string>
     <string name="package_name">com.aidocumentscanner.app</string>
     <string name="custom_url_scheme">com.aidocumentscanner.app</string>
 </resources>

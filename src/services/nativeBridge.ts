@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
-import { Camera } from '@capacitor/camera';
+import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Keyboard } from '@capacitor/keyboard';
 import { Share } from '@capacitor/share';
@@ -19,6 +19,24 @@ export function getRuntimePlatformLabel(): string {
   if (isNativeAndroid()) return 'Android Native App (Capacitor)';
   if (Capacitor.isNativePlatform()) return `Native App (${Capacitor.getPlatform()})`;
   return 'Web / PWA Browser';
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -74,41 +92,259 @@ export function initializeNativeAndroidApp(onBackButton: () => void): () => void
   };
 }
 
+/**
+ * Subscribes to app background/foreground transitions across both Android native lifecycle
+ * and standard browser document visibility changes.
+ */
+export function subscribeAppVisibility(onPause: () => void, onResume: () => void): () => void {
+  const cleanups: Array<() => void> = [];
+
+  if (typeof document !== 'undefined') {
+    const handleVisibility = () => {
+      if (document.hidden) {
+        onPause();
+      } else {
+        onResume();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    cleanups.push(() => document.removeEventListener('visibilitychange', handleVisibility));
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    const statePromise = CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) {
+        onResume();
+      } else {
+        onPause();
+      }
+    });
+    cleanups.push(() => {
+      void statePromise.then((h) => h.remove()).catch(() => {});
+    });
+  }
+
+  return () => {
+    cleanups.forEach((fn) => fn());
+  };
+}
+
 export function exitAndroidApp(): void {
   if (isNativeAndroid()) {
     void CapApp.exitApp().catch(() => {});
   }
 }
 
+export interface CameraPermissionResult {
+  granted: boolean;
+  status: 'granted' | 'denied' | 'timeout' | 'fallback';
+  message?: string;
+}
+
 /**
  * Ensures runtime Android CAMERA permission is granted before calling
- * MediaDevices.getUserMedia inside Android WebView.
+ * MediaDevices.getUserMedia inside Android WebView, with bounded timeout so
+ * the camera screen can never hang indefinitely.
  */
-export async function ensureAndroidCameraPermission(): Promise<{
-  granted: boolean;
-  message?: string;
-}> {
+export async function ensureAndroidCameraPermission(
+  timeoutMs = 15000
+): Promise<CameraPermissionResult> {
   if (!isNativeAndroid()) {
-    return { granted: true };
+    return { granted: true, status: 'granted' };
   }
 
   try {
-    const status = await Camera.checkPermissions();
+    const status = await raceWithTimeout(
+      Camera.checkPermissions(),
+      5000,
+      'Pemeriksaan izin kamera melebihi batas waktu.'
+    );
     if (status.camera === 'granted') {
-      return { granted: true };
+      return { granted: true, status: 'granted' };
     }
-    const requested = await Camera.requestPermissions({ permissions: ['camera'] });
+    if (status.camera === 'denied') {
+      // Request once more in case Android allows re-prompting before permanent denial
+      const requested = await raceWithTimeout(
+        Camera.requestPermissions({ permissions: ['camera'] }),
+        timeoutMs,
+        'Dialog izin kamera tidak merespons.'
+      );
+      if (requested.camera === 'granted') {
+        return { granted: true, status: 'granted' };
+      }
+      return {
+        granted: false,
+        status: 'denied',
+        message:
+          'Izin kamera Android ditolak. Aktifkan izin Kamera di Pengaturan Aplikasi Android untuk VISCANER, atau pilih foto dari Galeri.',
+      };
+    }
+
+    const requested = await raceWithTimeout(
+      Camera.requestPermissions({ permissions: ['camera'] }),
+      timeoutMs,
+      'Dialog izin kamera melebihi batas waktu.'
+    );
     if (requested.camera === 'granted') {
-      return { granted: true };
+      return { granted: true, status: 'granted' };
     }
     return {
       granted: false,
+      status: 'denied',
       message:
-        'Izin kamera Android ditolak. Aktifkan izin Kamera di Pengaturan Aplikasi Android, atau gunakan Unggah Gambar dari Galeri.',
+        'Izin kamera Android belum diberikan. Ketuk "Coba Lagi" lalu pilih "Izinkan saat aplikasi digunakan", atau gunakan Galeri.',
     };
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/batas waktu|tidak merespons|timeout/i.test(msg)) {
+      return {
+        granted: false,
+        status: 'timeout',
+        message:
+          'Permintaan izin kamera tidak merespons. Ketuk "Coba Lagi", gunakan "Kamera Native", atau pilih foto dari Galeri.',
+      };
+    }
     // Fall back to standard WebView getUserMedia permission flow
-    return { granted: true };
+    return { granted: true, status: 'fallback' };
+  }
+}
+
+export interface NativeCameraCaptureResult {
+  status: 'ok' | 'cancelled' | 'error';
+  dataUrl?: string;
+  message?: string;
+}
+
+/**
+ * Captures a real photo using the native Android Camera app via @capacitor/camera.
+ * Serves both as a first-class native capture option and a reliable fallback if WebView
+ * getUserMedia fails or is blocked by a device's Camera HAL.
+ */
+export async function captureNativeAndroidPhoto(): Promise<NativeCameraCaptureResult> {
+  if (!isNativePlatform()) {
+    return {
+      status: 'error',
+      message: 'Kamera native hanya tersedia pada aplikasi Android terinstal.',
+    };
+  }
+
+  try {
+    const photo = await Camera.getPhoto({
+      source: CameraSource.Camera,
+      resultType: CameraResultType.DataUrl,
+      quality: 92,
+      correctOrientation: true,
+      allowEditing: false,
+      saveToGallery: false,
+    });
+
+    if (photo.dataUrl) {
+      return { status: 'ok', dataUrl: photo.dataUrl };
+    }
+    return {
+      status: 'error',
+      message: 'Foto dari kamera native tidak berisi data gambar yang valid.',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/cancel|dismiss|no image/i.test(msg)) {
+      return { status: 'cancelled' };
+    }
+    if (/permission|denied/i.test(msg)) {
+      return {
+        status: 'error',
+        message:
+          'Izin kamera ditolak oleh sistem Android. Aktifkan izin Kamera VISCANER di Pengaturan Perangkat.',
+      };
+    }
+    return {
+      status: 'error',
+      message: msg || 'Gagal mengambil foto melalui kamera native Android.',
+    };
+  }
+}
+
+export interface NativeGalleryPickResult {
+  status: 'ok' | 'cancelled' | 'unsupported' | 'error';
+  dataUrls: string[];
+  message?: string;
+}
+
+async function webPathToDataUrl(webPath: string): Promise<string> {
+  const resp = await fetch(webPath);
+  if (!resp.ok) {
+    throw new Error('Gagal membaca gambar dari galeri Android.');
+  }
+  const blob = await resp.blob();
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Format gambar galeri tidak dapat dibaca.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file gambar galeri.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Opens Android's native photo picker via @capacitor/camera, avoiding WebView
+ * <input type="file"> OEM inconsistencies. Returns 'unsupported' on web so callers
+ * cleanly use standard file input.
+ */
+export async function pickNativeAndroidGalleryImages(
+  multiple = true
+): Promise<NativeGalleryPickResult> {
+  if (!isNativeAndroid()) {
+    return { status: 'unsupported', dataUrls: [] };
+  }
+
+  try {
+    if (multiple && typeof Camera.pickImages === 'function') {
+      const result = await Camera.pickImages({
+        quality: 92,
+        limit: 10,
+        correctOrientation: true,
+      });
+      const photos = result.photos ?? [];
+      if (photos.length === 0) {
+        return { status: 'cancelled', dataUrls: [] };
+      }
+      const dataUrls: string[] = [];
+      for (const p of photos) {
+        if (p.webPath) {
+          dataUrls.push(await webPathToDataUrl(p.webPath));
+        }
+      }
+      return dataUrls.length > 0
+        ? { status: 'ok', dataUrls }
+        : { status: 'error', dataUrls: [], message: 'Tidak ada gambar yang berhasil dimuat.' };
+    }
+
+    const single = await Camera.getPhoto({
+      source: CameraSource.Photos,
+      resultType: CameraResultType.DataUrl,
+      quality: 92,
+      correctOrientation: true,
+      allowEditing: false,
+    });
+    if (single.dataUrl) {
+      return { status: 'ok', dataUrls: [single.dataUrl] };
+    }
+    return { status: 'cancelled', dataUrls: [] };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/cancel|dismiss|no image|not selected/i.test(msg)) {
+      return { status: 'cancelled', dataUrls: [] };
+    }
+    return {
+      status: 'error',
+      dataUrls: [],
+      message: msg || 'Gagal membuka galeri Android.',
+    };
   }
 }
 
@@ -156,7 +392,7 @@ export async function saveBlobToDevice(
   }
 
   const base64Data = await blobToBase64(blob);
-  const relativePath = `AI Document Scanner/${safeName}`;
+  const relativePath = `VISCANER/${safeName}`;
 
   try {
     const writeRes = await Filesystem.writeFile({
@@ -182,7 +418,7 @@ export async function saveBlobToDevice(
     await Share.share({
       title: safeName,
       url: uriRes.uri,
-      dialogTitle: 'Simpan atau Bagikan Dokumen',
+      dialogTitle: 'Simpan atau Bagikan Dokumen VISCANER',
     });
     return { mode: 'native-share', path: uriRes.uri };
   }
@@ -217,7 +453,7 @@ export async function shareBlobViaNativeSheet(
       title,
       text,
       url: uriRes.uri,
-      dialogTitle: 'Bagikan Dokumen',
+      dialogTitle: 'Bagikan Dokumen VISCANER',
     });
     return 'shared';
   }

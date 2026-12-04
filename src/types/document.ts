@@ -199,10 +199,13 @@ export interface ScannedDocument {
   fingerprint?: string; // Duplicate prevention hash
 }
 
+export type AppLanguage = 'id' | 'en';
+
 export interface LocalUserProfile {
   id: 'local-user';
   displayName: string;
   workspaceLabel: string;
+  language?: AppLanguage;
   defaultFilter: FilterMode;
   defaultPdfSize: PdfPageSize;
   defaultPdfQuality: number;

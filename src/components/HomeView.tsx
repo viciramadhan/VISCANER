@@ -14,6 +14,8 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
+import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
+import { exportTextAsWordDoc } from '../services/pdfService';
 import type {
   DocumentFolder,
   LocalUserProfile,
@@ -21,6 +23,7 @@ import type {
   ScannedDocument,
 } from '../types/document';
 import { groupDocumentsByDate } from '../utils/formatters';
+import { getTranslations } from '../utils/i18n';
 import { DocumentCard, DocumentListItem } from './DocumentCard';
 import {
   EmptyState,
@@ -39,6 +42,7 @@ interface HomeViewProps {
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
   onScanCamera: () => void;
   onUploadFiles: (files: FileList) => void;
+  onImportDataUrls: (dataUrls: string[]) => void;
   onImportPdf: (file: File) => void;
   onOpenTools: (initialTool?: 'merge' | 'split' | 'rotate' | 'optimize') => void;
   onNavigateTab: (tab: NavTab) => void;
@@ -49,6 +53,7 @@ interface HomeViewProps {
   onToggleFavorite: (doc: ScannedDocument) => Promise<void>;
   onDeleteDocument: (doc: ScannedDocument) => void;
   onShareDocument: (doc: ScannedDocument) => Promise<void>;
+  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -59,6 +64,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   searchInputRef,
   onScanCamera,
   onUploadFiles,
+  onImportDataUrls,
   onImportPdf,
   onOpenTools,
   onNavigateTab,
@@ -69,12 +75,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onToggleFavorite,
   onDeleteDocument,
   onShareDocument,
+  onToast,
 }) => {
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const t = getTranslations(profile.language);
 
   const activeDocuments = useMemo(
     () => documents.filter((d) => !d.isTrashed),
@@ -103,12 +111,45 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const groupedDocs = useMemo(() => groupDocumentsByDate(filteredDocs), [filteredDocs]);
 
-  const handleOcrShortcut = () => {
+  const handleOpenImagePicker = async () => {
+    if (isNativeAndroid()) {
+      const res = await pickNativeAndroidGalleryImages(true);
+      if (res.status === 'ok' && res.dataUrls.length > 0) {
+        onImportDataUrls(res.dataUrls);
+        return;
+      }
+      if (res.status === 'cancelled') return;
+      if (res.status === 'error') {
+        onToast('Membuka pemilih file perangkat...', 'info');
+      }
+    }
+    imageInputRef.current?.click();
+  };
+
+  const handleOcrToTextShortcut = () => {
     const firstImageDoc = activeDocuments.find((d) => d.pages.length > 0);
     if (firstImageDoc) {
       onOpenDocumentOcr(firstImageDoc);
     } else {
-      imageInputRef.current?.click();
+      onToast('Pilih gambar atau pindai dokumen terlebih dahulu untuk menjalankan AI OCR.', 'info');
+      void handleOpenImagePicker();
+    }
+  };
+
+  const handleOcrToWordShortcut = () => {
+    const docWithOcr = activeDocuments.find((d) => d.ocrText.trim().length > 0);
+    if (docWithOcr) {
+      exportTextAsWordDoc(docWithOcr.ocrText, docWithOcr.name, `${docWithOcr.name}_OCR`);
+      onToast(`File Word (.doc) dari "${docWithOcr.name}" berhasil diekspor.`, 'success');
+      return;
+    }
+    const firstImageDoc = activeDocuments.find((d) => d.pages.length > 0);
+    if (firstImageDoc) {
+      onOpenDocumentOcr(firstImageDoc);
+      onToast('Jalankan AI OCR pada tab Teks lalu ketuk Export Word (.doc).', 'info');
+    } else {
+      onToast('Pilih gambar dokumen terlebih dahulu untuk OCR ke Word.', 'info');
+      void handleOpenImagePicker();
     }
   };
 
@@ -132,7 +173,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       label: 'Image Import',
       tone: 'green',
       icon: <ImagePlus className="w-5 h-5" />,
-      onClick: () => imageInputRef.current?.click(),
+      onClick: () => void handleOpenImagePicker(),
     },
     {
       id: 'import-pdf',
@@ -153,21 +194,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
       label: 'Image to PDF',
       tone: 'yellow',
       icon: <FileOutput className="w-5 h-5" />,
-      onClick: () => imageInputRef.current?.click(),
+      onClick: () => void handleOpenImagePicker(),
     },
     {
       id: 'ocr-word',
       label: 'OCR to Word',
       tone: 'sky',
       icon: <FileType2 className="w-5 h-5" />,
-      onClick: handleOcrShortcut,
+      onClick: handleOcrToWordShortcut,
     },
     {
       id: 'ocr-text',
       label: 'OCR to Text',
       tone: 'mint',
       icon: <ScanText className="w-5 h-5" />,
-      onClick: handleOcrShortcut,
+      onClick: handleOcrToTextShortcut,
     },
   ];
 
@@ -176,7 +217,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp"
+        accept="image/*"
         multiple
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
@@ -184,7 +225,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             e.target.value = '';
           }
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={pdfInputRef}
@@ -195,20 +236,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
           if (f) onImportPdf(f);
           e.target.value = '';
         }}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Top Search & Desktop Welcome Row */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
         <div className="hidden lg:block min-w-0">
           <h1 className="font-display text-2xl font-bold text-[#172033] tracking-tight truncate">
-            Halo, {profile.displayName}
+            {t.hello}, {profile.displayName}
           </h1>
           <p className="text-sm text-[#7A8495]">
             <span className="font-mono tabular-nums text-[#172033] font-medium">
               {activeDocuments.length}
             </span>{' '}
-            dokumen tersimpan lokal · siap dipindai kapan saja
+            {t.localDocsReady}
           </p>
         </div>
 
@@ -216,12 +257,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
           value={query}
           onChange={setQuery}
           inputRef={searchInputRef}
-          placeholder="Cari nama file, kategori, atau teks OCR..."
+          placeholder={t.searchPlaceholder}
           className="w-full lg:max-w-sm"
         />
       </div>
 
-      {/* 8-Feature Pastel Quick Access Grid (Matches Visual Reference Center Phone) */}
+      {/* 8-Feature Pastel Quick Access Grid */}
       <section aria-label="Akses Cepat">
         <FeatureGrid items={quickFeatures} variant="compact" />
       </section>
@@ -230,7 +271,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       <section className="space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <h2 className="font-display text-lg font-bold text-[#172033]">Recent Docs</h2>
+            <h2 className="font-display text-lg font-bold text-[#172033]">{t.recentDocs}</h2>
             {activeDocuments.length > 0 && (
               <span className="font-mono text-xs tabular-nums text-[#7A8495]">
                 ({filteredDocs.length})
@@ -273,7 +314,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   onClick={() => onNavigateTab('documents')}
                   className="text-xs font-semibold text-[#287FF5] hover:text-[#1C6FE0] px-2 py-2 min-h-[38px] whitespace-nowrap"
                 >
-                  Lihat Semua
+                  {t.viewAll}
                 </button>
               </>
             )}
@@ -293,7 +334,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <Camera className="w-4 h-4" />
                   Smart Scan
                 </PrimaryButton>
-                <SecondaryButton onClick={() => imageInputRef.current?.click()}>
+                <SecondaryButton onClick={() => void handleOpenImagePicker()}>
                   <Upload className="w-4 h-4 text-[#287FF5]" />
                   Unggah Gambar
                 </SecondaryButton>

@@ -303,6 +303,11 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const handlePointerDownCorner = (key: CornerKey) => (e: React.PointerEvent) => {
     e.stopPropagation();
     e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported in test/browser environment
+    }
     if (currentSettings) {
       dragSnapshotRef.current = cloneSettings(currentSettings);
     }
@@ -432,14 +437,14 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const canRedo = (redoStacks[activeIndex]?.length ?? 0) > 0;
 
   return (
-    <div className="min-h-screen bg-[#F7F9FC] text-[#172033] flex flex-col">
+    <div className="min-h-[100dvh] lg:h-[100dvh] bg-[#F7F9FC] text-[#172033] flex flex-col">
       {/* Minimalist White Editor Header */}
-      <header className="sticky top-0 z-30 bg-white border-b border-[#E8EDF4] px-3 sm:px-5 h-[60px] flex items-center justify-between gap-2 pt-safe">
+      <header className="sticky top-0 z-30 bg-white border-b border-[#E8EDF4] px-3 sm:px-5 min-h-[60px] flex items-center justify-between gap-2 pt-safe">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
             onClick={onCancel}
-            className="btn-press min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] shrink-0"
+            className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] shrink-0"
             aria-label="Cancel"
           >
             <ArrowLeft className="w-5 h-5" />
@@ -510,9 +515,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       </header>
 
       {/* Main White/Soft-Gray Document Workspace */}
-      <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
+      <div className="flex-1 flex flex-col lg:flex-row lg:overflow-hidden">
         {/* Central Large Document Preview Stage */}
-        <div className="relative flex-1 bg-[#F7F9FC] p-4 sm:p-6 flex flex-col items-center justify-center overflow-hidden min-h-[340px]">
+        <div className="relative flex-1 bg-[#F7F9FC] p-3 sm:p-6 flex flex-col items-center justify-center min-h-[320px] lg:overflow-hidden">
           {editorTab === 'crop' ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3">
               {/* Zoom & Auto-Detect Floating Controls */}

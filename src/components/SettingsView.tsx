@@ -1,16 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Check,
   Database,
+  Download,
+  Globe,
   HardDrive,
+  Info,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   Tag,
   Trash2,
+  Upload,
   User,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
@@ -21,7 +28,11 @@ import {
 } from '../services/apiConfig';
 import { isCameraSupported } from '../services/cameraService';
 import { dbService } from '../services/dbService';
-import { getRuntimePlatformLabel, isNativePlatform } from '../services/nativeBridge';
+import {
+  getRuntimePlatformLabel,
+  isNativePlatform,
+  saveBlobToDevice,
+} from '../services/nativeBridge';
 import {
   getOpenCVSource,
   getOpenCVStatus,
@@ -32,6 +43,7 @@ import {
 import { validatePdfBytes } from '../services/pdfService';
 import {
   DEFAULT_CATEGORIES,
+  type AppLanguage,
   type BackupMetadataRecord,
   type CaptureResolutionPreset,
   type FilterMode,
@@ -39,13 +51,16 @@ import {
   type PdfPageSize,
 } from '../types/document';
 import { formatBytes, formatDocumentDate } from '../utils/formatters';
+import { ANDROID_PACKAGE_ID, APP_VERSION, getTranslations } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
 import { PrimaryButton, SecondaryButton } from './ui/DesignPrimitives';
+import { ViscanerLogo } from './ui/ViscanerLogo';
 
 interface SettingsViewProps {
   profile: LocalUserProfile;
   onUpdateProfile: (next: LocalUserProfile) => void;
   onClearAllDocuments: () => Promise<void>;
+  onReloadDocuments?: () => Promise<void>;
   onReplayOnboarding: () => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
@@ -61,9 +76,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   profile,
   onUpdateProfile,
   onClearAllDocuments,
+  onReloadDocuments,
   onReplayOnboarding,
   onToast,
 }) => {
+  const t = getTranslations(profile.language);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [language, setLanguage] = useState<AppLanguage>(profile.language ?? 'id');
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [workspaceLabel, setWorkspaceLabel] = useState(profile.workspaceLabel);
   const [defaultFilter, setDefaultFilter] = useState<FilterMode>(profile.defaultFilter);
@@ -79,9 +99,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newCategoryInput, setNewCategoryInput] = useState('');
 
   const [saving, setSaving] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [cvStatus, setCvStatus] = useState<OpenCVStatus>(getOpenCVStatus());
   const [backupMeta, setBackupMeta] = useState<BackupMetadataRecord | undefined>(undefined);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [backendStatus, setBackendStatus] = useState<{
+    state: 'idle' | 'checking' | 'connected' | 'unreachable';
+    message: string;
+  }>({
+    state: 'idle',
+    message: 'Belum diperiksa. Ketuk "Periksa Koneksi" untuk menguji server AI OCR.',
+  });
+
   const [stats, setStats] = useState<{
     documentCount: number;
     trashedCount: number;
@@ -113,7 +145,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       id: 'api',
       label: 'Backend Server & API Health',
       status: 'NOT TESTED',
-      detail: 'Memeriksa endpoint /api/health pada server lokal.',
+      detail: 'Memeriksa endpoint /api/health pada server proxy.',
     },
     {
       id: 'vision',
@@ -129,15 +161,125 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
   ]);
 
+  const refreshStats = async () => {
+    const [s, meta] = await Promise.all([
+      dbService.getStorageStats(),
+      dbService.getBackupMetadata(),
+    ]);
+    setStats(s);
+    setBackupMeta(meta);
+  };
+
   useEffect(() => {
-    void Promise.all([dbService.getStorageStats(), dbService.getBackupMetadata()]).then(
-      ([s, meta]) => {
-        setStats(s);
-        setBackupMeta(meta);
-      }
-    );
-    return subscribeOpenCVStatus(setCvStatus);
+    void refreshStats();
+    const unsubCv = subscribeOpenCVStatus(setCvStatus);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      unsubCv();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, []);
+
+  const handleLanguageChange = async (nextLang: AppLanguage) => {
+    setLanguage(nextLang);
+    try {
+      const updated = await dbService.saveUserProfile({ language: nextLang });
+      onUpdateProfile(updated);
+      onToast(
+        nextLang === 'en'
+          ? 'Language switched to English.'
+          : 'Bahasa aplikasi diubah ke Bahasa Indonesia.',
+        'success'
+      );
+    } catch {
+      onToast('Gagal menyimpan pilihan bahasa.', 'error');
+    }
+  };
+
+  const handleExportBackup = async () => {
+    setBackupBusy(true);
+    try {
+      const json = await dbService.exportBackupJson();
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const res = await saveBlobToDevice(blob, `VISCANER_Backup_${dateStr}.json`);
+      await refreshStats();
+      onToast(
+        res.mode === 'native-documents'
+          ? 'Backup JSON disimpan ke folder Documents/VISCANER.'
+          : 'File backup JSON VISCANER berhasil diekspor.',
+        'success'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal mengekspor backup JSON.', 'error');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleImportBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBackupBusy(true);
+    try {
+      const text = await file.text();
+      const result = await dbService.importBackupJson(text, 'keep-both');
+      if (onReloadDocuments) {
+        await onReloadDocuments();
+      }
+      await refreshStats();
+      onToast(
+        `Pemulihan selesai: ${result.imported} dokumen dan ${result.foldersImported} folder dipulihkan.`,
+        'success'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'File backup JSON tidak valid.', 'error');
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleCheckBackend = async () => {
+    setBackendStatus({ state: 'checking', message: 'Menghubungi endpoint /api/health...' });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7000);
+    const started = performance.now();
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error('Perangkat sedang offline.');
+      }
+      const resp = await fetch(resolveApiUrl('/api/health'), { signal: controller.signal });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as { ok?: boolean; version?: string };
+      if (!data.ok) throw new Error('Respons server tidak valid.');
+      const ms = Math.round(performance.now() - started);
+      setBackendStatus({
+        state: 'connected',
+        message: `Terhubung ke backend VISCANER (${ms} ms). AI OCR dan Ringkasan siap digunakan.`,
+      });
+    } catch (err) {
+      const isAbort =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
+      setBackendStatus({
+        state: 'unreachable',
+        message: isAbort
+          ? 'Koneksi timeout (7 detik). Periksa URL Server Proxy AI OCR atau koneksi internet.'
+          : err instanceof Error
+            ? `Backend belum terhubung (${err.message}). Fitur scan, crop, filter, dan PDF tetap berjalan penuh secara offline.`
+            : 'Backend belum terhubung.',
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
 
   const handleAddCategory = () => {
     const trimmed = newCategoryInput.trim();
@@ -158,6 +300,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSaving(true);
     try {
       const updated = await dbService.saveUserProfile({
+        language,
         displayName: displayName.trim() || 'Pengguna Lokal',
         workspaceLabel: workspaceLabel.trim() || 'Ruang Dokumen Pribadi',
         defaultFilter,
@@ -178,8 +321,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleClear = async () => {
     await onClearAllDocuments();
-    const freshStats = await dbService.getStorageStats();
-    setStats(freshStats);
+    await refreshStats();
     setConfirmClear(false);
   };
 
@@ -235,7 +377,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         label: 'Backend Server & API Health',
         status: ok ? 'PASS' : 'FAIL',
         detail: ok
-          ? `Server aktif (${json.service || 'VISCANER'} v${json.version || '2.0'}) — endpoint /api/ocr dan /api/ai/* siap.`
+          ? `Server aktif (${json.service || 'VISCANER'} v${json.version || APP_VERSION}) — endpoint /api/ocr dan /api/ai/* siap.`
           : 'Respons health check tidak valid.',
       });
     } catch (err) {
@@ -296,7 +438,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       status: 'NOT TESTED',
       detail: camApi
         ? 'MediaDevices API tersedia, namun izin & tangkapan kamera fisik harus diuji langsung di layar Scan.'
-        : 'Browser ini tidak mengekspos MediaDevices API (gunakan unggah gambar).',
+        : 'Browser ini tidak mengekspos MediaDevices API (gunakan Kamera Native atau Galeri).',
     });
 
     setQaChecks(results);
@@ -315,17 +457,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="space-y-6 max-w-3xl">
+      <input
+        ref={backupInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={(e) => void handleImportBackupFile(e)}
+        className="sr-only"
+      />
+
       <div>
-        <h1 className="font-display text-2xl font-bold text-[#172033]">Pengaturan</h1>
-        <p className="text-sm text-[#7A8495] mt-0.5">
-          Profil lokal, preferensi pemindaian, kapasitas penyimpanan perangkat, dan diagnostik mesin.
-        </p>
+        <h1 className="font-display text-2xl font-bold text-[#172033]">{t.settingsTitle}</h1>
+        <p className="text-sm text-[#7A8495] mt-0.5">{t.settingsSubtitle}</p>
       </div>
 
-      {/* Local Storage Space Card (inspired by reference Storage Space screen) */}
+      {/* Language Selector Card */}
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="w-11 h-11 rounded-2xl bg-[#EAF3FF] text-[#287FF5] flex items-center justify-center shrink-0">
+            <Globe className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-bold text-[#172033]">{t.languageLabel}</h2>
+            <p className="text-xs text-[#7A8495]">{t.languageHint}</p>
+          </div>
+        </div>
+        <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-[#F2F5FA] self-start sm:self-auto">
+          {(
+            [
+              ['id', 'Indonesia'],
+              ['en', 'English'],
+            ] as const
+          ).map(([code, label]) => (
+            <button
+              key={code}
+              type="button"
+              onClick={() => void handleLanguageChange(code)}
+              className={`btn-press px-4 py-2 rounded-xl text-xs font-semibold min-h-[38px] transition-colors ${
+                language === code
+                  ? 'bg-white text-[#287FF5] shadow-xs'
+                  : 'text-[#7A8495] hover:text-[#172033]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Local Storage Space & Backup/Restore Card */}
       {stats && (
-        <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-6 space-y-5">
-          <div className="flex items-center justify-between gap-2">
+        <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-3">
               <div className="w-11 h-11 rounded-2xl bg-[#EAF3FF] text-[#287FF5] flex items-center justify-center">
                 <Database className="w-5 h-5" />
@@ -335,7 +517,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Local Storage Space
                 </h2>
                 <p className="text-xs text-[#7A8495]">
-                  Arsip permanen di IndexedDB perangkat ini
+                  Arsip permanen di IndexedDB perangkat ini (viscaner-local-db)
                 </p>
               </div>
             </div>
@@ -393,14 +575,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="flex items-center gap-2 rounded-2xl bg-[#FFF6E4] border border-[#F2B94B]/30 px-3.5 py-2.5 text-xs text-[#172033]">
                   <AlertTriangle className="w-4 h-4 text-[#E6A024] shrink-0" />
                   <span>
-                    Kapasitas browser mendekati batas kuota. Buat backup JSON dan kosongkan Sampah.
+                    Kapasitas penyimpanan mendekati batas kuota. Buat backup JSON dan kosongkan Sampah.
                   </span>
                 </div>
               )}
             </div>
           )}
 
-          <div className="pt-2 border-t border-[#E8EDF4]">
+          {/* Direct Backup & Restore Controls */}
+          <div className="pt-3 border-t border-[#E8EDF4] space-y-3">
+            <div>
+              <p className="text-sm font-semibold text-[#172033]">{t.backupTitle}</p>
+              <p className="text-xs text-[#7A8495]">{t.backupDescription}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <PrimaryButton size="sm" loading={backupBusy} onClick={() => void handleExportBackup()}>
+                <Download className="w-3.5 h-3.5" />
+                {t.exportBackup}
+              </PrimaryButton>
+              <SecondaryButton
+                size="sm"
+                disabled={backupBusy}
+                onClick={() => backupInputRef.current?.click()}
+              >
+                <Upload className="w-3.5 h-3.5 text-[#287FF5]" />
+                {t.importBackup}
+              </SecondaryButton>
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-[#E8EDF4]">
             {!confirmClear ? (
               <button
                 type="button"
@@ -419,7 +623,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleClear()}
-                  className="rounded-xl bg-[#EB6464] hover:bg-[#D95151] px-3.5 py-2 text-xs font-semibold text-white min-h-[38px]"
+                  className="rounded-xl bg-[#EB6464] hover:bg-[#D95151] px-3.5 py-2 text-xs font-semibold text-white min-h-[40px]"
                 >
                   Ya, Hapus Semua
                 </button>
@@ -435,7 +639,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Profile & Scanner Preferences */}
       <form
         onSubmit={(e) => void handleSave(e)}
-        className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-6 space-y-5"
+        className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-5"
       >
         <div className="flex items-center gap-2.5">
           <User className="w-5 h-5 text-[#287FF5]" />
@@ -565,7 +769,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }}
               placeholder="Contoh: Pajak, Medis, Kuliah..."
               maxLength={32}
-              className="flex-1 rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3.5 py-2 text-xs text-[#172033] min-h-[40px]"
+              className="flex-1 rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3.5 py-2 text-xs text-[#172033] min-h-[42px]"
             />
             <SecondaryButton size="sm" onClick={handleAddCategory}>
               <Plus className="w-3.5 h-3.5 text-[#287FF5]" />
@@ -584,7 +788,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     onClick={() => setCustomCategories((prev) => prev.filter((c) => c !== cat))}
                     aria-label={`Hapus kategori ${cat}`}
-                    className="text-[#7A8495] hover:text-[#EB6464]"
+                    className="text-[#7A8495] hover:text-[#EB6464] p-0.5"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -600,60 +804,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </PrimaryButton>
       </form>
 
-      {/* Computer Vision, PWA & Onboarding */}
-      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-6 space-y-4">
-        <div className="flex items-center gap-2.5">
-          <HardDrive className="w-5 h-5 text-[#287FF5]" />
-          <h2 className="font-display text-base font-bold text-[#172033]">
-            Mesin Vision, PWA & Panduan
-          </h2>
-        </div>
-
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
-          <div>
-            <p className="text-sm font-semibold text-[#172033]">Deteksi Sudut & Perspektif</p>
-            <p className="text-xs text-[#7A8495]">{cvLabel}</p>
+      {/* API / Backend Connection Status & Vision Engine */}
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <HardDrive className="w-5 h-5 text-[#287FF5]" />
+            <h2 className="font-display text-base font-bold text-[#172033]">
+              {t.backendStatusTitle}
+            </h2>
           </div>
-          <SecondaryButton
-            size="sm"
-            disabled={cvStatus === 'ready' || cvStatus === 'loading'}
-            onClick={() => void loadOpenCV()}
+          <span
+            className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+              isOnline ? 'text-[#38B87C]' : 'text-[#EB6464]'
+            }`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-[#287FF5] ${cvStatus === 'loading' ? 'animate-spin' : ''}`} />
-            {cvStatus === 'ready' ? 'OpenCV Siap' : 'Muat OpenCV.js'}
-          </SecondaryButton>
+            {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+            {isOnline ? t.online : t.offline}
+          </span>
         </div>
 
-        {!isNativePlatform() && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
-            <div>
-              <p className="text-sm font-semibold text-[#172033]">Instalasi Aplikasi PWA</p>
-              <p className="text-xs text-[#7A8495]">
-                Pasang ke layar utama ponsel atau desktop untuk akses cepat.
+        <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold text-[#172033]">
+                Runtime: {getRuntimePlatformLabel()}
+              </p>
+              <p
+                className={`text-xs ${
+                  backendStatus.state === 'connected'
+                    ? 'text-[#38B87C]'
+                    : backendStatus.state === 'unreachable'
+                      ? 'text-[#EB6464]'
+                      : 'text-[#7A8495]'
+                }`}
+              >
+                {backendStatus.message}
               </p>
             </div>
-            <PWAInstallButton variant="card" />
+            <SecondaryButton
+              size="sm"
+              loading={backendStatus.state === 'checking'}
+              onClick={() => void handleCheckBackend()}
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[#287FF5]" />
+              {t.checkBackend}
+            </SecondaryButton>
           </div>
-        )}
 
-        <div className="py-2 border-b border-[#E8EDF4] space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p className="text-sm font-semibold text-[#172033]">
-                Server Proxy AI OCR (Mode APK Android)
-              </p>
-              <p className="text-xs text-[#7A8495]">
-                Runtime: {getRuntimePlatformLabel()} · Kunci Gemini API tetap aman di server, tidak pernah ditanam di APK.
-              </p>
-            </div>
-          </div>
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="url"
               value={apiProxyInput}
               onChange={(e) => setApiProxyInput(e.target.value)}
               placeholder="https://backend-anda.run.app (kosongkan untuk origin web bawaan)"
-              className="flex-1 rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] px-3.5 py-2.5 text-xs text-[#172033] placeholder:text-[#7A8495] focus:bg-white focus:border-[#287FF5] focus:outline-none min-h-[42px]"
+              className="flex-1 rounded-2xl border border-[#E8EDF4] bg-white px-3.5 py-2.5 text-xs text-[#172033] placeholder:text-[#7A8495] focus:border-[#287FF5] focus:outline-none min-h-[44px]"
             />
             <SecondaryButton
               size="sm"
@@ -676,13 +880,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Simpan URL
             </SecondaryButton>
           </div>
+          <p className="text-[11px] text-[#7A8495] flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#38B87C] shrink-0" />
+            Kunci Gemini API disimpan sepenuhnya di server proxy — tidak pernah ditanam di dalam APK.
+          </p>
         </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
+          <div>
+            <p className="text-sm font-semibold text-[#172033]">Deteksi Sudut & Perspektif</p>
+            <p className="text-xs text-[#7A8495]">{cvLabel}</p>
+          </div>
+          <SecondaryButton
+            size="sm"
+            disabled={cvStatus === 'ready' || cvStatus === 'loading'}
+            onClick={() => void loadOpenCV()}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#287FF5] ${cvStatus === 'loading' ? 'animate-spin' : ''}`} />
+            {cvStatus === 'ready' ? 'OpenCV Siap' : 'Muat OpenCV.js'}
+          </SecondaryButton>
+        </div>
+
+        {!isNativePlatform() && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-2 border-b border-[#E8EDF4]">
+            <div>
+              <p className="text-sm font-semibold text-[#172033]">Instalasi Aplikasi PWA</p>
+              <p className="text-xs text-[#7A8495]">
+                Pasang VISCANER ke layar utama ponsel atau desktop untuk akses cepat.
+              </p>
+            </div>
+            <PWAInstallButton variant="card" />
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
           <div>
             <p className="text-sm font-semibold text-[#172033]">Panduan Pengenalan (Onboarding)</p>
             <p className="text-xs text-[#7A8495]">
-              Lihat kembali 3 halaman pengantar fitur utama aplikasi.
+              Lihat kembali 3 halaman pengantar fitur utama VISCANER.
             </p>
           </div>
           <SecondaryButton size="sm" onClick={onReplayOnboarding}>
@@ -693,7 +928,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </section>
 
       {/* Honest Runtime QA & Diagnostics Panel */}
-      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-6 space-y-4">
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Activity className="w-5 h-5 text-[#287FF5]" />
@@ -737,6 +972,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* About VISCANER Card */}
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">
+        <div className="flex items-center gap-3.5">
+          <ViscanerLogo size="md" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-lg font-extrabold tracking-tight text-[#172033]">
+                VISCANER
+              </h2>
+              <span className="font-mono text-xs font-semibold text-[#287FF5]">
+                v{APP_VERSION}
+              </span>
+            </div>
+            <p className="text-xs text-[#7A8495]">{t.aboutTitle}</p>
+          </div>
+        </div>
+
+        <p className="text-xs text-[#7A8495] leading-relaxed">{t.aboutDescription}</p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] px-3.5 py-2.5">
+            <span className="text-[#7A8495] block">Package ID Android</span>
+            <span className="font-mono font-semibold text-[#172033]">{ANDROID_PACKAGE_ID}</span>
+          </div>
+          <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] px-3.5 py-2.5">
+            <span className="text-[#7A8495] block">Penyimpanan Lokal</span>
+            <span className="font-mono font-semibold text-[#172033]">IndexedDB · Offline-First</span>
+          </div>
+        </div>
+
+        <p className="text-[11px] text-[#7A8495] flex items-center gap-1.5">
+          <Info className="w-3.5 h-3.5 text-[#287FF5] shrink-0" />
+          Seluruh pemindaian, crop, filter, dan PDF diproses lokal di perangkat Anda.
+        </p>
       </section>
     </div>
   );

@@ -127,7 +127,7 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#172033]/40 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#172033]/50 p-0 sm:p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
@@ -146,13 +146,13 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Tutup"
-              className="p-2 rounded-xl text-[#7A8495] hover:bg-[#F7F9FC] hover:text-[#172033] min-w-[38px] min-h-[38px] flex items-center justify-center"
+              className="p-2 rounded-xl text-[#7A8495] hover:bg-[#F7F9FC] hover:text-[#172033] min-w-[44px] min-h-[44px] flex items-center justify-center"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         )}
-        <div className="p-5 max-h-[82vh] overflow-y-auto">{children}</div>
+        <div className="p-5 max-h-[82dvh] overflow-y-auto overscroll-contain">{children}</div>
       </div>
     </div>
   );
@@ -182,7 +182,7 @@ export const ConfirmationDialog: React.FC<ConfirmationDialogProps> = ({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#172033]/45 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#172033]/50 p-4"
       onClick={onCancel}
       role="dialog"
       aria-modal="true"
@@ -200,7 +200,7 @@ export const ConfirmationDialog: React.FC<ConfirmationDialogProps> = ({
           <button
             type="button"
             onClick={onConfirm}
-            className={`btn-press rounded-xl px-4 py-2 text-xs font-semibold text-white min-h-[38px] whitespace-nowrap ${
+            className={`btn-press rounded-xl px-4 py-2 text-xs font-semibold text-white min-h-[40px] whitespace-nowrap ${
               tone === 'danger'
                 ? 'bg-[#EB6464] hover:bg-[#D95151]'
                 : 'bg-[#287FF5] hover:bg-[#1C6FE0]'

@@ -35,6 +35,7 @@ import {
   triggerBlobDownload,
   validatePdfBytes,
 } from '../services/pdfService';
+import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import type { BackupMetadataRecord, ScannedDocument } from '../types/document';
 import { formatBytes, formatDocumentDate } from '../utils/formatters';
 import { PrimaryButton, SecondaryButton } from './ui/DesignPrimitives';
@@ -47,6 +48,7 @@ interface ToolsViewProps {
   initialTool?: ActiveToolPanel;
   onStartCamera: () => void;
   onUploadFiles: (files: FileList) => void;
+  onImportDataUrls?: (dataUrls: string[]) => void;
   onImportPdf: (file: File) => void;
   onOpenForOcr: (doc: ScannedDocument) => void;
   onOpenDocument: (doc: ScannedDocument) => void;
@@ -72,6 +74,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   documents,
   initialTool = 'merge',
   onUploadFiles,
+  onImportDataUrls,
   onOpenForOcr,
   onOpenDocument,
   onReloadDocuments,
@@ -141,12 +144,25 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     }, 60);
   };
 
+  const handleOpenImagePicker = async () => {
+    if (isNativeAndroid() && onImportDataUrls) {
+      const res = await pickNativeAndroidGalleryImages(true);
+      if (res.status === 'ok' && res.dataUrls.length > 0) {
+        onImportDataUrls(res.dataUrls);
+        return;
+      }
+      if (res.status === 'cancelled') return;
+    }
+    imageInputRef.current?.click();
+  };
+
   const handleOcrToText = () => {
     const target = activeDocuments.find((d) => d.pages.length > 0);
     if (target) {
       onOpenForOcr(target);
     } else {
-      imageInputRef.current?.click();
+      onToast('Pilih gambar dokumen terlebih dahulu untuk menjalankan AI OCR.', 'info');
+      void handleOpenImagePicker();
     }
   };
 
@@ -162,7 +178,8 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       onOpenForOcr(target);
       onToast('Jalankan AI OCR terlebih dahulu lalu klik Export Word (.doc).', 'info');
     } else {
-      imageInputRef.current?.click();
+      onToast('Pilih gambar dokumen terlebih dahulu untuk OCR ke Word.', 'info');
+      void handleOpenImagePicker();
     }
   };
 
@@ -174,7 +191,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       onOpenDocument(multiDoc);
       onToast(`Atur urutan halaman "${multiDoc.name}" langsung di pratinjau.`, 'info');
     } else {
-      imageInputRef.current?.click();
+      void handleOpenImagePicker();
       onToast('Unggah beberapa gambar terlebih dahulu untuk mengatur urutan halaman.', 'info');
     }
   };
@@ -528,7 +545,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       description: 'Ubah beberapa foto JPG/PNG menjadi satu dokumen PDF.',
       tone: 'green',
       icon: <FileOutput className="w-5 h-5" />,
-      onClick: () => imageInputRef.current?.click(),
+      onClick: () => void handleOpenImagePicker(),
     },
     {
       id: 'ocr-text',
@@ -563,7 +580,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp"
+        accept="image/*"
         multiple
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
@@ -571,7 +588,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
             e.target.value = '';
           }
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={mergePdfInputRef}
@@ -584,7 +601,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
             e.target.value = '';
           }
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={singlePdfInputRef}
@@ -595,25 +612,25 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           if (f) void handleLoadSinglePdf(f);
           e.target.value = '';
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={compressImageInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp"
+        accept="image/*"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (f) void handleCompressImageFile(f);
           e.target.value = '';
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={backupInputRef}
         type="file"
         accept="application/json,.json"
         onChange={(e) => void handleSelectBackupFile(e)}
-        className="hidden"
+        className="sr-only"
       />
 
       <div>

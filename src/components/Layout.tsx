@@ -4,12 +4,13 @@ import {
   Camera,
   Check,
   Loader2,
-  ScanLine,
 } from 'lucide-react';
 import type { LocalUserProfile, NavTab, SaveStatus } from '../types/document';
+import { getTranslations } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AppHeader } from './ui/AppHeader';
 import { BottomNavigation, PRIMARY_NAV_ITEMS } from './ui/BottomNavigation';
+import { ViscanerLogo } from './ui/ViscanerLogo';
 
 interface LayoutProps {
   activeTab: NavTab;
@@ -34,6 +35,7 @@ export const Layout: React.FC<LayoutProps> = ({
   saveStatus,
   children,
 }) => {
+  const t = getTranslations(profile.language);
   const initials =
     profile.displayName
       .split(/\s+/)
@@ -48,7 +50,7 @@ export const Layout: React.FC<LayoutProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs text-[#7A8495]">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#287FF5]" />
-          Menyimpan lokal...
+          {t.savingLocal}
         </span>
       );
     }
@@ -56,29 +58,30 @@ export const Layout: React.FC<LayoutProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs text-[#38B87C]">
           <Check className="w-3.5 h-3.5" />
-          Tersimpan di perangkat
+          {t.savedOnDevice}
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1.5 text-xs text-[#EB6464]">
         <AlertTriangle className="w-3.5 h-3.5" />
-        Gagal menyimpan
+        {t.saveFailed}
       </span>
     );
   };
 
   return (
-    <div className="min-h-screen bg-[#F7F9FC] text-[#172033] flex flex-col lg:flex-row">
+    <div className="min-h-[100dvh] bg-[#F7F9FC] text-[#172033] flex flex-col lg:flex-row">
       {/* Desktop Minimalist White & Blue Navigation Rail */}
       <aside className="hidden lg:flex lg:flex-col lg:w-[252px] lg:shrink-0 lg:fixed lg:inset-y-0 bg-white border-r border-[#E8EDF4] z-30">
         <div className="px-5 pt-6 pb-5 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-2xl bg-[#287FF5] shadow-sm flex items-center justify-center shrink-0">
-            <ScanLine className="w-5 h-5 text-white" />
-          </div>
+          <ViscanerLogo size="md" />
           <div className="min-w-0">
-            <span className="block font-display text-[15px] font-bold tracking-tight text-[#172033] truncate">
-              AI Document Scanner
+            <span className="block font-display text-[17px] font-extrabold tracking-tight text-[#172033] truncate">
+              VISCANER
+            </span>
+            <span className="block text-[11px] font-medium text-[#7A8495] truncate">
+              Document Scanner & OCR
             </span>
           </div>
         </div>
@@ -90,7 +93,7 @@ export const Layout: React.FC<LayoutProps> = ({
             className="btn-press w-full flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] text-white shadow-fab px-4 py-3 text-sm font-semibold min-h-[48px] whitespace-nowrap"
           >
             <Camera className="w-4 h-4 shrink-0" />
-            Smart Scan
+            {t.smartScan}
           </button>
         </div>
 
@@ -121,7 +124,7 @@ export const Layout: React.FC<LayoutProps> = ({
                       isActive ? 'text-[#287FF5]' : 'text-[#7A8495]'
                     }`}
                   />
-                  {item.label}
+                  {t.nav[item.id]}
                 </span>
                 {badgeCount !== null && badgeCount > 0 && (
                   <span
@@ -173,8 +176,8 @@ export const Layout: React.FC<LayoutProps> = ({
         onOpenSettings={() => onSelectTab('settings')}
       />
 
-      {/* Centered Proportional Main Workspace */}
-      <main className="flex-1 lg:pl-[252px] pb-28 lg:pb-10 min-w-0">
+      {/* Centered Proportional Main Workspace (pb-36 clears mobile BottomNav + Camera FAB) */}
+      <main className="flex-1 lg:pl-[252px] pb-36 lg:pb-10 min-w-0">
         <div className="max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-7 animate-view-in">
           {children}
         </div>
@@ -183,6 +186,7 @@ export const Layout: React.FC<LayoutProps> = ({
       {/* Mobile 5-Tab Bottom Navigation + Floating Blue Camera FAB */}
       <BottomNavigation
         activeTab={activeTab}
+        language={profile.language}
         onSelectTab={onSelectTab}
         onStartScan={onStartScan}
         showFab={activeTab !== 'settings'}

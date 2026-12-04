@@ -213,6 +213,7 @@ export const DEFAULT_USER_PROFILE: LocalUserProfile = {
   id: 'local-user',
   displayName: 'Pengguna Lokal',
   workspaceLabel: 'Ruang Dokumen Pribadi',
+  language: 'id',
   defaultFilter: 'magic',
   defaultPdfSize: 'a4',
   defaultPdfQuality: 0.88,

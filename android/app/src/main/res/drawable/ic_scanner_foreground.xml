@@ -4,51 +4,40 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Document Sheet -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M34,26 L64,26 L74,36 L74,80 C74,82.2 72.2,84 70,84 L38,84 C35.8,84 34,82.2 34,80 Z" />
-    <!-- Folded Corner -->
-    <path
-        android:fillColor="#D9E8FF"
-        android:pathData="M64,26 L64,36 L74,36 Z" />
-    <!-- Document Lines -->
-    <path
-        android:fillColor="#287FF5"
-        android:pathData="M42,42 L60,42 L60,45.5 L42,45.5 Z" />
-    <path
-        android:fillColor="#94BDFC"
-        android:pathData="M42,50 L66,50 L66,53 L42,53 Z" />
-    <path
-        android:fillColor="#94BDFC"
-        android:pathData="M42,57.5 L62,57.5 L62,60.5 L42,60.5 Z" />
-    <!-- Scan Beam -->
-    <path
-        android:fillColor="#38B87C"
-        android:pathData="M29,65 L79,65 L79,69 L29,69 Z" />
-    <!-- Corner Brackets -->
+    <!-- VISCANER Scan Frame Corner Brackets -->
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.2"
+        android:strokeWidth="3.6"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M25,35 L25,25 L35,25" />
+        android:pathData="M26,38 L26,28 C26,26.9 26.9,26 28,26 L38,26" />
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.2"
+        android:strokeWidth="3.6"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M83,35 L83,25 L73,25" />
+        android:pathData="M82,38 L82,28 C82,26.9 81.1,26 80,26 L70,26" />
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.2"
+        android:strokeWidth="3.6"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M25,73 L25,83 L35,83" />
+        android:pathData="M26,70 L26,80 C26,81.1 26.9,82 28,82 L38,82" />
     <path
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="3.2"
+        android:strokeWidth="3.6"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M83,73 L83,83 L73,83" />
+        android:pathData="M82,70 L82,80 C82,81.1 81.1,82 80,82 L70,82" />
+    <!-- VISCANER Geometric V Brand Mark -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="8.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M37,37 L54,73 L71,37" />
+    <!-- Emerald Scanner Beam Accent -->
+    <path
+        android:fillColor="#6EE7B7"
+        android:pathData="M31,54.5 L77,54.5 C78.1,54.5 79,55.4 79,56.5 C79,57.6 78.1,58.5 77,58.5 L31,58.5 C29.9,58.5 29,57.6 29,56.5 C29,55.4 29.9,54.5 31,54.5 Z" />
 </vector>

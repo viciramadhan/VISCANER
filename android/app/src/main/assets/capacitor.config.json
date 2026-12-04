@@ -1,6 +1,6 @@
 {
 	"appId": "com.aidocumentscanner.app",
-	"appName": "AI Document Scanner",
+	"appName": "VISCANER",
 	"webDir": "dist",
 	"server": {
 		"androidScheme": "https",
@@ -9,7 +9,7 @@
 	"android": {
 		"backgroundColor": "#F7F9FC",
 		"allowMixedContent": false,
-		"captureInput": true,
+		"captureInput": false,
 		"webContentsDebuggingEnabled": false
 	},
 	"plugins": {

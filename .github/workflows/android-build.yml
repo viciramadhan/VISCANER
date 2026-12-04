@@ -19,7 +19,7 @@ on:
 
 jobs:
   build-android:
-    name: Build AI Document Scanner Android V1.0
+    name: Build VISCANER Android Debug APK
     runs-on: ubuntu-latest
 
     steps:

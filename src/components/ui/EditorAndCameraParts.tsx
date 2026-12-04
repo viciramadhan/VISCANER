@@ -225,10 +225,10 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
                 left: `${pt.x * 100}%`,
                 top: `${pt.y * 100}%`,
               }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing z-10"
+              className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing z-10"
             >
               <span
-                className={`w-5 h-5 rounded-full bg-white border-[3px] shadow-md transition-transform active:scale-125 ${
+                className={`w-6 h-6 rounded-full bg-white border-[3px] shadow-md transition-transform active:scale-125 ${
                   quadValid ? 'border-[#287FF5]' : 'border-[#EB6464]'
                 }`}
               />
@@ -264,7 +264,7 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
   onFinishSession,
 }) => {
   return (
-    <div className="bg-white/95 backdrop-blur-md border-t border-[#E8EDF4] px-4 pt-3 pb-4 pb-safe space-y-3">
+    <div className="bg-white border-t border-[#E8EDF4] px-4 pt-3 pb-4 pb-safe space-y-3">
       {/* Single / Multi / Batch Mode Selector */}
       <div className="flex items-center justify-center">
         <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[#F2F5FA]">

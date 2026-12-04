@@ -12,7 +12,7 @@ import { SettingsView } from './components/SettingsView';
 import { ToolsView, type ActiveToolPanel } from './components/ToolsView';
 import { ConfirmationDialog } from './components/ui/DesignPrimitives';
 import { OnboardingScreen } from './components/ui/OnboardingScreen';
-import { processUploadedImageFile } from './services/cameraService';
+import { decodeDataUrlImage, processUploadedImageFile } from './services/cameraService';
 import {
   computeImageFingerprint,
   dbService,
@@ -218,6 +218,37 @@ export default function App() {
       }
     };
   }, [handleCompleteOnboarding, loadInitialData, showToast]);
+
+  const handleImportDataUrls = useCallback(
+    async (dataUrls: string[], targetDocumentId?: string) => {
+      const drafts: DraftCapturePage[] = [];
+      for (const url of dataUrls) {
+        try {
+          const decoded = await decodeDataUrlImage(url, 'full');
+          drafts.push({
+            id: generateId('page'),
+            originalImage: decoded.dataUrl,
+            width: decoded.width,
+            height: decoded.height,
+          });
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Gagal memuat gambar dari galeri.',
+            'error'
+          );
+        }
+      }
+
+      if (drafts.length > 0) {
+        setView({
+          kind: 'editor',
+          draftPages: drafts,
+          targetDocumentId,
+        });
+      }
+    },
+    [showToast]
+  );
 
   const handleUploadFiles = useCallback(
     async (files: FileList, targetDocumentId?: string) => {
@@ -740,6 +771,7 @@ export default function App() {
             })
           }
           onAddPageUpload={(files) => void handleUploadFiles(files, activePreviewDoc.id)}
+          onAddPageDataUrls={(urls) => void handleImportDataUrls(urls, activePreviewDoc.id)}
           onReeditPage={(page) =>
             setView({
               kind: 'editor',
@@ -783,6 +815,7 @@ export default function App() {
             searchInputRef={searchInputRef}
             onScanCamera={() => setView({ kind: 'camera', mode: 'new' })}
             onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportDataUrls={(urls) => void handleImportDataUrls(urls)}
             onImportPdf={(file) => void handleImportPdf(file)}
             onOpenTools={handleOpenTools}
             onNavigateTab={(tab) => setView({ kind: 'tab', tab })}
@@ -793,6 +826,7 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onDeleteDocument={handleDeleteDocument}
             onShareDocument={handleShareDocument}
+            onToast={showToast}
           />
         )}
 
@@ -815,6 +849,7 @@ export default function App() {
             onDeleteFolder={handleDeleteFolder}
             onShareDocument={handleShareDocument}
             onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportDataUrls={(urls) => void handleImportDataUrls(urls)}
             onImportPdf={(file) => void handleImportPdf(file)}
           />
         )}
@@ -825,6 +860,7 @@ export default function App() {
             initialTool={toolsInitialTab}
             onStartCamera={() => setView({ kind: 'camera', mode: 'new' })}
             onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportDataUrls={(urls) => void handleImportDataUrls(urls)}
             onImportPdf={(file) => void handleImportPdf(file)}
             onOpenForOcr={(doc) => handleOpenDocument(doc, 'text')}
             onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
@@ -838,6 +874,7 @@ export default function App() {
             profile={profile}
             onUpdateProfile={setProfile}
             onClearAllDocuments={handleClearAllDocuments}
+            onReloadDocuments={loadInitialData}
             onReplayOnboarding={() => setShowOnboarding(true)}
             onToast={showToast}
           />

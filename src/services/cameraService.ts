@@ -54,13 +54,71 @@ export async function listVideoDevices(): Promise<MediaDeviceInfo[]> {
   }
 }
 
+export const CAMERA_STREAM_TIMEOUT_MS = 8000;
+export const VIDEO_READY_TIMEOUT_MS = 6000;
+
+export class CameraTimeoutError extends Error {
+  constructor(message = 'Kamera tidak merespons dalam batas waktu.') {
+    super(message);
+    this.name = 'CameraTimeoutError';
+  }
+}
+
+export async function withCameraTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string,
+  onLateResolve?: (value: T) => void
+): Promise<T> {
+  let timedOut = false;
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      timedOut = true;
+      reject(new CameraTimeoutError(timeoutMessage));
+    }, timeoutMs);
+
+    promise.then(
+      (value) => {
+        globalThis.clearTimeout(timer);
+        if (timedOut) {
+          onLateResolve?.(value);
+          return;
+        }
+        resolve(value);
+      },
+      (err) => {
+        globalThis.clearTimeout(timer);
+        if (!timedOut) {
+          reject(err);
+        }
+      }
+    );
+  });
+}
+
+async function requestMediaStreamWithTimeout(
+  constraints: MediaStreamConstraints,
+  timeoutMs: number
+): Promise<MediaStream> {
+  return withCameraTimeout(
+    navigator.mediaDevices.getUserMedia(constraints),
+    timeoutMs,
+    'Kamera melebihi batas waktu saat diinisialisasi.',
+    (lateStream) => {
+      // Prevent Android Camera HAL lock if getUserMedia resolves after timeout
+      stopCameraStream(lateStream);
+    }
+  );
+}
+
 export async function startCameraStream(
   facingMode: 'environment' | 'user' = 'environment',
-  resolution: CaptureResolutionPreset = 'hd'
+  resolution: CaptureResolutionPreset = 'hd',
+  timeoutMs = CAMERA_STREAM_TIMEOUT_MS
 ): Promise<{ stream: MediaStream; capabilities: CameraCapabilitiesInfo }> {
   if (!isCameraSupported()) {
     throw new Error(
-      'Browser atau perangkat ini tidak mendukung akses kamera MediaDevices API.'
+      'Browser atau perangkat ini tidak mendukung akses kamera live WebView. Gunakan Kamera Native atau Unggah Gambar.'
     );
   }
 
@@ -70,27 +128,57 @@ export async function startCameraStream(
   }
 
   const preset = RESOLUTION_PRESETS[resolution] ?? RESOLUTION_PRESETS.hd;
-  const constraints: MediaStreamConstraints = {
-    audio: false,
-    video: {
-      facingMode: { ideal: facingMode },
-      width: { ideal: preset.idealW, max: 3840 },
-      height: { ideal: preset.idealH, max: 2160 },
+  const attempts: Array<{ constraints: MediaStreamConstraints; timeout: number }> = [
+    {
+      constraints: {
+        audio: false,
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: preset.idealW, max: 3840 },
+          height: { ideal: preset.idealH, max: 2160 },
+        },
+      },
+      timeout: timeoutMs,
     },
-  };
+    {
+      constraints: {
+        audio: false,
+        video: { facingMode: { ideal: facingMode } },
+      },
+      timeout: Math.min(timeoutMs, 6000),
+    },
+    {
+      constraints: { audio: false, video: true },
+      timeout: Math.min(timeoutMs, 5500),
+    },
+  ];
 
-  let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia(constraints);
-  } catch (err) {
-    if (
-      err instanceof DOMException &&
-      (err.name === 'OverconstrainedError' || err.name === 'ConstraintNotSatisfiedError')
-    ) {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
-    } else {
-      throw err;
+  let stream: MediaStream | null = null;
+  let lastError: unknown = null;
+
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    try {
+      stream = await requestMediaStreamWithTimeout(attempt.constraints, attempt.timeout);
+      break;
+    } catch (err) {
+      lastError = err;
+      // Do not retry if user explicitly denied permission or device has no camera
+      if (
+        err instanceof DOMException &&
+        (err.name === 'NotAllowedError' ||
+          err.name === 'PermissionDeniedError' ||
+          err.name === 'NotFoundError' ||
+          err.name === 'DevicesNotFoundError' ||
+          err.name === 'SecurityError')
+      ) {
+        throw err;
+      }
     }
+  }
+
+  if (!stream) {
+    throw lastError ?? new CameraTimeoutError('Kamera gagal dibuka dalam batas waktu.');
   }
 
   const track = stream.getVideoTracks()[0];
@@ -138,6 +226,60 @@ export async function startCameraStream(
       hasMultipleCameras: devices.length > 1,
     },
   };
+}
+
+/**
+ * Attaches a MediaStream to an HTMLVideoElement and waits with a bounded timeout
+ * until frames are actually playable so Android WebView cannot hang silently.
+ */
+export async function attachStreamToVideo(
+  video: HTMLVideoElement,
+  stream: MediaStream,
+  timeoutMs = VIDEO_READY_TIMEOUT_MS
+): Promise<void> {
+  video.srcObject = stream;
+  video.muted = true;
+  video.playsInline = true;
+
+  const waitReady = new Promise<void>((resolve, reject) => {
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      resolve();
+      return;
+    }
+
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Pratinjau video kamera gagal dimuat oleh WebView.'));
+    };
+    const cleanup = () => {
+      video.removeEventListener('loadedmetadata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('error', onError);
+    };
+
+    video.addEventListener('loadedmetadata', onReady, { once: true });
+    video.addEventListener('canplay', onReady, { once: true });
+    video.addEventListener('error', onError, { once: true });
+  });
+
+  await withCameraTimeout(
+    waitReady,
+    timeoutMs,
+    'Pratinjau kamera tidak menerima frame video dalam batas waktu.'
+  );
+
+  const playPromise = video.play();
+  if (playPromise && typeof playPromise.then === 'function') {
+    await withCameraTimeout(
+      playPromise,
+      Math.min(timeoutMs, 4000),
+      'Pemutaran pratinjau kamera diblokir atau melebihi batas waktu.'
+    );
+  }
 }
 
 export function stopCameraStream(stream: MediaStream | null): void {
@@ -507,24 +649,72 @@ export async function assessImageQuality(imageSrc: string): Promise<ImageQuality
   });
 }
 
+/**
+ * Safely decodes and normalizes a captured/picked data URL (e.g. from native Android Camera)
+ * down to a memory-safe resolution for Android WebView Canvas processing.
+ */
+export async function decodeDataUrlImage(
+  rawDataUrl: string,
+  resolution: CaptureResolutionPreset = 'full'
+): Promise<ValidatedImageResult> {
+  const img = await loadImageElement(rawDataUrl);
+  const sourceW = img.naturalWidth;
+  const sourceH = img.naturalHeight;
+  if (!sourceW || !sourceH) {
+    throw new Error('Gambar tidak memiliki dimensi yang valid.');
+  }
+
+  const maxSide = (RESOLUTION_PRESETS[resolution] ?? RESOLUTION_PRESETS.full).maxSide;
+  const scale = Math.min(1, maxSide / Math.max(sourceW, sourceH));
+  const width = Math.max(1, Math.round(sourceW * scale));
+  const height = Math.max(1, Math.round(sourceH * scale));
+
+  if (scale >= 0.999 && rawDataUrl.startsWith('data:image/jpeg')) {
+    return { dataUrl: rawDataUrl, width, height };
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { dataUrl: rawDataUrl, width: sourceW, height: sourceH };
+  }
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, width, height);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  canvas.width = 0;
+  canvas.height = 0;
+
+  return { dataUrl, width, height };
+}
+
 export function formatCameraErrorMessage(err: unknown): string {
+  if (err instanceof CameraTimeoutError) {
+    return 'Pratinjau kamera live tidak merespons dalam batas waktu. Ketuk "Coba Lagi", gunakan "Kamera Native", atau pilih foto dari Galeri.';
+  }
   if (err instanceof DOMException) {
     switch (err.name) {
       case 'NotAllowedError':
       case 'PermissionDeniedError':
-        return 'Izin akses kamera ditolak. Aktifkan izin kamera pada pengaturan browser Anda atau gunakan tombol Upload Gambar di bawah.';
+        return 'Izin akses kamera ditolak. Aktifkan izin kamera pada pengaturan perangkat/browser Anda, atau pilih foto dari Galeri.';
       case 'NotFoundError':
       case 'DevicesNotFoundError':
-        return 'Perangkat kamera tidak ditemukan. Anda tetap dapat mengunggah foto dokumen dari galeri atau komputer.';
+        return 'Perangkat kamera tidak ditemukan. Anda tetap dapat mengunggah foto dokumen dari galeri atau penyimpanan.';
       case 'NotReadableError':
       case 'TrackStartError':
-        return 'Kamera sedang digunakan oleh aplikasi lain. Tutup aplikasi kamera lain lalu coba lagi.';
+        return 'Kamera sedang digunakan oleh aplikasi lain atau sibuk. Tutup aplikasi kamera lain lalu ketuk Coba Lagi.';
       case 'SecurityError':
         return 'Akses kamera memerlukan koneksi HTTPS atau konteks aman yang kompatibel.';
       default:
-        return `Tidak dapat membuka kamera (${err.name}). Gunakan alternatif Upload Gambar.`;
+        return `Tidak dapat membuka kamera live (${err.name}). Gunakan Kamera Native atau pilih foto dari Galeri.`;
     }
   }
   if (err instanceof Error) return err.message;
-  return 'Terjadi kendala saat membuka kamera. Gunakan alternatif Upload Gambar.';
+  return 'Terjadi kendala saat membuka kamera. Gunakan Kamera Native atau pilih foto dari Galeri.';
 }

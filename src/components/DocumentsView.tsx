@@ -13,6 +13,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import {
   DEFAULT_CATEGORIES,
   type DocumentFolder,
@@ -45,6 +46,7 @@ interface DocumentsViewProps {
   onDeleteFolder: (folderId: string) => Promise<void>;
   onShareDocument: (doc: ScannedDocument) => Promise<void>;
   onUploadFiles: (files: FileList) => void;
+  onImportDataUrls?: (dataUrls: string[]) => void;
   onImportPdf: (file: File) => void;
 }
 
@@ -69,6 +71,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
   onDeleteFolder,
   onShareDocument,
   onUploadFiles,
+  onImportDataUrls,
   onImportPdf,
 }) => {
   const [query, setQuery] = useState('');
@@ -198,12 +201,24 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     setConfirmDeleteFolderId(null);
   };
 
+  const handlePickPhotos = async () => {
+    if (isNativeAndroid()) {
+      const res = await pickNativeAndroidGalleryImages(true);
+      if (res.status === 'ok' && res.dataUrls.length > 0 && onImportDataUrls) {
+        onImportDataUrls(res.dataUrls);
+        return;
+      }
+      if (res.status === 'cancelled') return;
+    }
+    fileInputRef.current?.click();
+  };
+
   return (
     <div className="space-y-5">
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp"
+        accept="image/*"
         multiple
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
@@ -211,7 +226,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
             e.target.value = '';
           }
         }}
-        className="hidden"
+        className="sr-only"
       />
       <input
         ref={pdfInputRef}
@@ -222,7 +237,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
           if (f) onImportPdf(f);
           e.target.value = '';
         }}
-        className="hidden"
+        className="sr-only"
       />
 
       {/* Header */}
@@ -264,7 +279,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
               <FileInput className="w-4 h-4 text-[#287FF5]" />
               Impor PDF
             </SecondaryButton>
-            <PrimaryButton size="sm" onClick={() => fileInputRef.current?.click()}>
+            <PrimaryButton size="sm" onClick={() => void handlePickPhotos()}>
               <Upload className="w-4 h-4" />
               Impor Foto
             </PrimaryButton>
