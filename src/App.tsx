@@ -22,9 +22,8 @@ import {
 } from './services/dbService';
 import {
   inspectUploadedPdfFile,
-  sanitizeFileName,
   shareDocumentFile,
-  triggerBlobDownload,
+  sharePdfBlob,
 } from './services/pdfService';
 import { exitAndroidApp, initializeNativeAndroidApp } from './services/nativeBridge';
 import type {
@@ -353,8 +352,11 @@ export default function App() {
         setDocuments((prev) => [saved, ...prev.filter((d) => d.id !== saved.id)]);
         setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
         showToast(`Dokumen "${saved.name}" tersimpan permanen di perangkat.`, 'success');
-      } catch {
-        showToast('Gagal menyimpan dokumen ke IndexedDB.', 'error');
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menyimpan dokumen ke IndexedDB.',
+          'error'
+        );
       }
     },
     [profile.defaultPdfQuality, profile.defaultPdfSize, showToast, trackPersistence]
@@ -383,20 +385,27 @@ export default function App() {
               }
             : p
         );
-        const saved = await trackPersistence(() =>
-          dbService.saveDocument({
-            ...existing,
-            pages: nextPages,
-            pageCount: nextPages.length,
-          })
-        );
-        setDocuments((prev) =>
-          [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
-            (a, b) => b.updatedAt - a.updatedAt
-          )
-        );
-        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
-        showToast('Perubahan halaman berhasil disimpan.', 'success');
+        try {
+          const saved = await trackPersistence(() =>
+            dbService.saveDocument({
+              ...existing,
+              pages: nextPages,
+              pageCount: nextPages.length,
+            })
+          );
+          setDocuments((prev) =>
+            [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
+              (a, b) => b.updatedAt - a.updatedAt
+            )
+          );
+          setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+          showToast('Perubahan halaman berhasil disimpan.', 'success');
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Gagal menyimpan perubahan halaman.',
+            'error'
+          );
+        }
         return;
       }
 
@@ -411,20 +420,27 @@ export default function App() {
           ...p,
           order: idx,
         }));
-        const saved = await trackPersistence(() =>
-          dbService.saveDocument({
-            ...existing,
-            pages: mergedPages,
-            pageCount: mergedPages.length,
-          })
-        );
-        setDocuments((prev) =>
-          [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
-            (a, b) => b.updatedAt - a.updatedAt
-          )
-        );
-        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
-        showToast(`${pages.length} halaman ditambahkan ke "${saved.name}".`, 'success');
+        try {
+          const saved = await trackPersistence(() =>
+            dbService.saveDocument({
+              ...existing,
+              pages: mergedPages,
+              pageCount: mergedPages.length,
+            })
+          );
+          setDocuments((prev) =>
+            [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
+              (a, b) => b.updatedAt - a.updatedAt
+            )
+          );
+          setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+          showToast(`${pages.length} halaman ditambahkan ke "${saved.name}".`, 'success');
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Gagal menambahkan halaman ke dokumen.',
+            'error'
+          );
+        }
         return;
       }
 
@@ -491,14 +507,21 @@ export default function App() {
 
   const handleUpdateDocument = useCallback(
     async (updatedDoc: ScannedDocument) => {
-      const saved = await trackPersistence(() => dbService.saveDocument(updatedDoc));
-      setDocuments((prev) =>
-        prev
-          .map((d) => (d.id === saved.id ? saved : d))
-          .sort((a, b) => b.updatedAt - a.updatedAt)
-      );
+      try {
+        const saved = await trackPersistence(() => dbService.saveDocument(updatedDoc));
+        setDocuments((prev) =>
+          prev
+            .map((d) => (d.id === saved.id ? saved : d))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menyimpan perubahan dokumen.',
+          'error'
+        );
+      }
     },
-    [trackPersistence]
+    [showToast, trackPersistence]
   );
 
   const handleDeleteDocument = useCallback(
@@ -609,9 +632,12 @@ export default function App() {
         if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
           const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
           const blob = await resp.blob();
-          const fileName = sanitizeFileName(doc.name, 'pdf');
-          triggerBlobDownload(blob, fileName);
-          showToast('File PDF diunduh untuk dibagikan.', 'info');
+          const result = await sharePdfBlob(blob, doc.name, doc.pageCount);
+          if (result === 'downloaded') {
+            showToast('Browser tidak mendukung Share file langsung — PDF diunduh.', 'info');
+          } else {
+            showToast('Dokumen siap dibagikan.', 'success');
+          }
           return;
         }
         const result = await shareDocumentFile(doc.pages, doc.name);

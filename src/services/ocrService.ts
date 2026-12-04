@@ -1,7 +1,14 @@
 import type { DocumentAiSummary, PageOcrResult } from '../types/document';
 import { resolveApiUrl } from './apiConfig';
 
-const REQUEST_TIMEOUT_MS = 38_000;
+const REQUEST_TIMEOUT_MS = 28_000;
+
+class NonRetryableApiError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableApiError';
+  }
+}
 
 function extractBase64Payload(dataUrl: string): { base64: string; mimeType: string } {
   const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
@@ -17,7 +24,7 @@ function extractBase64Payload(dataUrl: string): { base64: string; mimeType: stri
 async function fetchJsonWithRetry<T>(
   path: string,
   body: Record<string, unknown>,
-  retries = 2
+  retries = 1
 ): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error(
@@ -29,7 +36,7 @@ async function fetchJsonWithRetry<T>(
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
       const response = await fetch(url, {
@@ -47,24 +54,38 @@ async function fetchJsonWithRetry<T>(
         const msg =
           payload.error ||
           `Permintaan AI gagal dengan kode status ${response.status}.`;
-        if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-          throw new Error(msg);
+        if (
+          (response.status >= 400 && response.status < 500 && response.status !== 429) ||
+          response.status === 503
+        ) {
+          throw new NonRetryableApiError(msg);
         }
         throw new Error(msg);
       }
 
       return payload as T;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (err instanceof NonRetryableApiError) {
+        throw err;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error(
+          'Koneksi internet terputus saat memproses AI OCR. Fitur pemindaian dan PDF tetap dapat digunakan secara offline.'
+        );
+      }
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
         lastError = new Error('Waktu tunggu layanan AI OCR habis (timeout). Periksa koneksi lalu coba lagi.');
       } else {
         lastError = err instanceof Error ? err : new Error('Gagal terhubung ke layanan AI OCR.');
       }
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt)));
+        await new Promise((r) => globalThis.setTimeout(r, 800 * Math.pow(2, attempt)));
       }
     } finally {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
     }
   }
   throw lastError ?? new Error('Layanan AI OCR tidak merespons.');

@@ -219,9 +219,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     }
 
+    const healthController = new AbortController();
+    const healthTimer = window.setTimeout(() => healthController.abort(), 8000);
     try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error('Perangkat sedang offline');
+      }
       const healthUrl = resolveApiUrl('/api/health');
-      const resp = await fetch(healthUrl);
+      const resp = await fetch(healthUrl, { signal: healthController.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as { ok?: boolean; service?: string; version?: string };
       const ok = json.ok === true;
@@ -234,15 +239,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : 'Respons health check tidak valid.',
       });
     } catch (err) {
+      const isAbort =
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError');
       results.push({
         id: 'api',
         label: 'Backend Server & API Health',
         status: 'FAIL',
-        detail:
-          err instanceof Error
+        detail: isAbort
+          ? 'Waktu tunggu pemeriksaan server habis (8 detik). Periksa koneksi internet atau URL Server Proxy.'
+          : err instanceof Error
             ? `Server tidak terjangkau (mode offline atau error: ${err.message}).`
             : 'Server tidak terjangkau.',
       });
+    } finally {
+      window.clearTimeout(healthTimer);
     }
 
     try {

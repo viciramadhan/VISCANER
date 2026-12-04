@@ -511,6 +511,18 @@ export function exportTextAsWordDoc(text: string, title: string, fileName: strin
   triggerBlobDownload(blob, sanitizeFileName(fileName, 'doc'));
 }
 
+export async function sharePdfBlob(
+  blob: Blob,
+  documentName: string,
+  pageCount?: number
+): Promise<'shared' | 'downloaded'> {
+  const fileName = sanitizeFileName(documentName, 'pdf');
+  const description = pageCount
+    ? `Dokumen PDF dari AI Document Scanner (${pageCount} halaman)`
+    : 'Dokumen PDF dari AI Document Scanner';
+  return shareBlobViaNativeSheet(blob, fileName, documentName, description);
+}
+
 export async function shareDocumentFile(
   pages: DocumentPage[],
   documentName: string

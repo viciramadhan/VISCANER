@@ -264,6 +264,18 @@ export function validateBackupJson(rawJson: string): BackupValidationResult {
   }
 }
 
+export function formatStorageError(err: unknown): string {
+  const name = err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (
+    name === 'QuotaExceededError' ||
+    /quota|storage.*full|disk.*full|exceeded/i.test(msg)
+  ) {
+    return 'Penyimpanan lokal perangkat hampir penuh. Kosongkan Sampah, ekspor Backup JSON, atau turunkan resolusi kamera di Pengaturan.';
+  }
+  return msg || 'Gagal menyimpan data ke penyimpanan lokal perangkat.';
+}
+
 export const dbService = {
   async listDocuments(includeTrashed = true): Promise<ScannedDocument[]> {
     const db = await getDB();
@@ -287,16 +299,20 @@ export const dbService = {
   },
 
   async saveDocument(doc: ScannedDocument): Promise<ScannedDocument> {
-    const db = await getDB();
-    const normalized = normalizeDocumentRecord({
-      ...doc,
-      fileSizeBytes: estimateDocumentBytes(doc),
-      updatedAt: Date.now(),
-    });
-    const tx = db.transaction('documents', 'readwrite');
-    await tx.store.put(normalized);
-    await tx.done;
-    return normalized;
+    try {
+      const db = await getDB();
+      const normalized = normalizeDocumentRecord({
+        ...doc,
+        fileSizeBytes: estimateDocumentBytes(doc),
+        updatedAt: Date.now(),
+      });
+      const tx = db.transaction('documents', 'readwrite');
+      await tx.store.put(normalized);
+      await tx.done;
+      return normalized;
+    } catch (err) {
+      throw new Error(formatStorageError(err));
+    }
   },
 
   async markDocumentOpened(id: string): Promise<ScannedDocument | null> {

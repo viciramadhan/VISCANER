@@ -63,6 +63,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const lastCornersRef = useRef<CornerPoints | null>(null);
   const stableSinceRef = useRef<number | null>(null);
   const lastCaptureAtRef = useRef<number>(0);
+  const mountedRef = useRef(true);
+  const initRequestIdRef = useRef(0);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [resolution, setResolution] = useState<CaptureResolutionPreset>(defaultResolution);
@@ -85,6 +87,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
   const initCamera = useCallback(
     async (mode: 'environment' | 'user', resPreset: CaptureResolutionPreset) => {
+      const requestId = ++initRequestIdRef.current;
       setInitializing(true);
       setCameraError(null);
       setTorchOn(false);
@@ -94,6 +97,12 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
       try {
         const { stream, capabilities: caps } = await startCameraStream(mode, resPreset);
+
+        if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+          stopCameraStream(stream);
+          return;
+        }
+
         streamRef.current = stream;
         setCapabilities(caps);
         setZoom(caps.zoomMin);
@@ -103,18 +112,33 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
           await videoRef.current.play();
         }
       } catch (err) {
-        setCameraError(formatCameraErrorMessage(err));
+        if (mountedRef.current && requestId === initRequestIdRef.current) {
+          setCameraError(formatCameraErrorMessage(err));
+        }
       } finally {
-        setInitializing(false);
+        if (mountedRef.current && requestId === initRequestIdRef.current) {
+          setInitializing(false);
+        }
       }
     },
     []
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      initRequestIdRef.current += 1;
+      stopCameraStream(streamRef.current);
+      streamRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     void loadOpenCV();
     void initCamera(facingMode, resolution);
     return () => {
+      initRequestIdRef.current += 1;
       stopCameraStream(streamRef.current);
       streamRef.current = null;
     };

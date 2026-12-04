@@ -13,7 +13,7 @@ public class MainActivity extends BridgeActivity {
             WebSettings settings = this.bridge.getWebView().getSettings();
             settings.setDomStorageEnabled(true);
             settings.setMediaPlaybackRequiresUserGesture(false);
-            settings.setAllowFileAccess(true);
+            settings.setAllowFileAccess(false);
         }
     }
 }

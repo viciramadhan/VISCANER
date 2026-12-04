@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -29,6 +29,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { createThumbnailDataUrl } from '../services/cameraService';
 import { generateId, mapDocTypeToCategory } from '../services/dbService';
 import { renderProcessedDocument } from '../services/imageProcessor';
 import { ocrService } from '../services/ocrService';
@@ -40,6 +41,7 @@ import {
   generateMultiPagePdfBlob,
   PDF_QUALITY_PRESETS,
   shareDocumentFile,
+  sharePdfBlob,
   triggerBlobDownload,
   sanitizeFileName,
   type PdfValidationReport,
@@ -100,12 +102,19 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
   // OCR & AI state
   const [ocrViewMode, setOcrViewMode] = useState<'structured' | 'raw'>('structured');
+  const [ocrEditDraft, setOcrEditDraft] = useState(doc.ocrText);
+  const [ocrSavePending, setOcrSavePending] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrProgressLabel, setOcrProgressLabel] = useState('');
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [ocrSearchQuery, setOcrSearchQuery] = useState('');
   const [copiedText, setCopiedText] = useState(false);
+
+  const ocrDebounceRef = useRef<number | null>(null);
+  const pendingOcrDraftRef = useRef<string | null>(null);
+  const latestDocRef = useRef(doc);
+  latestDocRef.current = doc;
 
   // Advanced PDF Export modal
   const [pdfModalOpen, setPdfModalOpen] = useState(false);
@@ -145,6 +154,43 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     () => [...DEFAULT_CATEGORIES, ...(profile.customCategories ?? [])],
     [profile.customCategories]
   );
+
+  const flushOcrDraft = useCallback(() => {
+    if (ocrDebounceRef.current !== null) {
+      window.clearTimeout(ocrDebounceRef.current);
+      ocrDebounceRef.current = null;
+    }
+    const pending = pendingOcrDraftRef.current;
+    if (pending !== null) {
+      pendingOcrDraftRef.current = null;
+      setOcrSavePending(false);
+      if (pending !== latestDocRef.current.ocrText) {
+        void onUpdateDocument({ ...latestDocRef.current, ocrText: pending });
+      }
+    }
+  }, [onUpdateDocument]);
+
+  useEffect(() => {
+    if (pendingOcrDraftRef.current === null || doc.ocrText === pendingOcrDraftRef.current) {
+      setOcrEditDraft(doc.ocrText);
+      pendingOcrDraftRef.current = null;
+      setOcrSavePending(false);
+    }
+  }, [doc.id, doc.ocrText]);
+
+  useEffect(() => {
+    return () => {
+      if (ocrDebounceRef.current !== null) {
+        window.clearTimeout(ocrDebounceRef.current);
+        ocrDebounceRef.current = null;
+      }
+      const pending = pendingOcrDraftRef.current;
+      if (pending !== null && pending !== latestDocRef.current.ocrText) {
+        pendingOcrDraftRef.current = null;
+        void onUpdateDocument({ ...latestDocRef.current, ocrText: pending });
+      }
+    };
+  }, [onUpdateDocument]);
 
   useEffect(() => {
     return () => {
@@ -225,12 +271,13 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         maxSide: 2200,
         quality: 0.92,
       });
+      const thumbnailImage = await createThumbnailDataUrl(rendered.dataUrl, 360);
       const nextPages = doc.pages.map((p) =>
         p.id === page.id
           ? {
               ...p,
               processedImage: rendered.dataUrl,
-              thumbnailImage: rendered.dataUrl,
+              thumbnailImage,
               width: rendered.width,
               height: rendered.height,
               settings: nextSettings,
@@ -360,11 +407,14 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   };
 
   const handleRunCleanup = async () => {
-    const sourceText = doc.ocrText?.trim();
+    const sourceText = ocrEditDraft.trim() || doc.ocrText?.trim();
     if (!sourceText) return;
+    flushOcrDraft();
     setCleanupLoading(true);
     try {
       const cleaned = await ocrService.cleanupOcrText(sourceText);
+      setOcrEditDraft(cleaned);
+      pendingOcrDraftRef.current = null;
       await onUpdateDocument({ ...doc, ocrText: cleaned });
       onToast('Teks OCR berhasil dirapikan.', 'success');
     } catch (err) {
@@ -375,7 +425,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   };
 
   const activeDisplayedText =
-    ocrViewMode === 'raw' ? doc.rawOcrText || doc.ocrText : doc.ocrText;
+    ocrViewMode === 'raw' ? doc.rawOcrText || ocrEditDraft : ocrEditDraft;
 
   const handleCopyText = async () => {
     if (!activeDisplayedText?.trim()) return;
@@ -395,8 +445,13 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
         const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
         const blob = await resp.blob();
-        triggerBlobDownload(blob, sanitizeFileName(doc.name, 'pdf'));
-        onToast('File PDF diunduh untuk dibagikan.', 'info');
+        const res = await sharePdfBlob(blob, doc.name, doc.pageCount);
+        onToast(
+          res === 'shared'
+            ? 'Dokumen siap dibagikan.'
+            : 'File PDF disimpan agar mudah dibagikan.',
+          'success'
+        );
         return;
       }
       const res = await shareDocumentFile(doc.pages, doc.name);
@@ -516,7 +571,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
-            onClick={onBack}
+            onClick={() => {
+              flushOcrDraft();
+              onBack();
+            }}
             aria-label="Kembali"
             className="btn-press min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] shrink-0"
           >
@@ -851,12 +909,33 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     readOnly={ocrViewMode === 'raw'}
                     onChange={(e) => {
                       if (ocrViewMode === 'structured') {
-                        void onUpdateDocument({ ...doc, ocrText: e.target.value });
+                        const nextVal = e.target.value;
+                        setOcrEditDraft(nextVal);
+                        pendingOcrDraftRef.current = nextVal;
+                        setOcrSavePending(true);
+                        if (ocrDebounceRef.current !== null) {
+                          window.clearTimeout(ocrDebounceRef.current);
+                        }
+                        ocrDebounceRef.current = window.setTimeout(() => {
+                          flushOcrDraft();
+                        }, 500);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (ocrViewMode === 'structured') {
+                        flushOcrDraft();
                       }
                     }}
                     rows={12}
                     className="w-full rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5] p-4 text-sm text-[#172033] leading-relaxed focus:outline-none"
                   />
+                  {ocrViewMode === 'structured' && (
+                    <p className="text-[11px] text-[#7A8495]">
+                      {ocrSavePending
+                        ? 'Menyimpan perubahan teks OCR...'
+                        : 'Perubahan teks tersimpan otomatis di perangkat (teks RAW & gambar asli tetap utuh).'}
+                    </p>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-2">
                     <SecondaryButton size="sm" onClick={() => void handleCopyText()}>
