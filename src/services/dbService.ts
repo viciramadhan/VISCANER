@@ -106,14 +106,19 @@ export function computeImageFingerprint(dataUrl: string): string {
   return `fp_${(hash >>> 0).toString(16)}_${len}`;
 }
 
-export function generateDefaultDocName(): string {
+export function generateDefaultDocName(prefix?: string): string {
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
-  return `VISCANER_${y}${m}${d}_${hh}${mm}`;
+  const cleanPrefix = (prefix || 'VISCANER')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, '_')
+    .slice(0, 32) || 'VISCANER';
+  return `${cleanPrefix}_${y}${m}${d}_${hh}${mm}`;
 }
 
 export function estimateDocumentBytes(
@@ -214,6 +219,10 @@ export const DEFAULT_USER_PROFILE: LocalUserProfile = {
   displayName: 'Pengguna Lokal',
   workspaceLabel: 'Ruang Dokumen Pribadi',
   language: 'id',
+  theme: 'light',
+  defaultExportFormat: 'pdf',
+  defaultPdfCompression: 'standard',
+  fileNamePrefix: 'VISCANER',
   defaultFilter: 'magic',
   defaultPdfSize: 'a4',
   defaultPdfQuality: 0.88,

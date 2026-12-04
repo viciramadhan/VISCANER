@@ -200,12 +200,18 @@ export interface ScannedDocument {
 }
 
 export type AppLanguage = 'id' | 'en';
+export type AppTheme = 'light' | 'system' | 'dark';
+export type DefaultExportFormat = 'pdf' | 'jpg' | 'png';
 
 export interface LocalUserProfile {
   id: 'local-user';
   displayName: string;
   workspaceLabel: string;
   language?: AppLanguage;
+  theme?: AppTheme;
+  defaultExportFormat?: DefaultExportFormat;
+  defaultPdfCompression?: PdfQualityPreset;
+  fileNamePrefix?: string;
   defaultFilter: FilterMode;
   defaultPdfSize: PdfPageSize;
   defaultPdfQuality: number;

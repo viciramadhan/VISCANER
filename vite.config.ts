@@ -5,9 +5,30 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ command, mode }) => {
+  const isDevBuild = command === 'serve' || mode === 'development';
+
   return {
+    define: {
+      __VISCANER_DEV__: JSON.stringify(isDevBuild),
+    },
     plugins: [
+      {
+        name: 'strip-dev-diagnostics-in-prod',
+        enforce: 'pre',
+        resolveId(source) {
+          if (!isDevBuild && source.includes('DeveloperDiagnosticsPanel')) {
+            return '\0virtual:empty-dev-diagnostics';
+          }
+          return null;
+        },
+        load(id) {
+          if (id === '\0virtual:empty-dev-diagnostics') {
+            return 'export const DeveloperDiagnosticsPanel = () => null;';
+          }
+          return null;
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({

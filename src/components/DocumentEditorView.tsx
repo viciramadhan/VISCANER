@@ -42,6 +42,7 @@ import { CropCanvas, FilterSelector } from './ui/EditorAndCameraParts';
 interface DocumentEditorViewProps {
   draftPages: DraftCapturePage[];
   defaultFilter: FilterMode;
+  fileNamePrefix?: string;
   initialDocName?: string;
   isUpdatingSinglePage?: boolean;
   onCancel: () => void;
@@ -68,13 +69,16 @@ function cloneSettings(s: PageEditSettings): PageEditSettings {
 export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   draftPages,
   defaultFilter,
+  fileNamePrefix,
   initialDocName,
   isUpdatingSinglePage = false,
   onCancel,
   onSavePages,
   onToast,
 }) => {
-  const [docName, setDocName] = useState(() => initialDocName || generateDefaultDocName());
+  const [docName, setDocName] = useState(
+    () => initialDocName || generateDefaultDocName(fileNamePrefix)
+  );
   const [activeIndex, setActiveIndex] = useState(0);
   const [editorTab, setEditorTab] = useState<EditorToolTab>('crop');
   const [settingsList, setSettingsList] = useState<PageEditSettings[]>(() =>
@@ -312,7 +316,64 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       dragSnapshotRef.current = cloneSettings(currentSettings);
     }
     setDraggingCorner(key);
+    updateCornerFromPointer(e.clientX, e.clientY, key);
   };
+
+  const handleTouchStartCorner = (key: CornerKey) => (e: React.TouchEvent) => {
+    e.stopPropagation();
+    const touch = e.touches[0];
+    if (!touch) return;
+    if (currentSettings && !dragSnapshotRef.current) {
+      dragSnapshotRef.current = cloneSettings(currentSettings);
+    }
+    setDraggingCorner(key);
+    updateCornerFromPointer(touch.clientX, touch.clientY, key);
+  };
+
+  const finishCornerDrag = useCallback(() => {
+    if (draggingCorner && dragSnapshotRef.current) {
+      pushHistorySnapshot(dragSnapshotRef.current);
+      dragSnapshotRef.current = null;
+    }
+    setDraggingCorner(null);
+    setIsPanning(false);
+  }, [draggingCorner, pushHistorySnapshot]);
+
+  // Global window pointer + non-passive touch tracking during active corner drag
+  // prevents Android WebView scroll/gesture cancellation when fingers move fast outside handles.
+  useEffect(() => {
+    if (!draggingCorner) return;
+
+    const onWinPointerMove = (ev: PointerEvent) => {
+      ev.preventDefault();
+      updateCornerFromPointer(ev.clientX, ev.clientY, draggingCorner);
+    };
+    const onWinTouchMove = (ev: TouchEvent) => {
+      const touch = ev.touches[0];
+      if (!touch) return;
+      ev.preventDefault();
+      updateCornerFromPointer(touch.clientX, touch.clientY, draggingCorner);
+    };
+    const onWinEnd = () => {
+      finishCornerDrag();
+    };
+
+    window.addEventListener('pointermove', onWinPointerMove, { passive: false });
+    window.addEventListener('pointerup', onWinEnd);
+    window.addEventListener('pointercancel', onWinEnd);
+    window.addEventListener('touchmove', onWinTouchMove, { passive: false });
+    window.addEventListener('touchend', onWinEnd);
+    window.addEventListener('touchcancel', onWinEnd);
+
+    return () => {
+      window.removeEventListener('pointermove', onWinPointerMove);
+      window.removeEventListener('pointerup', onWinEnd);
+      window.removeEventListener('pointercancel', onWinEnd);
+      window.removeEventListener('touchmove', onWinTouchMove);
+      window.removeEventListener('touchend', onWinEnd);
+      window.removeEventListener('touchcancel', onWinEnd);
+    };
+  }, [draggingCorner, finishCornerDrag, updateCornerFromPointer]);
 
   const handleStagePointerMove = (e: React.PointerEvent) => {
     if (draggingCorner) {
@@ -329,12 +390,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   };
 
   const handleStagePointerUp = () => {
-    if (draggingCorner && dragSnapshotRef.current) {
-      pushHistorySnapshot(dragSnapshotRef.current);
-      dragSnapshotRef.current = null;
-    }
-    setDraggingCorner(null);
-    setIsPanning(false);
+    finishCornerDrag();
   };
 
   const handlePanStart = (e: React.PointerEvent) => {
@@ -420,7 +476,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         });
       }
 
-      await onSavePages(processedPages, docName.trim() || generateDefaultDocName());
+      await onSavePages(
+        processedPages,
+        docName.trim() || generateDefaultDocName(fileNamePrefix)
+      );
     } catch (err) {
       onToast(
         err instanceof Error ? err.message : 'Gagal menyimpan hasil pemrosesan dokumen.',
@@ -563,8 +622,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 zoom={zoomScale}
                 pan={panOffset}
                 quadValid={quadValidation.valid}
+                draggingCorner={draggingCorner}
                 containerRef={cropStageRef}
                 onPointerDownCorner={handlePointerDownCorner}
+                onTouchStartCorner={handleTouchStartCorner}
                 onPointerMove={handleStagePointerMove}
                 onPointerUp={handleStagePointerUp}
                 onPanStart={handlePanStart}

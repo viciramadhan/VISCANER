@@ -161,3 +161,43 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Functional Dark Theme (activated by Settings > Tema: Gelap / Sistem) */
+html[data-theme="dark"],
+html[data-theme="dark"] body {
+  background-color: #0F172A;
+  color: #F1F5F9;
+}
+
+html[data-theme="dark"] .bg-\[\#F7F9FC\] {
+  background-color: #0F172A !important;
+}
+
+html[data-theme="dark"] .bg-white {
+  background-color: #1E293B !important;
+}
+
+html[data-theme="dark"] .bg-\[\#F2F5FA\] {
+  background-color: #273449 !important;
+}
+
+html[data-theme="dark"] .bg-\[\#EAF3FF\] {
+  background-color: rgba(40, 127, 245, 0.18) !important;
+}
+
+html[data-theme="dark"] .border-\[\#E8EDF4\] {
+  border-color: #334155 !important;
+}
+
+html[data-theme="dark"] .divide-\[\#E8EDF4\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #334155 !important;
+}
+
+html[data-theme="dark"] .text-\[\#172033\] {
+  color: #F1F5F9 !important;
+}
+
+html[data-theme="dark"] .text-\[\#7A8495\] {
+  color: #94A3B8 !important;
+}
+

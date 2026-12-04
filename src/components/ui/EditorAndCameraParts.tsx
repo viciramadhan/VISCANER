@@ -139,8 +139,10 @@ interface CropCanvasProps {
   zoom: number;
   pan: { x: number; y: number };
   quadValid: boolean;
+  draggingCorner?: CornerKey | null;
   containerRef: React.RefObject<HTMLDivElement | null>;
   onPointerDownCorner: (key: CornerKey) => (e: React.PointerEvent) => void;
+  onTouchStartCorner?: (key: CornerKey) => (e: React.TouchEvent) => void;
   onPointerMove: (e: React.PointerEvent) => void;
   onPointerUp: () => void;
   onPanStart: (e: React.PointerEvent) => void;
@@ -152,8 +154,10 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
   zoom,
   pan,
   quadValid,
+  draggingCorner = null,
   containerRef,
   onPointerDownCorner,
+  onTouchStartCorner,
   onPointerMove,
   onPointerUp,
   onPanStart,
@@ -175,9 +179,13 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
     { key: 'bottomLeft', label: 'Sudut kiri bawah' },
   ];
 
+  const lockStageTouch = Boolean(draggingCorner) || zoom > 1;
+
   return (
     <div
-      className="relative flex items-center justify-center w-full h-full overflow-hidden select-none touch-none"
+      className={`relative flex items-center justify-center w-full p-6 select-none ${
+        lockStageTouch ? 'touch-none overflow-hidden' : 'touch-pan-y overflow-visible'
+      }`}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
@@ -185,7 +193,7 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
     >
       <div
         ref={containerRef}
-        className="relative inline-block max-w-full max-h-full shadow-soft rounded-xl overflow-visible"
+        className="relative inline-block max-w-full shadow-soft rounded-xl overflow-visible"
         style={{
           transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
           transformOrigin: 'center center',
@@ -196,7 +204,7 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
           alt="Pratinjau crop dokumen"
           referrerPolicy="no-referrer"
           draggable={false}
-          className="block max-w-full max-h-[58vh] sm:max-h-[62vh] object-contain rounded-xl bg-white"
+          className="block max-w-full max-h-[52vh] sm:max-h-[60vh] object-contain rounded-xl bg-white pointer-events-none select-none"
         />
 
         <svg
@@ -215,22 +223,25 @@ export const CropCanvas: React.FC<CropCanvasProps> = ({
 
         {cornerEntries.map(({ key, label }) => {
           const pt = corners[key];
+          const isActive = draggingCorner === key;
           return (
             <button
               key={key}
               type="button"
               onPointerDown={onPointerDownCorner(key)}
+              onTouchStart={onTouchStartCorner ? onTouchStartCorner(key) : undefined}
               aria-label={label}
               style={{
                 left: `${pt.x * 100}%`,
                 top: `${pt.y * 100}%`,
+                touchAction: 'none',
               }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing z-10"
+              className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center touch-none cursor-grab active:cursor-grabbing z-20"
             >
               <span
-                className={`w-6 h-6 rounded-full bg-white border-[3px] shadow-md transition-transform active:scale-125 ${
-                  quadValid ? 'border-[#287FF5]' : 'border-[#EB6464]'
-                }`}
+                className={`w-6 h-6 rounded-full bg-white border-[3px] shadow-md transition-transform ${
+                  isActive ? 'scale-125 ring-4 ring-[#287FF5]/25' : ''
+                } ${quadValid ? 'border-[#287FF5]' : 'border-[#EB6464]'}`}
               />
             </button>
           );

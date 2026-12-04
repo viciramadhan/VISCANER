@@ -13,8 +13,13 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'ima
 const MAX_BASE64_LENGTH = 24 * 1024 * 1024;
 const MAX_TEXT_LENGTH = 150_000;
 
+function isGeminiConfigured(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error('GEMINI_API_KEY belum dikonfigurasi pada server.');
   }
@@ -39,14 +44,13 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   ) {
     return {
       status: 503,
-      message:
-        'Konfigurasi kunci Gemini API pada server tidak valid atau ditolak. Periksa Settings > Secrets.',
+      message: 'Layanan AI OCR sedang tidak tersedia saat ini.',
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429')) {
     return {
       status: 429,
-      message: 'Kuota permintaan AI sedang penuh. Tunggu sebentar lalu coba lagi.',
+      message: 'Layanan AI sedang sibuk. Tunggu sebentar lalu coba lagi.',
     };
   }
   if (lower.includes('not_found') || lower.includes('404')) {
@@ -58,7 +62,7 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   if (lower.includes('belum dikonfigurasi')) {
     return {
       status: 503,
-      message: 'Layanan AI OCR memerlukan GEMINI_API_KEY di panel Settings > Secrets.',
+      message: 'Layanan AI OCR belum diaktifkan pada server.',
     };
   }
   return {
@@ -74,7 +78,15 @@ async function createServer() {
 
   const extraOrigins = (process.env.ALLOWED_CORS_ORIGINS || '')
     .split(',')
-    .map((o) => o.trim())
+    .map((raw) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      try {
+        return new URL(trimmed).origin;
+      } catch {
+        return '';
+      }
+    })
     .filter(Boolean);
   const allowedOrigins = new Set<string>([
     'https://localhost',
@@ -98,7 +110,7 @@ async function createServer() {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
     }
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -107,7 +119,12 @@ async function createServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'VISCANER', version: '2.0' });
+    res.json({
+      ok: true,
+      service: 'VISCANER',
+      version: '2.0.0',
+      aiConfigured: isGeminiConfigured(),
+    });
   });
 
   // ENGINE 04: Real Multimodal OCR (RAW OCR + STRUCTURED OCR + Smart Extraction)

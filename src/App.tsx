@@ -153,6 +153,40 @@ export default function App() {
     }
   }, [showToast]);
 
+  // Apply user theme preference (light / system / dark) to document root
+  useEffect(() => {
+    const theme = profile.theme ?? 'light';
+    const root = document.documentElement;
+
+    const applyResolvedTheme = (isDark: boolean) => {
+      if (isDark) {
+        root.dataset.theme = 'dark';
+      } else {
+        delete root.dataset.theme;
+      }
+    };
+
+    if (theme === 'dark') {
+      applyResolvedTheme(true);
+      return;
+    }
+    if (theme === 'light') {
+      applyResolvedTheme(false);
+      return;
+    }
+
+    const mq =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    applyResolvedTheme(Boolean(mq?.matches));
+    if (!mq) return;
+
+    const onChange = (ev: MediaQueryListEvent) => applyResolvedTheme(ev.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [profile.theme]);
+
   const lastBackPressRef = useRef<number>(0);
   const backStateRef = useRef({
     showOnboarding,
@@ -352,7 +386,7 @@ export default function App() {
       const now = Date.now();
       const newDoc: ScannedDocument = {
         id: generateId('doc'),
-        name: docName.trim() || generateDefaultDocName(),
+        name: docName.trim() || generateDefaultDocName(profile.fileNamePrefix),
         category: 'Personal',
         folderId: null,
         tags: [],
@@ -370,7 +404,7 @@ export default function App() {
           pageSize: profile.defaultPdfSize,
           orientation: 'auto',
           quality: profile.defaultPdfQuality,
-          qualityPreset: 'standard',
+          qualityPreset: profile.defaultPdfCompression ?? 'standard',
           marginMode: 'compact',
           includePageNumbers: false,
           includeDateMetadata: true,
@@ -390,7 +424,14 @@ export default function App() {
         );
       }
     },
-    [profile.defaultPdfQuality, profile.defaultPdfSize, showToast, trackPersistence]
+    [
+      profile.defaultPdfCompression,
+      profile.defaultPdfQuality,
+      profile.defaultPdfSize,
+      profile.fileNamePrefix,
+      showToast,
+      trackPersistence,
+    ]
   );
 
   const handleSaveEditorPages = useCallback(
@@ -722,6 +763,7 @@ export default function App() {
         <DocumentEditorView
           draftPages={view.draftPages}
           defaultFilter={profile.defaultFilter}
+          fileNamePrefix={profile.fileNamePrefix}
           initialDocName={view.initialDocName}
           isUpdatingSinglePage={Boolean(view.editingPageId)}
           onCancel={() => {
@@ -875,6 +917,7 @@ export default function App() {
             onUpdateProfile={setProfile}
             onClearAllDocuments={handleClearAllDocuments}
             onReloadDocuments={loadInitialData}
+            onNavigateDocuments={() => setView({ kind: 'tab', tab: 'documents' })}
             onReplayOnboarding={() => setShowOnboarding(true)}
             onToast={showToast}
           />

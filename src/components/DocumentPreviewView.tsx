@@ -129,7 +129,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     doc.pdfMetadata.orientation || 'auto'
   );
   const [pdfQualityPreset, setPdfQualityPreset] = useState<PdfQualityPreset>(
-    doc.pdfMetadata.qualityPreset || 'standard'
+    doc.pdfMetadata.qualityPreset || profile.defaultPdfCompression || 'standard'
   );
   const [pdfQuality, setPdfQuality] = useState<number>(
     doc.pdfMetadata.quality || profile.defaultPdfQuality

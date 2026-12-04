@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { IS_DEV_BUILD } from '../utils/buildMode';
 
 interface State {
   hasError: boolean;
@@ -18,12 +19,16 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      errorMessage: error?.message || 'Terjadi kesalahan yang tidak terduga pada modul.',
+      errorMessage: IS_DEV_BUILD
+        ? error?.message || 'Terjadi kesalahan pada modul.'
+        : 'Terjadi kendala sementara saat menampilkan halaman ini.',
     };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    console.error('[VISCANER ErrorBoundary]', error, info.componentStack);
+    if (IS_DEV_BUILD) {
+      console.error('[VISCANER ErrorBoundary]', error, info.componentStack);
+    }
   }
 
   handleReset = () => {
@@ -38,14 +43,16 @@ export class ErrorBoundary extends React.Component<
             <div className="flex items-center gap-3 text-[#EB6464]">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h2 className="font-display text-lg font-bold text-[#172033]">
-                Modul Mengalami Kendala
+                Tampilan Mengalami Kendala
               </h2>
             </div>
             <p className="mt-3 text-sm text-[#7A8495] leading-relaxed">
-              {this.state.errorMessage}
+              {IS_DEV_BUILD
+                ? this.state.errorMessage
+                : 'Terjadi kendala sementara saat menampilkan halaman ini. Muat ulang tampilan untuk melanjutkan.'}
             </p>
             <p className="mt-2 text-xs text-[#7A8495]">
-              Dokumen yang sudah disimpan tetap aman di penyimpanan lokal IndexedDB Anda.
+              Dokumen yang sudah disimpan tetap aman di perangkat Anda.
             </p>
             <div className="mt-5 flex items-center gap-3">
               <button
@@ -54,7 +61,7 @@ export class ErrorBoundary extends React.Component<
                 className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1C6FE0] transition-colors min-h-[44px]"
               >
                 <RotateCcw className="w-4 h-4" />
-                Coba Muat Ulang Tampilan
+                Muat Ulang Tampilan
               </button>
             </div>
           </div>

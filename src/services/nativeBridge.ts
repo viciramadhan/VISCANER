@@ -23,16 +23,16 @@ export function getRuntimePlatformLabel(): string {
 
 function raceWithTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       reject(new Error(timeoutMessage));
     }, ms);
     promise.then(
       (val) => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         resolve(val);
       },
       (err) => {
-        window.clearTimeout(timer);
+        globalThis.clearTimeout(timer);
         reject(err);
       }
     );
@@ -213,12 +213,15 @@ export interface NativeCameraCaptureResult {
   status: 'ok' | 'cancelled' | 'error';
   dataUrl?: string;
   message?: string;
+  permissionDenied?: boolean;
 }
 
 /**
  * Captures a real photo using the native Android Camera app via @capacitor/camera.
- * Serves both as a first-class native capture option and a reliable fallback if WebView
- * getUserMedia fails or is blocked by a device's Camera HAL.
+ * 1. Verifies/requests runtime Android CAMERA permission explicitly first.
+ * 2. Uses CameraResultType.Uri + fetch(webPath) to avoid multi-megabyte base64 bridge hangs/OOMs
+ *    on high-MP Android sensors, with DataUrl fallback.
+ * 3. Never reports success unless a non-empty valid image data URL is actually returned.
  */
 export async function captureNativeAndroidPhoto(): Promise<NativeCameraCaptureResult> {
   if (!isNativePlatform()) {
@@ -228,38 +231,67 @@ export async function captureNativeAndroidPhoto(): Promise<NativeCameraCaptureRe
     };
   }
 
+  // Step 1: Ensure runtime Android CAMERA permission is explicitly granted
+  const perm = await ensureAndroidCameraPermission(15000);
+  if (!perm.granted) {
+    return {
+      status: 'error',
+      permissionDenied: perm.status === 'denied',
+      message:
+        perm.message ||
+        'Izin kamera Android belum diberikan. Aktifkan izin Kamera untuk VISCANER di Pengaturan Perangkat.',
+    };
+  }
+
   try {
     const photo = await Camera.getPhoto({
       source: CameraSource.Camera,
-      resultType: CameraResultType.DataUrl,
+      resultType: CameraResultType.Uri,
       quality: 92,
+      width: 2200,
       correctOrientation: true,
       allowEditing: false,
       saveToGallery: false,
     });
 
-    if (photo.dataUrl) {
-      return { status: 'ok', dataUrl: photo.dataUrl };
+    let resolvedDataUrl = '';
+    if (photo.webPath) {
+      resolvedDataUrl = await webPathToDataUrl(photo.webPath);
+    } else if (photo.dataUrl) {
+      resolvedDataUrl = photo.dataUrl;
     }
+
+    if (resolvedDataUrl && resolvedDataUrl.startsWith('data:image/')) {
+      return { status: 'ok', dataUrl: resolvedDataUrl };
+    }
+
     return {
       status: 'error',
-      message: 'Foto dari kamera native tidak berisi data gambar yang valid.',
+      message: 'Kamera perangkat tidak mengembalikan gambar yang valid. Silakan coba lagi.',
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err ?? '');
-    if (/cancel|dismiss|no image/i.test(msg)) {
+    if (/cancel|dismiss|no image|user cancelled/i.test(msg)) {
       return { status: 'cancelled' };
     }
     if (/permission|denied/i.test(msg)) {
       return {
         status: 'error',
+        permissionDenied: true,
         message:
           'Izin kamera ditolak oleh sistem Android. Aktifkan izin Kamera VISCANER di Pengaturan Perangkat.',
       };
     }
+    if (/no camera|unable to resolve|activity not found/i.test(msg)) {
+      return {
+        status: 'error',
+        message:
+          'Aplikasi kamera perangkat tidak ditemukan atau tidak tersedia. Gunakan pilihan Galeri atau Pratinjau Live.',
+      };
+    }
     return {
       status: 'error',
-      message: msg || 'Gagal mengambil foto melalui kamera native Android.',
+      message: msg || 'Gagal membuka kamera native Android. Ketuk Coba Lagi atau pilih dari Galeri.',
     };
   }
 }
