@@ -1,0 +1,907 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  Crop,
+  FlipHorizontal2,
+  Loader2,
+  Redo2,
+  RotateCcw,
+  RotateCw,
+  Scan,
+  SlidersHorizontal,
+  Sparkles,
+  Undo2,
+  Wand2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  assessImageQuality,
+  createThumbnailDataUrl,
+  loadImageElement,
+} from '../services/cameraService';
+import { generateDefaultDocName, generateId } from '../services/dbService';
+import { renderProcessedDocument } from '../services/imageProcessor';
+import { loadOpenCV } from '../services/opencvLoader';
+import { detectDocumentCorners, validateQuadCorners } from '../services/visionService';
+import {
+  createDefaultPageSettings,
+  DEFAULT_ADJUSTMENTS,
+  FULL_FRAME_CORNERS,
+  type CornerPoints,
+  type DocumentPage,
+  type DraftCapturePage,
+  type FilterMode,
+  type ImageQualityReport,
+  type PageEditSettings,
+} from '../types/document';
+import { CropCanvas, FilterSelector } from './ui/EditorAndCameraParts';
+
+interface DocumentEditorViewProps {
+  draftPages: DraftCapturePage[];
+  defaultFilter: FilterMode;
+  initialDocName?: string;
+  isUpdatingSinglePage?: boolean;
+  onCancel: () => void;
+  onSavePages: (pages: DocumentPage[], docName: string) => Promise<void>;
+  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+type CornerKey = keyof CornerPoints;
+type EditorToolTab = 'crop' | 'rotate' | 'filters' | 'adjust' | 'enhance';
+
+function cloneSettings(s: PageEditSettings): PageEditSettings {
+  return {
+    ...s,
+    corners: {
+      topLeft: { ...s.corners.topLeft },
+      topRight: { ...s.corners.topRight },
+      bottomRight: { ...s.corners.bottomRight },
+      bottomLeft: { ...s.corners.bottomLeft },
+    },
+    adjustments: { ...s.adjustments },
+  };
+}
+
+export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
+  draftPages,
+  defaultFilter,
+  initialDocName,
+  isUpdatingSinglePage = false,
+  onCancel,
+  onSavePages,
+  onToast,
+}) => {
+  const [docName, setDocName] = useState(() => initialDocName || generateDefaultDocName());
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [editorTab, setEditorTab] = useState<EditorToolTab>('crop');
+  const [settingsList, setSettingsList] = useState<PageEditSettings[]>(() =>
+    draftPages.map((p) => {
+      const base = createDefaultPageSettings(
+        p.settings?.filter ?? defaultFilter,
+        p.settings?.corners,
+        Boolean(p.settings?.applyPerspective)
+      );
+      return {
+        ...base,
+        ...p.settings,
+        adjustments: {
+          ...DEFAULT_ADJUSTMENTS,
+          ...(p.settings?.adjustments ?? {}),
+        },
+      };
+    })
+  );
+
+  // Per-page Undo / Redo stacks
+  const [undoStacks, setUndoStacks] = useState<Record<number, PageEditSettings[]>>({});
+  const [redoStacks, setRedoStacks] = useState<Record<number, PageEditSettings[]>>({});
+  const dragSnapshotRef = useRef<PageEditSettings | null>(null);
+
+  // Zoom & Pan in Crop workspace
+  const [zoomScale, setZoomScale] = useState(1);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const panStartRef = useRef({ x: 0, y: 0, origX: 0, origY: 0 });
+
+  // Preview, Detection & Image Quality Control state
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [renderingPreview, setRenderingPreview] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [detectionNote, setDetectionNote] = useState<string>('');
+  const [qualityReports, setQualityReports] = useState<Record<string, ImageQualityReport>>({});
+  const [saving, setSaving] = useState(false);
+  const [draggingCorner, setDraggingCorner] = useState<CornerKey | null>(null);
+
+  const cropStageRef = useRef<HTMLDivElement | null>(null);
+  const detectedOnceRef = useRef<Set<string>>(new Set());
+
+  const currentDraft = draftPages[activeIndex];
+  const currentSettings = settingsList[activeIndex];
+  const currentQuality = currentDraft ? qualityReports[currentDraft.id] : undefined;
+  const quadValidation = currentSettings
+    ? validateQuadCorners(currentSettings.corners)
+    : { valid: true };
+
+  useEffect(() => {
+    void loadOpenCV();
+  }, []);
+
+  useEffect(() => {
+    setZoomScale(1);
+    setPanOffset({ x: 0, y: 0 });
+  }, [activeIndex, editorTab]);
+
+  const pushHistorySnapshot = useCallback(
+    (snapshot: PageEditSettings) => {
+      setUndoStacks((prev) => ({
+        ...prev,
+        [activeIndex]: [...(prev[activeIndex] ?? []).slice(-19), cloneSettings(snapshot)],
+      }));
+      setRedoStacks((prev) => ({ ...prev, [activeIndex]: [] }));
+    },
+    [activeIndex]
+  );
+
+  const updateCurrentSettings = useCallback(
+    (updater: (prev: PageEditSettings) => PageEditSettings, recordHistory = true) => {
+      setSettingsList((list) =>
+        list.map((item, idx) => {
+          if (idx !== activeIndex) return item;
+          if (recordHistory) {
+            pushHistorySnapshot(item);
+          }
+          return updater(item);
+        })
+      );
+    },
+    [activeIndex, pushHistorySnapshot]
+  );
+
+  const handleUndo = () => {
+    const stack = undoStacks[activeIndex] ?? [];
+    if (stack.length === 0 || !currentSettings) return;
+    const previous = stack[stack.length - 1];
+    setUndoStacks((prev) => ({ ...prev, [activeIndex]: stack.slice(0, -1) }));
+    setRedoStacks((prev) => ({
+      ...prev,
+      [activeIndex]: [...(prev[activeIndex] ?? []), cloneSettings(currentSettings)],
+    }));
+    setSettingsList((list) => list.map((item, idx) => (idx === activeIndex ? previous : item)));
+  };
+
+  const handleRedo = () => {
+    const stack = redoStacks[activeIndex] ?? [];
+    if (stack.length === 0 || !currentSettings) return;
+    const next = stack[stack.length - 1];
+    setRedoStacks((prev) => ({ ...prev, [activeIndex]: stack.slice(0, -1) }));
+    setUndoStacks((prev) => ({
+      ...prev,
+      [activeIndex]: [...(prev[activeIndex] ?? []), cloneSettings(currentSettings)],
+    }));
+    setSettingsList((list) => list.map((item, idx) => (idx === activeIndex ? next : item)));
+  };
+
+  // Run image quality assessment once per page
+  useEffect(() => {
+    if (!currentDraft || qualityReports[currentDraft.id]) return;
+    let cancelled = false;
+    void assessImageQuality(currentDraft.originalImage)
+      .then((report) => {
+        if (!cancelled) {
+          setQualityReports((prev) => ({ ...prev, [currentDraft.id]: report }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentDraft, qualityReports]);
+
+  const runAutoCornerDetection = useCallback(
+    async (pageIdx: number, silent = false) => {
+      const draft = draftPages[pageIdx];
+      if (!draft) return;
+
+      setDetecting(true);
+      try {
+        const img = await loadImageElement(draft.originalImage);
+        const result = detectDocumentCorners(img);
+
+        if (result.detected && result.corners) {
+          setSettingsList((list) =>
+            list.map((item, idx) =>
+              idx === pageIdx
+                ? { ...item, corners: result.corners!, applyPerspective: true }
+                : item
+            )
+          );
+          setDetectionNote(
+            `Sudut kertas terdeteksi (${result.engine === 'opencv' ? 'OpenCV.js' : 'Canvas CV'}).`
+          );
+          if (!silent) onToast('Sudut kertas berhasil dideteksi.', 'success');
+        } else {
+          setDetectionNote('Batas kertas belum terlihat jelas — geser 4 titik biru secara manual.');
+          if (!silent) onToast('Geser 4 titik sudut secara manual untuk presisi terbaik.', 'info');
+        }
+      } catch {
+        setDetectionNote('Deteksi otomatis dilewati — gunakan crop manual.');
+      } finally {
+        setDetecting(false);
+      }
+    },
+    [draftPages, onToast]
+  );
+
+  useEffect(() => {
+    if (!currentDraft) return;
+    if (detectedOnceRef.current.has(currentDraft.id)) return;
+    detectedOnceRef.current.add(currentDraft.id);
+    if (!currentDraft.settings?.corners) {
+      void runAutoCornerDetection(activeIndex, true);
+    }
+  }, [activeIndex, currentDraft, runAutoCornerDetection]);
+
+  // Debounced preview rendering when not on Crop tab
+  useEffect(() => {
+    if (!currentDraft || !currentSettings || editorTab === 'crop') return;
+    let cancelled = false;
+    setRenderingPreview(true);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const safeSettings =
+          currentSettings.applyPerspective && !validateQuadCorners(currentSettings.corners).valid
+            ? { ...currentSettings, applyPerspective: false }
+            : currentSettings;
+        const rendered = await renderProcessedDocument(
+          currentDraft.originalImage,
+          safeSettings,
+          { maxSide: 1200, quality: 0.86 }
+        );
+        if (!cancelled) setPreviewUrl(rendered.dataUrl);
+      } catch (err) {
+        if (!cancelled) {
+          onToast(
+            err instanceof Error ? err.message : 'Gagal memproses pratinjau dokumen.',
+            'error'
+          );
+        }
+      } finally {
+        if (!cancelled) setRenderingPreview(false);
+      }
+    }, 85);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentDraft, currentSettings, editorTab, onToast]);
+
+  const updateCornerFromPointer = useCallback(
+    (clientX: number, clientY: number, key: CornerKey) => {
+      const box = cropStageRef.current?.getBoundingClientRect();
+      if (!box || box.width === 0 || box.height === 0) return;
+
+      const x = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
+      const y = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
+
+      updateCurrentSettings(
+        (prev) => ({
+          ...prev,
+          applyPerspective: true,
+          corners: { ...prev.corners, [key]: { x, y } },
+        }),
+        false
+      );
+    },
+    [updateCurrentSettings]
+  );
+
+  const handlePointerDownCorner = (key: CornerKey) => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (currentSettings) {
+      dragSnapshotRef.current = cloneSettings(currentSettings);
+    }
+    setDraggingCorner(key);
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent) => {
+    if (draggingCorner) {
+      e.preventDefault();
+      updateCornerFromPointer(e.clientX, e.clientY, draggingCorner);
+      return;
+    }
+    if (isPanning && zoomScale > 1) {
+      setPanOffset({
+        x: panStartRef.current.origX + (e.clientX - panStartRef.current.x),
+        y: panStartRef.current.origY + (e.clientY - panStartRef.current.y),
+      });
+    }
+  };
+
+  const handleStagePointerUp = () => {
+    if (draggingCorner && dragSnapshotRef.current) {
+      pushHistorySnapshot(dragSnapshotRef.current);
+      dragSnapshotRef.current = null;
+    }
+    setDraggingCorner(null);
+    setIsPanning(false);
+  };
+
+  const handlePanStart = (e: React.PointerEvent) => {
+    if (zoomScale <= 1 || draggingCorner) return;
+    setIsPanning(true);
+    panStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      origX: panOffset.x,
+      origY: panOffset.y,
+    };
+  };
+
+  const handleResetActiveTool = () => {
+    if (editorTab === 'crop') {
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        corners: { ...FULL_FRAME_CORNERS },
+        applyPerspective: false,
+      }));
+      setZoomScale(1);
+      setPanOffset({ x: 0, y: 0 });
+      setDetectionNote('Crop direset ke batas penuh.');
+    } else if (editorTab === 'rotate') {
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        rotation: 0,
+        fineRotation: 0,
+        flipHorizontal: false,
+      }));
+    } else if (editorTab === 'filters') {
+      updateCurrentSettings((prev) => ({ ...prev, filter: 'original' }));
+    } else {
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        filter: defaultFilter,
+        adjustments: { ...DEFAULT_ADJUSTMENTS },
+      }));
+    }
+    onToast('Pengaturan alat direset.', 'info');
+  };
+
+  const handleSaveAll = async () => {
+    for (let i = 0; i < settingsList.length; i++) {
+      const cfg = settingsList[i];
+      if (cfg.applyPerspective) {
+        const check = validateQuadCorners(cfg.corners);
+        if (!check.valid) {
+          setActiveIndex(i);
+          setEditorTab('crop');
+          onToast(`Halaman ${i + 1}: ${check.reason}`, 'error');
+          return;
+        }
+      }
+    }
+
+    setSaving(true);
+    try {
+      const processedPages: DocumentPage[] = [];
+      const now = Date.now();
+
+      for (let i = 0; i < draftPages.length; i++) {
+        const draft = draftPages[i];
+        const cfg = settingsList[i];
+        const finalRender = await renderProcessedDocument(draft.originalImage, cfg, {
+          maxSide: 2200,
+          quality: 0.92,
+        });
+        const thumb = await createThumbnailDataUrl(finalRender.dataUrl, 480);
+
+        processedPages.push({
+          id: draft.id || generateId('page'),
+          order: i,
+          originalImage: draft.originalImage,
+          processedImage: finalRender.dataUrl,
+          thumbnailImage: thumb,
+          width: finalRender.width,
+          height: finalRender.height,
+          settings: cfg,
+          qualityReport: qualityReports[draft.id],
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+
+      await onSavePages(processedPages, docName.trim() || generateDefaultDocName());
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Gagal menyimpan hasil pemrosesan dokumen.',
+        'error'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!currentDraft || !currentSettings) return null;
+
+  const canUndo = (undoStacks[activeIndex]?.length ?? 0) > 0;
+  const canRedo = (redoStacks[activeIndex]?.length ?? 0) > 0;
+
+  return (
+    <div className="min-h-screen bg-[#F7F9FC] text-[#172033] flex flex-col">
+      {/* Minimalist White Editor Header */}
+      <header className="sticky top-0 z-30 bg-white border-b border-[#E8EDF4] px-3 sm:px-5 h-[60px] flex items-center justify-between gap-2 pt-safe">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="btn-press min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] shrink-0"
+            aria-label="Cancel"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+
+          {!isUpdatingSinglePage ? (
+            <input
+              type="text"
+              value={docName}
+              onChange={(e) => setDocName(e.target.value)}
+              aria-label="Nama dokumen"
+              className="w-full max-w-xs rounded-xl bg-[#F2F5FA] border border-transparent focus:bg-white focus:border-[#287FF5] px-3 py-2 text-sm font-semibold text-[#172033] focus:outline-none min-h-[40px]"
+            />
+          ) : (
+            <span className="font-display text-sm sm:text-base font-bold text-[#172033] truncate">
+              Edit Halaman
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={handleUndo}
+            aria-label="Undo"
+            title="Undo"
+            className="btn-press min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] disabled:opacity-30"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={handleRedo}
+            aria-label="Redo"
+            title="Redo"
+            className="btn-press min-w-[38px] min-h-[38px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] disabled:opacity-30"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleResetActiveTool}
+            className="hidden sm:inline-flex items-center rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#7A8495] hover:text-[#172033] min-h-[38px]"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSaveAll()}
+            className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] disabled:opacity-50 px-4 py-2 text-xs sm:text-sm font-semibold text-white min-h-[40px] whitespace-nowrap"
+          >
+            {saving ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Menyimpan...
+              </>
+            ) : (
+              <>
+                <Check className="w-4 h-4" />
+                Apply{draftPages.length > 1 ? ` (${draftPages.length})` : ''}
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main White/Soft-Gray Document Workspace */}
+      <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
+        {/* Central Large Document Preview Stage */}
+        <div className="relative flex-1 bg-[#F7F9FC] p-4 sm:p-6 flex flex-col items-center justify-center overflow-hidden min-h-[340px]">
+          {editorTab === 'crop' ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-3">
+              {/* Zoom & Auto-Detect Floating Controls */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-white border border-[#E8EDF4] shadow-soft px-2.5 py-1.5 text-xs z-20">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = Math.max(1, Number((zoomScale - 0.25).toFixed(2)));
+                    setZoomScale(next);
+                    if (next === 1) setPanOffset({ x: 0, y: 0 });
+                  }}
+                  aria-label="Perkecil"
+                  className="p-1.5 rounded-lg text-[#172033] hover:bg-[#F7F9FC] min-w-[32px] min-h-[32px] flex items-center justify-center"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <span className="font-mono tabular-nums text-[#172033] w-11 text-center font-semibold">
+                  {Math.round(zoomScale * 100)}%
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setZoomScale((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+                  aria-label="Perbesar"
+                  className="p-1.5 rounded-lg text-[#172033] hover:bg-[#F7F9FC] min-w-[32px] min-h-[32px] flex items-center justify-center"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+                <span className="w-px h-4 bg-[#E8EDF4] mx-0.5" aria-hidden="true" />
+                <button
+                  type="button"
+                  disabled={detecting}
+                  onClick={() => void runAutoCornerDetection(activeIndex, false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-2.5 py-1.5 text-xs font-semibold text-[#287FF5] min-h-[32px]"
+                >
+                  <Scan className="w-3.5 h-3.5" />
+                  {detecting ? 'Mendeteksi...' : 'Auto Detect'}
+                </button>
+              </div>
+
+              <CropCanvas
+                imageSrc={currentDraft.originalImage}
+                corners={currentSettings.corners}
+                zoom={zoomScale}
+                pan={panOffset}
+                quadValid={quadValidation.valid}
+                containerRef={cropStageRef}
+                onPointerDownCorner={handlePointerDownCorner}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                onPanStart={handlePanStart}
+              />
+
+              {!quadValidation.valid ? (
+                <p className="text-xs font-medium text-[#EB6464] flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {quadValidation.reason}
+                </p>
+              ) : (
+                detectionNote && <p className="text-xs text-[#7A8495]">{detectionNote}</p>
+              )}
+            </div>
+          ) : (
+            <div className="relative flex items-center justify-center w-full h-full">
+              <img
+                src={previewUrl || currentDraft.originalImage}
+                alt="Pratinjau hasil edit"
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-[58vh] sm:max-h-[65vh] object-contain rounded-2xl bg-white border border-[#E8EDF4] shadow-soft transition-opacity duration-150"
+              />
+              {renderingPreview && (
+                <div className="absolute bottom-3 right-3 rounded-xl bg-white/95 border border-[#E8EDF4] shadow-soft px-3 py-1.5 flex items-center gap-2 text-xs text-[#172033]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#287FF5]" />
+                  Memproses...
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Multi-Page Switcher Strip */}
+          {draftPages.length > 1 && (
+            <div className="mt-4 flex items-center gap-2 overflow-x-auto max-w-full pb-1 no-scrollbar">
+              {draftPages.map((pg, idx) => (
+                <button
+                  key={pg.id}
+                  type="button"
+                  onClick={() => setActiveIndex(idx)}
+                  className={`relative shrink-0 rounded-xl border-2 overflow-hidden transition-all ${
+                    idx === activeIndex ? 'border-[#287FF5] shadow-soft' : 'border-[#E8EDF4] opacity-75'
+                  }`}
+                >
+                  <img
+                    src={pg.originalImage}
+                    alt={`Halaman ${idx + 1}`}
+                    className="w-11 h-14 object-cover"
+                  />
+                  <span className="absolute bottom-0.5 left-0.5 rounded bg-[#172033]/80 px-1 font-mono text-[10px] text-white">
+                    {idx + 1}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Clean White Controls Drawer (Right Rail on Desktop, Bottom Dock on Mobile) */}
+        <aside className="lg:w-[340px] shrink-0 bg-white border-t lg:border-t-0 lg:border-l border-[#E8EDF4] flex flex-col justify-between pb-safe">
+          {/* Active Tool Panel Content */}
+          <div className="p-4 sm:p-5 space-y-4 overflow-y-auto max-h-[34vh] lg:max-h-none flex-1">
+            {editorTab === 'crop' && (
+              <div className="space-y-3">
+                <p className="text-xs text-[#7A8495] leading-relaxed">
+                  Geser keempat titik biru tepat ke sudut kertas untuk meluruskan perspektif dokumen secara otomatis.
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={detecting}
+                    onClick={() => void runAutoCornerDetection(activeIndex, false)}
+                    className="btn-press flex items-center justify-center gap-2 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
+                  >
+                    <Scan className="w-4 h-4" />
+                    Deteksi Otomatis
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetActiveTool}
+                    className="btn-press flex items-center justify-center gap-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
+                  >
+                    Reset Crop
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {editorTab === 'rotate' && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        rotation: (prev.rotation + 270) % 360,
+                      }))
+                    }
+                    className="btn-press flex flex-col items-center justify-center gap-1 rounded-2xl border border-[#E8EDF4] hover:border-[#287FF5] bg-[#F7F9FC] py-3 text-xs font-medium text-[#172033] min-h-[56px]"
+                  >
+                    <RotateCcw className="w-4 h-4 text-[#287FF5]" />
+                    -90°
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        rotation: (prev.rotation + 90) % 360,
+                      }))
+                    }
+                    className="btn-press flex flex-col items-center justify-center gap-1 rounded-2xl border border-[#E8EDF4] hover:border-[#287FF5] bg-[#F7F9FC] py-3 text-xs font-medium text-[#172033] min-h-[56px]"
+                  >
+                    <RotateCw className="w-4 h-4 text-[#287FF5]" />
+                    +90°
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        flipHorizontal: !prev.flipHorizontal,
+                      }))
+                    }
+                    className={`btn-press flex flex-col items-center justify-center gap-1 rounded-2xl border py-3 text-xs font-medium min-h-[56px] ${
+                      currentSettings.flipHorizontal
+                        ? 'border-[#287FF5] bg-[#EAF3FF] text-[#287FF5]'
+                        : 'border-[#E8EDF4] bg-[#F7F9FC] text-[#172033]'
+                    }`}
+                  >
+                    <FlipHorizontal2 className="w-4 h-4" />
+                    Flip H
+                  </button>
+                </div>
+
+                <label className="block space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[#7A8495]">Fine Rotation</span>
+                    <span className="font-mono tabular-nums font-semibold text-[#172033]">
+                      {currentSettings.fineRotation > 0 ? '+' : ''}
+                      {currentSettings.fineRotation}°
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-15}
+                    max={15}
+                    step={0.5}
+                    value={currentSettings.fineRotation}
+                    onChange={(e) =>
+                      updateCurrentSettings(
+                        (prev) => ({ ...prev, fineRotation: Number(e.target.value) }),
+                        false
+                      )
+                    }
+                    className="w-full accent-[#287FF5]"
+                  />
+                </label>
+              </div>
+            )}
+
+            {editorTab === 'filters' && (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-[#7A8495]">Pilih Filter Dokumen</p>
+                <FilterSelector
+                  activeFilter={currentSettings.filter}
+                  previewImage={currentDraft.originalImage}
+                  onSelect={(filter) => updateCurrentSettings((prev) => ({ ...prev, filter }))}
+                />
+              </div>
+            )}
+
+            {editorTab === 'adjust' && (
+              <div className="space-y-3">
+                {(
+                  [
+                    ['brightness', 'Brightness', -60, 60],
+                    ['contrast', 'Contrast', -50, 60],
+                    ['exposure', 'Exposure', -50, 50],
+                    ['shadowReduction', 'Shadow Reduction', 0, 100],
+                    ['sharpness', 'Sharpness', 0, 100],
+                    ['saturation', 'Saturation', -100, 100],
+                  ] as const
+                ).map(([key, label, min, max]) => (
+                  <label key={key} className="block space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-[#7A8495]">{label}</span>
+                      <span className="font-mono tabular-nums font-semibold text-[#172033]">
+                        {currentSettings.adjustments[key]}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={min}
+                      max={max}
+                      value={currentSettings.adjustments[key]}
+                      onChange={(e) =>
+                        updateCurrentSettings(
+                          (prev) => ({
+                            ...prev,
+                            adjustments: {
+                              ...prev.adjustments,
+                              [key]: Number(e.target.value),
+                            },
+                          }),
+                          false
+                        )
+                      }
+                      className="w-full accent-[#287FF5]"
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+
+            {editorTab === 'enhance' && (
+              <div className="space-y-3.5">
+                {currentQuality && (
+                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[#172033]">Kualitas Pindaian</span>
+                      <span
+                        className={`font-semibold ${
+                          currentQuality.overallStatus === 'Good'
+                            ? 'text-[#38B87C]'
+                            : currentQuality.overallStatus === 'Fair'
+                              ? 'text-[#E6A024]'
+                              : 'text-[#EB6464]'
+                        }`}
+                      >
+                        {currentQuality.overallStatus}
+                      </span>
+                    </div>
+                    {currentQuality.warnings.length === 0 ? (
+                      <p className="text-[#7A8495]">
+                        Ketajaman dan pencahayaan baik untuk dibaca AI OCR.
+                      </p>
+                    ) : (
+                      <ul className="space-y-1 text-[#7A8495] list-disc list-inside">
+                        {currentQuality.warnings.map((w, i) => (
+                          <li key={i}>{w}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        filter: 'enhance',
+                        adjustments: {
+                          ...DEFAULT_ADJUSTMENTS,
+                          contrast: 18,
+                          sharpness: 38,
+                          shadowReduction: 45,
+                        },
+                      }))
+                    }
+                    className="btn-press rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
+                  >
+                    Auto Enhance
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        filter: 'magic',
+                        adjustments: {
+                          ...DEFAULT_ADJUSTMENTS,
+                          shadowReduction: 70,
+                          brightness: 10,
+                          contrast: 15,
+                        },
+                      }))
+                    }
+                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
+                  >
+                    Hapus Bayangan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCurrentSettings((prev) => ({
+                        ...prev,
+                        filter: 'bw',
+                        adjustments: { ...DEFAULT_ADJUSTMENTS, contrast: 25, sharpness: 45 },
+                      }))
+                    }
+                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
+                  >
+                    Teks Tajam B&W
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetActiveTool}
+                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#7A8495] min-h-[42px]"
+                  >
+                    Reset Semua
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 5-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance) */}
+          <div className="border-t border-[#E8EDF4] bg-white px-2 py-2">
+            <div className="grid grid-cols-5 gap-1">
+              {(
+                [
+                  ['crop', 'Crop', Crop],
+                  ['rotate', 'Rotate', RotateCw],
+                  ['filters', 'Filters', Wand2],
+                  ['adjust', 'Adjust', SlidersHorizontal],
+                  ['enhance', 'Enhance', Sparkles],
+                ] as const
+              ).map(([id, label, Icon]) => {
+                const isActive = editorTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setEditorTab(id)}
+                    className={`btn-press flex flex-col items-center justify-center gap-1 rounded-2xl py-2 min-h-[52px] transition-colors ${
+                      isActive
+                        ? 'bg-[#EAF3FF] text-[#287FF5]'
+                        : 'text-[#7A8495] hover:bg-[#F7F9FC] hover:text-[#172033]'
+                    }`}
+                  >
+                    <Icon className="w-[18px] h-[18px]" />
+                    <span className="text-[10px] font-semibold leading-none">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+};

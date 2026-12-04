@@ -1,0 +1,1379 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowUp,
+  Camera,
+  Check,
+  Copy,
+  CopyPlus,
+  Download,
+  Eye,
+  FileDown,
+  FileText,
+  FileType2,
+  Image as ImageIcon,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  RotateCw,
+  ScanText,
+  Search,
+  Share2,
+  Sparkles,
+  Star,
+  Tag,
+  Trash2,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { generateId, mapDocTypeToCategory } from '../services/dbService';
+import { renderProcessedDocument } from '../services/imageProcessor';
+import { ocrService } from '../services/ocrService';
+import {
+  exportPageAsImage,
+  exportPagesAsPdf,
+  exportTextAsTxt,
+  exportTextAsWordDoc,
+  generateMultiPagePdfBlob,
+  PDF_QUALITY_PRESETS,
+  shareDocumentFile,
+  triggerBlobDownload,
+  sanitizeFileName,
+  type PdfValidationReport,
+} from '../services/pdfService';
+import {
+  DEFAULT_CATEGORIES,
+  type DocumentFolder,
+  type DocumentPage,
+  type LocalUserProfile,
+  type PdfMarginMode,
+  type PdfOrientation,
+  type PdfPageSize,
+  type PdfQualityPreset,
+  type ScannedDocument,
+} from '../types/document';
+import { formatBytes, formatDocumentDate } from '../utils/formatters';
+import { BottomSheet, PrimaryButton, SecondaryButton } from './ui/DesignPrimitives';
+import { PageThumbnail } from './ui/EditorAndCameraParts';
+
+interface DocumentPreviewViewProps {
+  document: ScannedDocument;
+  profile: LocalUserProfile;
+  folders: DocumentFolder[];
+  initialTab?: 'scan' | 'text';
+  onBack: () => void;
+  onUpdateDocument: (doc: ScannedDocument) => Promise<void>;
+  onAddPageCamera: () => void;
+  onAddPageUpload: (files: FileList) => void;
+  onReeditPage: (page: DocumentPage) => void;
+  onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+type PreviewTab = 'document' | 'text' | 'summary';
+
+export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
+  document: doc,
+  profile,
+  folders,
+  initialTab = 'scan',
+  onBack,
+  onUpdateDocument,
+  onAddPageCamera,
+  onAddPageUpload,
+  onReeditPage,
+  onToast,
+}) => {
+  const [activeTab, setActiveTab] = useState<PreviewTab>(
+    initialTab === 'text' ? 'text' : 'document'
+  );
+  const [selectedPageIdx, setSelectedPageIdx] = useState(0);
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [draftName, setDraftName] = useState(doc.name);
+  const [tagInput, setTagInput] = useState('');
+  const [moreSheetOpen, setMoreSheetOpen] = useState(false);
+  const [addPageSheetOpen, setAddPageSheetOpen] = useState(false);
+  const [rotatingPageId, setRotatingPageId] = useState<string | null>(null);
+  const [sharing, setSharing] = useState(false);
+
+  // OCR & AI state
+  const [ocrViewMode, setOcrViewMode] = useState<'structured' | 'raw'>('structured');
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrProgressLabel, setOcrProgressLabel] = useState('');
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [ocrSearchQuery, setOcrSearchQuery] = useState('');
+  const [copiedText, setCopiedText] = useState(false);
+
+  // Advanced PDF Export modal
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+  const [pdfFileName, setPdfFileName] = useState(doc.name);
+  const [pdfPageSize, setPdfPageSize] = useState<PdfPageSize>(
+    doc.pdfMetadata.pageSize || profile.defaultPdfSize
+  );
+  const [pdfOrientation, setPdfOrientation] = useState<PdfOrientation>(
+    doc.pdfMetadata.orientation || 'auto'
+  );
+  const [pdfQualityPreset, setPdfQualityPreset] = useState<PdfQualityPreset>(
+    doc.pdfMetadata.qualityPreset || 'standard'
+  );
+  const [pdfQuality, setPdfQuality] = useState<number>(
+    doc.pdfMetadata.quality || profile.defaultPdfQuality
+  );
+  const [pdfMarginMode, setPdfMarginMode] = useState<PdfMarginMode>(
+    doc.pdfMetadata.marginMode || 'compact'
+  );
+  const [includePageNumbers, setIncludePageNumbers] = useState<boolean>(
+    doc.pdfMetadata.includePageNumbers ?? true
+  );
+  const [includeDateMetadata, setIncludeDateMetadata] = useState<boolean>(
+    doc.pdfMetadata.includeDateMetadata ?? true
+  );
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null);
+  const [pdfPreviewValidation, setPdfPreviewValidation] =
+    useState<PdfValidationReport | null>(null);
+  const [generatingPreviewPdf, setGeneratingPreviewPdf] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const safeIdx = Math.min(selectedPageIdx, Math.max(0, doc.pages.length - 1));
+  const currentPage = doc.pages[safeIdx];
+  const allCategories = useMemo(
+    () => [...DEFAULT_CATEGORIES, ...(profile.customCategories ?? [])],
+    [profile.customCategories]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+    };
+  }, [pdfPreviewUrl]);
+
+  const handleClosePdfModal = () => {
+    setPdfModalOpen(false);
+    if (pdfPreviewUrl) {
+      URL.revokeObjectURL(pdfPreviewUrl);
+      setPdfPreviewUrl(null);
+      setPdfPreviewValidation(null);
+    }
+  };
+
+  const handleRenameCommit = async () => {
+    const trimmed = draftName.trim();
+    if (trimmed && trimmed !== doc.name) {
+      await onUpdateDocument({ ...doc, name: trimmed });
+      setPdfFileName(trimmed);
+      onToast('Nama dokumen diperbarui.', 'success');
+    } else {
+      setDraftName(doc.name);
+    }
+    setIsRenaming(false);
+  };
+
+  const handleAddTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = tagInput.trim().replace(/^#/, '');
+    if (!cleaned || doc.tags.includes(cleaned)) {
+      setTagInput('');
+      return;
+    }
+    await onUpdateDocument({ ...doc, tags: [...doc.tags, cleaned] });
+    setTagInput('');
+  };
+
+  const handleRemoveTag = async (tag: string) => {
+    await onUpdateDocument({ ...doc, tags: doc.tags.filter((t) => t !== tag) });
+  };
+
+  const reorderPages = async (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || toIdx < 0 || toIdx >= doc.pages.length) return;
+    const nextPages = [...doc.pages];
+    const [moved] = nextPages.splice(fromIdx, 1);
+    nextPages.splice(toIdx, 0, moved);
+    const reindexed = nextPages.map((p, idx) => ({ ...p, order: idx }));
+    setSelectedPageIdx(toIdx);
+    await onUpdateDocument({ ...doc, pages: reindexed, pageCount: reindexed.length });
+  };
+
+  const handleDuplicatePage = async (page: DocumentPage, idx: number) => {
+    const now = Date.now();
+    const cloned: DocumentPage = {
+      ...page,
+      id: generateId('page'),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const nextPages = [...doc.pages];
+    nextPages.splice(idx + 1, 0, cloned);
+    const reindexed = nextPages.map((p, i) => ({ ...p, order: i }));
+    setSelectedPageIdx(idx + 1);
+    await onUpdateDocument({ ...doc, pages: reindexed, pageCount: reindexed.length });
+    onToast(`Halaman ${idx + 1} diduplikasi.`, 'success');
+  };
+
+  const handleQuickRotatePage = async (page: DocumentPage) => {
+    setRotatingPageId(page.id);
+    try {
+      const nextSettings = {
+        ...page.settings,
+        rotation: (page.settings.rotation + 90) % 360,
+      };
+      const rendered = await renderProcessedDocument(page.originalImage, nextSettings, {
+        maxSide: 2200,
+        quality: 0.92,
+      });
+      const nextPages = doc.pages.map((p) =>
+        p.id === page.id
+          ? {
+              ...p,
+              processedImage: rendered.dataUrl,
+              thumbnailImage: rendered.dataUrl,
+              width: rendered.width,
+              height: rendered.height,
+              settings: nextSettings,
+              updatedAt: Date.now(),
+            }
+          : p
+      );
+      await onUpdateDocument({ ...doc, pages: nextPages });
+      onToast('Halaman diputar 90°.', 'success');
+    } catch {
+      onToast('Gagal memutar halaman.', 'error');
+    } finally {
+      setRotatingPageId(null);
+    }
+  };
+
+  const handleDeletePage = async (pageId: string) => {
+    if (doc.pages.length <= 1) {
+      onToast('Dokumen minimal harus memiliki 1 halaman.', 'info');
+      return;
+    }
+    const remaining = doc.pages
+      .filter((p) => p.id !== pageId)
+      .map((p, idx) => ({ ...p, order: idx }));
+    setSelectedPageIdx((prev) => Math.min(prev, remaining.length - 1));
+    await onUpdateDocument({ ...doc, pages: remaining, pageCount: remaining.length });
+    onToast('Halaman dihapus.', 'success');
+  };
+
+  const handleRunOcr = async (scope: 'current' | 'all') => {
+    if (!doc.pages.length) {
+      onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan AI OCR.', 'info');
+      return;
+    }
+    setOcrLoading(true);
+    setActiveTab('text');
+
+    try {
+      const updatedPages = [...doc.pages];
+      const indices = scope === 'current' ? [safeIdx] : doc.pages.map((_, idx) => idx);
+      let detectedType = doc.documentType;
+      let anyPartial = false;
+      let anyCompleted = false;
+
+      for (let step = 0; step < indices.length; step++) {
+        const idx = indices[step];
+        const pg = updatedPages[idx];
+        setOcrProgressLabel(`Membaca teks halaman ${idx + 1} dari ${doc.pages.length}...`);
+        const ocrResult = await ocrService.extractTextFromPage(pg.processedImage, idx + 1);
+        updatedPages[idx] = { ...pg, ocr: ocrResult, updatedAt: Date.now() };
+        if (idx === 0 || !detectedType) detectedType = ocrResult.documentType;
+        if (ocrResult.ocrStatus === 'Partially Readable') anyPartial = true;
+        if (ocrResult.ocrStatus === 'Completed') anyCompleted = true;
+      }
+
+      const combinedStructured = updatedPages
+        .map((pg, idx) => {
+          const text = pg.ocr?.structuredText?.trim() || pg.ocr?.extractedText?.trim();
+          if (!text) return '';
+          return updatedPages.length > 1 ? `--- Halaman ${idx + 1} ---\n${text}` : text;
+        })
+        .filter(Boolean)
+        .join('\n\n');
+
+      const combinedRaw = updatedPages
+        .map((pg, idx) => {
+          const text = pg.ocr?.rawText?.trim();
+          if (!text) return '';
+          return updatedPages.length > 1 ? `--- Halaman ${idx + 1} ---\n${text}` : text;
+        })
+        .filter(Boolean)
+        .join('\n\n');
+
+      const overallOcrStatus = anyPartial
+        ? 'Partially Readable'
+        : anyCompleted
+          ? 'Completed'
+          : 'Failed';
+
+      await onUpdateDocument({
+        ...doc,
+        pages: updatedPages,
+        ocrText: combinedStructured,
+        rawOcrText: combinedRaw,
+        ocrStatus: overallOcrStatus,
+        documentType: detectedType,
+        category:
+          doc.category === 'Personal' || doc.category === 'Other'
+            ? mapDocTypeToCategory(detectedType)
+            : doc.category,
+      });
+
+      if (!combinedStructured && !combinedRaw) {
+        onToast('Tidak ada teks terbaca pada halaman ini.', 'info');
+      } else {
+        onToast('Ekstraksi AI OCR selesai dan tersimpan.', 'success');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal menjalankan AI OCR.', 'error');
+    } finally {
+      setOcrLoading(false);
+      setOcrProgressLabel('');
+    }
+  };
+
+  const handleRunSummary = async () => {
+    const sourceText = doc.ocrText?.trim() || doc.rawOcrText?.trim();
+    if (!sourceText) {
+      onToast('Jalankan AI OCR terlebih dahulu sebelum membuat ringkasan.', 'info');
+      return;
+    }
+    setSummaryLoading(true);
+    setActiveTab('summary');
+    try {
+      const result = await ocrService.summarizeDocument(sourceText, doc.name, doc.documentType);
+      await onUpdateDocument({
+        ...doc,
+        aiSummary: result,
+        documentType: result.documentType || doc.documentType,
+      });
+      onToast('Ringkasan AI berhasil dibuat.', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal membuat ringkasan AI.', 'error');
+    } finally {
+      setSummaryLoading(false);
+    }
+  };
+
+  const handleRunCleanup = async () => {
+    const sourceText = doc.ocrText?.trim();
+    if (!sourceText) return;
+    setCleanupLoading(true);
+    try {
+      const cleaned = await ocrService.cleanupOcrText(sourceText);
+      await onUpdateDocument({ ...doc, ocrText: cleaned });
+      onToast('Teks OCR berhasil dirapikan.', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal merapikan teks OCR.', 'error');
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
+  const activeDisplayedText =
+    ocrViewMode === 'raw' ? doc.rawOcrText || doc.ocrText : doc.ocrText;
+
+  const handleCopyText = async () => {
+    if (!activeDisplayedText?.trim()) return;
+    try {
+      await navigator.clipboard.writeText(activeDisplayedText);
+      setCopiedText(true);
+      onToast('Teks disalin ke clipboard.', 'success');
+      window.setTimeout(() => setCopiedText(false), 1800);
+    } catch {
+      onToast('Tidak dapat menyalin teks di browser ini.', 'error');
+    }
+  };
+
+  const handleShare = async () => {
+    setSharing(true);
+    try {
+      if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
+        const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
+        const blob = await resp.blob();
+        triggerBlobDownload(blob, sanitizeFileName(doc.name, 'pdf'));
+        onToast('File PDF diunduh untuk dibagikan.', 'info');
+        return;
+      }
+      const res = await shareDocumentFile(doc.pages, doc.name);
+      onToast(
+        res === 'shared'
+          ? 'Dokumen siap dibagikan.'
+          : 'Browser mengunduh PDF agar mudah dibagikan.',
+        'success'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal membagikan dokumen.', 'error');
+    } finally {
+      setSharing(false);
+    }
+  };
+
+  const handlePreviewPdfInModal = async () => {
+    if (!doc.pages.length) return;
+    setGeneratingPreviewPdf(true);
+    try {
+      if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+      const { blob, validation } = await generateMultiPagePdfBlob(doc.pages, {
+        fileName: pdfFileName || doc.name,
+        pageSize: pdfPageSize,
+        orientation: pdfOrientation,
+        quality: pdfQuality,
+        qualityPreset: pdfQualityPreset,
+        marginMode: pdfMarginMode,
+        includePageNumbers,
+        includeDateMetadata,
+        documentTitle: doc.name,
+      });
+      setPdfPreviewUrl(URL.createObjectURL(blob));
+      setPdfPreviewValidation(validation);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal membuat pratinjau PDF.', 'error');
+    } finally {
+      setGeneratingPreviewPdf(false);
+    }
+  };
+
+  const handleExportPdf = async () => {
+    if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
+      const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
+      const blob = await resp.blob();
+      triggerBlobDownload(blob, sanitizeFileName(pdfFileName || doc.name, 'pdf'));
+      handleClosePdfModal();
+      onToast('PDF berhasil diunduh.', 'success');
+      return;
+    }
+
+    setExportingPdf(true);
+    try {
+      const { fileName, validation } = await exportPagesAsPdf(doc.pages, {
+        fileName: pdfFileName || doc.name,
+        pageSize: pdfPageSize,
+        orientation: pdfOrientation,
+        quality: pdfQuality,
+        qualityPreset: pdfQualityPreset,
+        marginMode: pdfMarginMode,
+        includePageNumbers,
+        includeDateMetadata,
+        documentTitle: doc.name,
+      });
+      await onUpdateDocument({
+        ...doc,
+        pdfMetadata: {
+          ...doc.pdfMetadata,
+          pageSize: pdfPageSize,
+          orientation: pdfOrientation,
+          quality: pdfQuality,
+          qualityPreset: pdfQualityPreset,
+          marginMode: pdfMarginMode,
+          includePageNumbers,
+          includeDateMetadata,
+          lastExportedAt: Date.now(),
+          lastFileName: fileName,
+        },
+      });
+      handleClosePdfModal();
+      onToast(
+        `PDF "${fileName}" valid (${validation.pageCount} halaman, ${formatBytes(validation.byteLength)}) dan diunduh.`,
+        'success'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal mengekspor PDF.', 'error');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const smartFields = currentPage?.ocr?.structuredContent?.smartFields;
+  const searchMatchCount = useMemo(() => {
+    const q = ocrSearchQuery.trim().toLowerCase();
+    if (!q || !activeDisplayedText) return 0;
+    return activeDisplayedText.toLowerCase().split(q).length - 1;
+  }, [activeDisplayedText, ocrSearchQuery]);
+
+  return (
+    <div className="min-h-screen bg-[#F7F9FC] text-[#172033] flex flex-col">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/jpeg,image/jpg,image/png,image/webp"
+        multiple
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            onAddPageUpload(e.target.files);
+            e.target.value = '';
+          }
+        }}
+        className="hidden"
+      />
+
+      {/* Minimalist White Top Header (Back — Document Name — More Options) */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E8EDF4] px-3 sm:px-5 h-[60px] flex items-center justify-between gap-2 pt-safe">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Kembali"
+            className="btn-press min-w-[42px] min-h-[42px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC] shrink-0"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+
+          {isRenaming ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleRenameCommit();
+              }}
+              className="flex items-center gap-1.5 flex-1 max-w-sm"
+            >
+              <input
+                type="text"
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                autoFocus
+                maxLength={120}
+                className="flex-1 min-w-0 rounded-xl border border-[#287FF5] bg-white px-3 py-1.5 text-sm font-semibold text-[#172033] min-h-[38px]"
+              />
+              <button
+                type="submit"
+                className="p-2 rounded-xl bg-[#287FF5] text-white min-w-[38px] min-h-[38px] flex items-center justify-center"
+                aria-label="Simpan nama"
+              >
+                <Check className="w-4 h-4" />
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setDraftName(doc.name);
+                setIsRenaming(true);
+              }}
+              className="min-w-0 text-left group"
+              title="Klik untuk ganti nama"
+            >
+              <h1 className="font-display text-sm sm:text-base font-bold text-[#172033] truncate group-hover:text-[#287FF5] transition-colors">
+                {doc.name}
+              </h1>
+              <p className="text-[11px] text-[#7A8495] truncate">
+                <span className="font-mono tabular-nums">{doc.pageCount} halaman</span>
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span>{doc.category}</span>
+                <span className="mx-1.5" aria-hidden="true">·</span>
+                <span>{formatBytes(doc.fileSizeBytes || 0)}</span>
+              </p>
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => void onUpdateDocument({ ...doc, isFavorite: !doc.isFavorite })}
+            aria-label={doc.isFavorite ? 'Hapus dari favorit' : 'Tandai favorit'}
+            className="btn-press w-10 h-10 rounded-xl hover:bg-[#F7F9FC] flex items-center justify-center"
+          >
+            <Star
+              className={`w-4 h-4 ${
+                doc.isFavorite ? 'fill-[#F2B94B] text-[#F2B94B]' : 'text-[#7A8495]'
+              }`}
+            />
+          </button>
+          <button
+            type="button"
+            onClick={() => setMoreSheetOpen(true)}
+            aria-label="Opsi lainnya"
+            className="btn-press w-10 h-10 rounded-xl text-[#172033] hover:bg-[#F7F9FC] flex items-center justify-center"
+          >
+            <MoreHorizontal className="w-5 h-5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Clean 3-Tab Switcher (Document | Extracted Text | AI Summary) */}
+      <div className="bg-white border-b border-[#E8EDF4] px-4 py-2">
+        <div className="max-w-3xl mx-auto grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#F2F5FA]">
+          {(
+            [
+              ['document', 'Document'],
+              ['text', 'Extracted Text'],
+              ['summary', 'AI Summary'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`btn-press py-2 px-3 rounded-xl text-xs font-semibold transition-all min-h-[38px] whitespace-nowrap ${
+                activeTab === id
+                  ? 'bg-white text-[#287FF5] shadow-xs'
+                  : 'text-[#7A8495] hover:text-[#172033]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Main Scrollable Content Area */}
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 pb-28 space-y-5">
+        {/* TAB 1: DOCUMENT PREVIEW */}
+        {activeTab === 'document' && (
+          <div className="space-y-4 animate-view-in">
+            {doc.pdfMetadata.importedPdfDataUrl && doc.pages.length === 0 ? (
+              <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-3">
+                <p className="text-xs text-[#7A8495]">
+                  PDF Impor ({doc.pageCount} halaman). Anda dapat melihat pratinjau di bawah atau memprosesnya melalui menu Tools.
+                </p>
+                <iframe
+                  src={doc.pdfMetadata.importedPdfDataUrl}
+                  title={`Pratinjau ${doc.name}`}
+                  className="w-full h-[64vh] rounded-2xl border border-[#E8EDF4]"
+                />
+              </div>
+            ) : currentPage ? (
+              <>
+                {/* Large Clean White Document Preview Frame */}
+                <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft overflow-hidden">
+                  <div className="px-4 py-3 border-b border-[#E8EDF4] flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-[#7A8495]">
+                      <span className="font-semibold text-[#172033] font-mono tabular-nums">
+                        Halaman {safeIdx + 1} / {doc.pages.length}
+                      </span>
+                      <span className="mx-2" aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {currentPage.width} × {currentPage.height} px
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {doc.pages.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={safeIdx === 0}
+                            onClick={() => void reorderPages(safeIdx, safeIdx - 1)}
+                            aria-label="Geser halaman ke kiri"
+                            className="btn-press p-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] disabled:opacity-35 min-w-[36px] min-h-[36px] flex items-center justify-center"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5 -rotate-90" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeIdx === doc.pages.length - 1}
+                            onClick={() => void reorderPages(safeIdx, safeIdx + 1)}
+                            aria-label="Geser halaman ke kanan"
+                            className="btn-press p-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] disabled:opacity-35 min-w-[36px] min-h-[36px] flex items-center justify-center"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5 -rotate-90" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        disabled={rotatingPageId === currentPage.id}
+                        onClick={() => void handleQuickRotatePage(currentPage)}
+                        aria-label="Putar halaman 90 derajat"
+                        className="btn-press inline-flex items-center gap-1 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-2.5 py-1.5 text-xs font-medium text-[#172033] min-h-[36px]"
+                      >
+                        <RotateCw
+                          className={`w-3.5 h-3.5 text-[#287FF5] ${
+                            rotatingPageId === currentPage.id ? 'animate-spin' : ''
+                          }`}
+                        />
+                        Putar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDuplicatePage(currentPage, safeIdx)}
+                        aria-label="Duplikasi halaman"
+                        className="btn-press p-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] min-w-[36px] min-h-[36px] flex items-center justify-center"
+                        title="Duplikasi halaman"
+                      >
+                        <CopyPlus className="w-3.5 h-3.5 text-[#7A8495]" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          exportPageAsImage(
+                            currentPage.processedImage,
+                            `${doc.name}_hal${safeIdx + 1}`,
+                            'jpg'
+                          )
+                        }
+                        aria-label="Unduh gambar halaman ini"
+                        className="btn-press p-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] min-w-[36px] min-h-[36px] flex items-center justify-center"
+                        title="Unduh JPG"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5 text-[#7A8495]" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#F7F9FC] p-4 sm:p-6 flex items-center justify-center min-h-[360px]">
+                    <img
+                      src={currentPage.processedImage}
+                      alt={`${doc.name} halaman ${safeIdx + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="max-w-full max-h-[60vh] object-contain rounded-2xl bg-white border border-[#E8EDF4] shadow-soft"
+                    />
+                  </div>
+                </div>
+
+                {/* Horizontal Page Thumbnail Strip */}
+                <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                  {doc.pages.map((pg, idx) => (
+                    <PageThumbnail
+                      key={pg.id}
+                      page={pg}
+                      index={idx}
+                      active={idx === safeIdx}
+                      onSelect={() => setSelectedPageIdx(idx)}
+                      canDelete={doc.pages.length > 1}
+                      onDelete={() => void handleDeletePage(pg.id)}
+                    />
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setAddPageSheetOpen(true)}
+                    className="btn-press shrink-0 w-[68px] h-[90px] sm:w-[76px] sm:h-[100px] rounded-2xl border-2 border-dashed border-[#4B9BFF]/50 bg-[#EAF3FF]/40 hover:bg-[#EAF3FF] text-[#287FF5] flex flex-col items-center justify-center gap-1"
+                  >
+                    <Plus className="w-5 h-5" />
+                    <span className="text-[10px] font-semibold">Tambah</span>
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </div>
+        )}
+
+        {/* TAB 2: EXTRACTED TEXT (OCR) */}
+        {activeTab === 'text' && (
+          <div className="space-y-4 animate-view-in max-w-3xl mx-auto">
+            <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#172033]">
+                    Teks Hasil AI OCR
+                  </h2>
+                  <p className="text-xs text-[#7A8495]">
+                    Status: <strong className="text-[#172033]">{doc.ocrStatus}</strong>
+                    {doc.documentType && (
+                      <>
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span>{doc.documentType}</span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <PrimaryButton
+                    size="sm"
+                    loading={ocrLoading}
+                    disabled={doc.pages.length === 0}
+                    onClick={() => void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
+                  >
+                    <ScanText className="w-3.5 h-3.5" />
+                    {doc.ocrText ? 'Scan Ulang OCR' : 'Jalankan AI OCR'}
+                  </PrimaryButton>
+                  {doc.ocrText && (
+                    <SecondaryButton
+                      size="sm"
+                      loading={cleanupLoading}
+                      onClick={() => void handleRunCleanup()}
+                    >
+                      <Wand2 className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Rapikan Teks
+                    </SecondaryButton>
+                  )}
+                </div>
+              </div>
+
+              {ocrLoading && (
+                <div className="rounded-2xl bg-[#EAF3FF] px-4 py-3 flex items-center gap-3 text-xs text-[#287FF5] font-medium">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>{ocrProgressLabel || 'Memproses gambar dengan Gemini AI OCR...'}</span>
+                </div>
+              )}
+
+              {/* RAW vs Structured Switch + Search + Copy/Export Actions */}
+              {activeDisplayedText && (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                    <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F2F5FA]">
+                      {(
+                        [
+                          ['structured', 'Structured'],
+                          ['raw', 'RAW Verbatim'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setOcrViewMode(mode)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold min-h-[32px] ${
+                            ocrViewMode === mode
+                              ? 'bg-white text-[#287FF5] shadow-xs'
+                              : 'text-[#7A8495]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="relative flex-1 min-w-[160px] max-w-xs">
+                      <Search className="w-3.5 h-3.5 text-[#7A8495] absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="search"
+                        value={ocrSearchQuery}
+                        onChange={(e) => setOcrSearchQuery(e.target.value)}
+                        placeholder="Cari kata di teks..."
+                        className="w-full rounded-xl bg-[#F2F5FA] pl-8 pr-3 py-1.5 text-xs text-[#172033] min-h-[36px]"
+                      />
+                    </div>
+                    {ocrSearchQuery.trim() && (
+                      <span className="font-mono text-xs text-[#287FF5] tabular-nums">
+                        {searchMatchCount} cocok
+                      </span>
+                    )}
+                  </div>
+
+                  <textarea
+                    value={activeDisplayedText}
+                    readOnly={ocrViewMode === 'raw'}
+                    onChange={(e) => {
+                      if (ocrViewMode === 'structured') {
+                        void onUpdateDocument({ ...doc, ocrText: e.target.value });
+                      }
+                    }}
+                    rows={12}
+                    className="w-full rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5] p-4 text-sm text-[#172033] leading-relaxed focus:outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SecondaryButton size="sm" onClick={() => void handleCopyText()}>
+                      {copiedText ? (
+                        <Check className="w-3.5 h-3.5 text-[#38B87C]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[#287FF5]" />
+                      )}
+                      {copiedText ? 'Tersalin' : 'Copy Text'}
+                    </SecondaryButton>
+                    <SecondaryButton
+                      size="sm"
+                      onClick={() =>
+                        exportTextAsWordDoc(activeDisplayedText, doc.name, `${doc.name}_OCR`)
+                      }
+                    >
+                      <FileType2 className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Export Word (.doc)
+                    </SecondaryButton>
+                    <SecondaryButton
+                      size="sm"
+                      onClick={() => exportTextAsTxt(activeDisplayedText, `${doc.name}_OCR`)}
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#7A8495]" />
+                      Unduh .TXT
+                    </SecondaryButton>
+                  </div>
+                </>
+              )}
+
+              {!activeDisplayedText && !ocrLoading && (
+                <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-8 text-center space-y-2">
+                  <ScanText className="w-8 h-8 text-[#287FF5] mx-auto" />
+                  <p className="text-sm font-semibold text-[#172033]">
+                    Belum ada teks yang diekstrak
+                  </p>
+                  <p className="text-xs text-[#7A8495]">
+                    Ketuk &ldquo;Jalankan AI OCR&rdquo; untuk membaca teks cetak, tabel, maupun struk pada dokumen ini.
+                  </p>
+                </div>
+              )}
+
+              {/* Smart Extracted Fields if available */}
+              {smartFields && Object.values(smartFields).some(Boolean) && (
+                <div className="pt-3 border-t border-[#E8EDF4] space-y-2">
+                  <h3 className="text-xs font-semibold text-[#7A8495]">Informasi Terdeteksi</h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                    {Object.entries(smartFields)
+                      .filter(([, val]) => Boolean(val))
+                      .map(([k, val]) => (
+                        <div
+                          key={k}
+                          className="rounded-xl bg-[#F7F9FC] border border-[#E8EDF4] px-3 py-2"
+                        >
+                          <span className="text-[#7A8495] block capitalize">{k}</span>
+                          <span className="font-semibold text-[#172033]">{val}</span>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: AI SUMMARY */}
+        {activeTab === 'summary' && (
+          <div className="space-y-4 animate-view-in max-w-3xl mx-auto">
+            <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#172033]">
+                    Ringkasan AI & Tindak Lanjut
+                  </h2>
+                  <p className="text-xs text-[#7A8495]">
+                    Ringkasan otomatis poin penting, tanggal kunci, dan action items dari teks OCR.
+                  </p>
+                </div>
+                <PrimaryButton
+                  size="sm"
+                  loading={summaryLoading}
+                  onClick={() => void handleRunSummary()}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {doc.aiSummary ? 'Perbarui Ringkasan' : 'Buat Ringkasan AI'}
+                </PrimaryButton>
+              </div>
+
+              {doc.aiSummary ? (
+                <div className="space-y-4 text-sm">
+                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-4 leading-relaxed text-[#172033]">
+                    {doc.aiSummary.summary}
+                  </div>
+
+                  {doc.aiSummary.keyPoints.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#7A8495]">Poin Utama</h3>
+                      <ul className="space-y-1.5 text-sm text-[#172033] list-disc list-inside">
+                        {doc.aiSummary.keyPoints.map((pt, idx) => (
+                          <li key={idx}>{pt}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {doc.aiSummary.actionItems && doc.aiSummary.actionItems.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#7A8495]">Tindak Lanjut</h3>
+                      <ul className="space-y-1.5 text-sm text-[#172033] list-disc list-inside">
+                        {doc.aiSummary.actionItems.map((act, idx) => (
+                          <li key={idx}>{act}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {doc.aiSummary.detectedDates && doc.aiSummary.detectedDates.length > 0 && (
+                    <div className="text-xs text-[#7A8495]">
+                      <span className="font-semibold text-[#172033]">Tanggal Terdeteksi: </span>
+                      {doc.aiSummary.detectedDates.join(' · ')}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-[#7A8495]">
+                    Dibuat {formatDocumentDate(doc.aiSummary.generatedAt)}
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-8 text-center space-y-2">
+                  <Sparkles className="w-8 h-8 text-[#287FF5] mx-auto" />
+                  <p className="text-sm font-semibold text-[#172033]">Belum ada ringkasan AI</p>
+                  <p className="text-xs text-[#7A8495]">
+                    Pastikan AI OCR sudah dijalankan, lalu ketuk &ldquo;Buat Ringkasan AI&rdquo;.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Clean White Sticky Bottom Action Bar (Add Page | Edit | OCR | Share | Export PDF) */}
+      <footer className="fixed bottom-0 inset-x-0 z-30 bg-white/96 backdrop-blur-md border-t border-[#E8EDF4] pb-safe">
+        <div className="max-w-3xl mx-auto grid grid-cols-5 h-[62px] px-1">
+          <button
+            type="button"
+            onClick={() => setAddPageSheetOpen(true)}
+            className="btn-press flex flex-col items-center justify-center gap-1 text-[#172033] hover:text-[#287FF5] min-h-[44px]"
+          >
+            <Plus className="w-[18px] h-[18px]" />
+            <span className="text-[10px] font-semibold">Add Page</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!currentPage}
+            onClick={() => currentPage && onReeditPage(currentPage)}
+            className="btn-press flex flex-col items-center justify-center gap-1 text-[#172033] hover:text-[#287FF5] disabled:opacity-35 min-h-[44px]"
+          >
+            <Pencil className="w-[18px] h-[18px]" />
+            <span className="text-[10px] font-semibold">Edit</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={ocrLoading || doc.pages.length === 0}
+            onClick={() => void handleRunOcr('current')}
+            className="btn-press flex flex-col items-center justify-center gap-1 text-[#287FF5] disabled:opacity-40 min-h-[44px]"
+          >
+            {ocrLoading ? (
+              <Loader2 className="w-[18px] h-[18px] animate-spin" />
+            ) : (
+              <ScanText className="w-[18px] h-[18px]" />
+            )}
+            <span className="text-[10px] font-semibold">OCR</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={sharing}
+            onClick={() => void handleShare()}
+            className="btn-press flex flex-col items-center justify-center gap-1 text-[#172033] hover:text-[#287FF5] disabled:opacity-40 min-h-[44px]"
+          >
+            <Share2 className="w-[18px] h-[18px]" />
+            <span className="text-[10px] font-semibold">Share</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPdfModalOpen(true)}
+            className="btn-press flex flex-col items-center justify-center gap-1 text-[#287FF5] font-semibold min-h-[44px]"
+          >
+            <FileDown className="w-[18px] h-[18px]" />
+            <span className="text-[10px] font-bold">Export PDF</span>
+          </button>
+        </div>
+      </footer>
+
+      {/* Add Page BottomSheet */}
+      <BottomSheet
+        open={addPageSheetOpen}
+        onClose={() => setAddPageSheetOpen(false)}
+        title="Tambah Halaman ke Dokumen"
+      >
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setAddPageSheetOpen(false);
+              onAddPageCamera();
+            }}
+            className="btn-press rounded-2xl border border-[#E8EDF4] hover:border-[#287FF5] bg-[#F7F9FC] p-4 flex flex-col items-center gap-2 text-center"
+          >
+            <div className="w-11 h-11 rounded-full bg-[#EAF3FF] text-[#287FF5] flex items-center justify-center">
+              <Camera className="w-5 h-5" />
+            </div>
+            <span className="text-xs font-semibold text-[#172033]">Pindai Kamera</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAddPageSheetOpen(false);
+              fileInputRef.current?.click();
+            }}
+            className="btn-press rounded-2xl border border-[#E8EDF4] hover:border-[#287FF5] bg-[#F7F9FC] p-4 flex flex-col items-center gap-2 text-center"
+          >
+            <div className="w-11 h-11 rounded-full bg-[#EAF8F1] text-[#38B87C] flex items-center justify-center">
+              <Upload className="w-5 h-5" />
+            </div>
+            <span className="text-xs font-semibold text-[#172033]">Unggah Foto</span>
+          </button>
+        </div>
+      </BottomSheet>
+
+      {/* More Options BottomSheet (Category, Folder, Tags, Rename) */}
+      <BottomSheet
+        open={moreSheetOpen}
+        onClose={() => setMoreSheetOpen(false)}
+        title="Detail & Pengaturan Dokumen"
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-[#7A8495]">Kategori</span>
+              <select
+                value={doc.category}
+                onChange={(e) => void onUpdateDocument({ ...doc, category: e.target.value })}
+                className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3 py-2 text-xs font-medium text-[#172033] min-h-[40px]"
+              >
+                {allCategories.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-xs font-medium text-[#7A8495]">Folder</span>
+              <select
+                value={doc.folderId || ''}
+                onChange={(e) =>
+                  void onUpdateDocument({ ...doc, folderId: e.target.value || null })
+                }
+                className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3 py-2 text-xs font-medium text-[#172033] min-h-[40px]"
+              >
+                <option value="">Tanpa Folder</option>
+                {folders.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            <span className="text-xs font-medium text-[#7A8495] flex items-center gap-1.5">
+              <Tag className="w-3.5 h-3.5 text-[#287FF5]" />
+              Tag Dokumen
+            </span>
+            <form onSubmit={(e) => void handleAddTag(e)} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={tagInput}
+                onChange={(e) => setTagInput(e.target.value)}
+                placeholder="Tambah tag..."
+                maxLength={28}
+                className="flex-1 rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs text-[#172033] min-h-[38px]"
+              />
+              <SecondaryButton type="submit" size="sm">
+                Tambah
+              </SecondaryButton>
+            </form>
+            {doc.tags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {doc.tags.map((t) => (
+                  <span
+                    key={t}
+                    className="inline-flex items-center gap-1 text-xs text-[#172033] bg-[#F7F9FC] border border-[#E8EDF4] rounded-lg px-2 py-1"
+                  >
+                    #{t}
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveTag(t)}
+                      aria-label={`Hapus tag ${t}`}
+                      className="text-[#7A8495] hover:text-[#EB6464]"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="pt-2 border-t border-[#E8EDF4] flex flex-wrap gap-2">
+            <SecondaryButton
+              size="sm"
+              onClick={() => {
+                setMoreSheetOpen(false);
+                setDraftName(doc.name);
+                setIsRenaming(true);
+              }}
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              Ganti Nama
+            </SecondaryButton>
+            {currentPage && doc.pages.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreSheetOpen(false);
+                  void handleDeletePage(currentPage.id);
+                }}
+                className="btn-press inline-flex items-center gap-1.5 rounded-xl border border-[#EB6464]/30 bg-[#FDEFEF] px-3.5 py-2 text-xs font-semibold text-[#EB6464] min-h-[38px]"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Halaman Aktif
+              </button>
+            )}
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* Advanced PDF Export Modal with Live Preview & pdf-lib Validation */}
+      {pdfModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[#172033]/45 backdrop-blur-xs p-0 sm:p-4"
+          onClick={handleClosePdfModal}
+        >
+          <div
+            className="animate-sheet-up w-full sm:max-w-xl rounded-t-3xl sm:rounded-3xl bg-white border border-[#E8EDF4] shadow-xl overflow-hidden max-h-[90vh] flex flex-col pb-safe"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E8EDF4] flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FileText className="w-5 h-5 text-[#287FF5]" />
+                <h2 className="font-display text-base font-bold text-[#172033]">
+                  Ekspor Dokumen PDF
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleClosePdfModal}
+                aria-label="Tutup"
+                className="p-2 rounded-xl text-[#7A8495] hover:bg-[#F7F9FC]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-[#7A8495]">Nama File PDF</span>
+                <input
+                  type="text"
+                  value={pdfFileName}
+                  onChange={(e) => setPdfFileName(e.target.value)}
+                  className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3.5 py-2.5 text-sm text-[#172033] min-h-[42px]"
+                />
+              </label>
+
+              {doc.pages.length > 0 && (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-[#7A8495]">Ukuran Kertas</span>
+                      <select
+                        value={pdfPageSize}
+                        onChange={(e) => setPdfPageSize(e.target.value as PdfPageSize)}
+                        className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3 py-2 text-xs font-medium text-[#172033] min-h-[40px]"
+                      >
+                        <option value="a4">A4</option>
+                        <option value="a5">A5</option>
+                        <option value="letter">Letter</option>
+                        <option value="legal">Legal</option>
+                        <option value="original">Original Ratio</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1">
+                      <span className="text-xs font-medium text-[#7A8495]">Orientasi</span>
+                      <select
+                        value={pdfOrientation}
+                        onChange={(e) => setPdfOrientation(e.target.value as PdfOrientation)}
+                        className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3 py-2 text-xs font-medium text-[#172033] min-h-[40px]"
+                      >
+                        <option value="auto">Otomatis</option>
+                        <option value="portrait">Portrait</option>
+                        <option value="landscape">Landscape</option>
+                      </select>
+                    </label>
+
+                    <label className="space-y-1 col-span-2 sm:col-span-1">
+                      <span className="text-xs font-medium text-[#7A8495]">Margin</span>
+                      <select
+                        value={pdfMarginMode}
+                        onChange={(e) => setPdfMarginMode(e.target.value as PdfMarginMode)}
+                        className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3 py-2 text-xs font-medium text-[#172033] min-h-[40px]"
+                      >
+                        <option value="none">Tanpa Margin</option>
+                        <option value="compact">Ringkas (6 mm)</option>
+                        <option value="standard">Standar (14 mm)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <span className="text-xs font-medium text-[#7A8495]">Preset Kualitas</span>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(Object.keys(PDF_QUALITY_PRESETS) as PdfQualityPreset[]).map((presetKey) => {
+                        const preset = PDF_QUALITY_PRESETS[presetKey];
+                        const active = pdfQualityPreset === presetKey;
+                        return (
+                          <button
+                            key={presetKey}
+                            type="button"
+                            onClick={() => {
+                              setPdfQualityPreset(presetKey);
+                              setPdfQuality(preset.quality);
+                            }}
+                            className={`rounded-xl border p-2.5 text-left transition-colors ${
+                              active
+                                ? 'border-[#287FF5] bg-[#EAF3FF] text-[#287FF5]'
+                                : 'border-[#E8EDF4] bg-white text-[#172033]'
+                            }`}
+                          >
+                            <p className="text-xs font-semibold">{preset.label}</p>
+                            <p className="text-[10px] text-[#7A8495] mt-0.5 font-mono">
+                              {Math.round(preset.quality * 100)}%
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4 text-xs text-[#172033]">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includePageNumbers}
+                        onChange={(e) => setIncludePageNumbers(e.target.checked)}
+                        className="w-4 h-4 accent-[#287FF5]"
+                      />
+                      Nomor Halaman
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeDateMetadata}
+                        onChange={(e) => setIncludeDateMetadata(e.target.checked)}
+                        className="w-4 h-4 accent-[#287FF5]"
+                      />
+                      Tanggal Ekspor
+                    </label>
+                  </div>
+
+                  {pdfPreviewUrl && (
+                    <div className="space-y-1.5">
+                      {pdfPreviewValidation && (
+                        <p className="text-xs text-[#38B87C] font-medium">
+                          PDF Valid · {pdfPreviewValidation.pageCount} halaman ·{' '}
+                          {formatBytes(pdfPreviewValidation.byteLength)}
+                        </p>
+                      )}
+                      <iframe
+                        src={pdfPreviewUrl}
+                        title="Pratinjau PDF"
+                        className="w-full h-56 rounded-2xl border border-[#E8EDF4]"
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#E8EDF4] bg-[#F7F9FC] flex flex-wrap items-center justify-end gap-2.5">
+              {doc.pages.length > 0 && (
+                <SecondaryButton
+                  size="sm"
+                  loading={generatingPreviewPdf}
+                  onClick={() => void handlePreviewPdfInModal()}
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#287FF5]" />
+                  Pratinjau PDF
+                </SecondaryButton>
+              )}
+              <PrimaryButton size="sm" loading={exportingPdf} onClick={() => void handleExportPdf()}>
+                <FileDown className="w-3.5 h-3.5" />
+                Unduh PDF
+              </PrimaryButton>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

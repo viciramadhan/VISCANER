@@ -1,0 +1,852 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { CameraScannerView } from './components/CameraScannerView';
+import { DocumentEditorView } from './components/DocumentEditorView';
+import { DocumentPreviewView } from './components/DocumentPreviewView';
+import { DocumentsView } from './components/DocumentsView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { HomeView } from './components/HomeView';
+import { Layout } from './components/Layout';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { SettingsView } from './components/SettingsView';
+import { ToolsView, type ActiveToolPanel } from './components/ToolsView';
+import { ConfirmationDialog } from './components/ui/DesignPrimitives';
+import { OnboardingScreen } from './components/ui/OnboardingScreen';
+import { processUploadedImageFile } from './services/cameraService';
+import {
+  computeImageFingerprint,
+  dbService,
+  DEFAULT_USER_PROFILE,
+  generateDefaultDocName,
+  generateId,
+} from './services/dbService';
+import {
+  inspectUploadedPdfFile,
+  sanitizeFileName,
+  shareDocumentFile,
+  triggerBlobDownload,
+} from './services/pdfService';
+import type {
+  AppView,
+  DocumentFolder,
+  DocumentPage,
+  DraftCapturePage,
+  LocalUserProfile,
+  NavTab,
+  SaveStatus,
+  ScannedDocument,
+} from './types/document';
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+const ONBOARDING_STORAGE_KEY = 'viscaner_onboarding_v1';
+
+function shouldShowInitialOnboarding(): boolean {
+  try {
+    return window.localStorage.getItem(ONBOARDING_STORAGE_KEY) !== 'done';
+  } catch {
+    return false;
+  }
+}
+
+export default function App() {
+  const [documents, setDocuments] = useState<ScannedDocument[]>([]);
+  const [folders, setFolders] = useState<DocumentFolder[]>([]);
+  const [profile, setProfile] = useState<LocalUserProfile>(DEFAULT_USER_PROFILE);
+  const [loadingDocs, setLoadingDocs] = useState(true);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [view, setView] = useState<AppView>({ kind: 'tab', tab: 'home' });
+  const [toolsInitialTab, setToolsInitialTab] = useState<ActiveToolPanel>('merge');
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(shouldShowInitialOnboarding);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [pendingPermanentDeleteDoc, setPendingPermanentDeleteDoc] =
+    useState<ScannedDocument | null>(null);
+  const [duplicateAlert, setDuplicateAlert] = useState<{
+    existing: ScannedDocument;
+    pendingPages: DocumentPage[];
+    pendingName: string;
+  } | null>(null);
+
+  const saveTimerRef = useRef<number | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleCompleteOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, 'done');
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+    setShowOnboarding(false);
+  }, []);
+
+  const handleOpenTools = useCallback((initialTool?: ActiveToolPanel) => {
+    setToolsInitialTab(initialTool ?? 'merge');
+    setView({ kind: 'tab', tab: 'tools' });
+  }, []);
+
+  const handleTriggerSearch = useCallback(() => {
+    setView((curr) => {
+      if (
+        curr.kind === 'tab' &&
+        (curr.tab === 'home' || curr.tab === 'documents' || curr.tab === 'favorites')
+      ) {
+        return curr;
+      }
+      return { kind: 'tab', tab: 'documents' };
+    });
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
+  }, []);
+
+  const showToast = useCallback(
+    (message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+      const id = Date.now();
+      setToast({ id, message, tone });
+      window.setTimeout(() => {
+        setToast((curr) => (curr?.id === id ? null : curr));
+      }, 3800);
+    },
+    []
+  );
+
+  const trackPersistence = useCallback(async <T,>(action: () => Promise<T>): Promise<T> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setSaveStatus('saving');
+    try {
+      const result = await action();
+      setSaveStatus('saved');
+      saveTimerRef.current = window.setTimeout(() => {
+        setSaveStatus('idle');
+      }, 2400);
+      return result;
+    } catch (err) {
+      setSaveStatus('failed');
+      throw err;
+    }
+  }, []);
+
+  const loadInitialData = useCallback(async () => {
+    setLoadingDocs(true);
+    try {
+      const [docs, folderList, userProfile] = await Promise.all([
+        dbService.listDocuments(true),
+        dbService.listFolders(),
+        dbService.getUserProfile(),
+      ]);
+      setDocuments(docs);
+      setFolders(folderList);
+      setProfile(userProfile);
+    } catch (err) {
+      console.error('[VISCANER] Failed to load IndexedDB data:', err);
+      showToast('Gagal memuat penyimpanan lokal IndexedDB.', 'error');
+    } finally {
+      setLoadingDocs(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void loadInitialData();
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, [loadInitialData]);
+
+  const handleUploadFiles = useCallback(
+    async (files: FileList, targetDocumentId?: string) => {
+      const drafts: DraftCapturePage[] = [];
+      let suggestedName: string | undefined;
+
+      for (let i = 0; i < files.length; i++) {
+        try {
+          const result = await processUploadedImageFile(files[i]);
+          if (i === 0 && result.originalFileName && !targetDocumentId) {
+            suggestedName = result.originalFileName;
+          }
+          drafts.push({
+            id: generateId('page'),
+            originalImage: result.dataUrl,
+            width: result.width,
+            height: result.height,
+          });
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'File gambar tidak valid.',
+            'error'
+          );
+        }
+      }
+
+      if (drafts.length > 0) {
+        setView({
+          kind: 'editor',
+          draftPages: drafts,
+          targetDocumentId,
+          initialDocName: suggestedName,
+        });
+      }
+    },
+    [showToast]
+  );
+
+  const handleImportPdf = useCallback(
+    async (file: File) => {
+      try {
+        const info = await inspectUploadedPdfFile(file);
+        const now = Date.now();
+        const cleanName = file.name.replace(/\.pdf$/i, '').trim() || generateDefaultDocName();
+        const newDoc: ScannedDocument = {
+          id: generateId('doc'),
+          name: cleanName,
+          category: 'Other',
+          folderId: null,
+          tags: ['PDF Impor'],
+          isFavorite: false,
+          isTrashed: false,
+          createdAt: now,
+          updatedAt: now,
+          lastOpenedAt: now,
+          pageCount: info.pageCount,
+          fileSizeBytes: info.byteLength,
+          pages: [],
+          ocrStatus: 'Not Run',
+          ocrText: '',
+          pdfMetadata: {
+            pageSize: profile.defaultPdfSize,
+            orientation: 'auto',
+            quality: profile.defaultPdfQuality,
+            importedPdfDataUrl: info.dataUrl,
+            lastFileName: file.name,
+          },
+        };
+        const saved = await trackPersistence(() => dbService.saveDocument(newDoc));
+        setDocuments((prev) => [saved, ...prev.filter((d) => d.id !== saved.id)]);
+        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+        showToast(
+          `PDF "${saved.name}" (${saved.pageCount} halaman) disimpan ke arsip lokal.`,
+          'success'
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal mengimpor file PDF.',
+          'error'
+        );
+      }
+    },
+    [profile.defaultPdfQuality, profile.defaultPdfSize, showToast, trackPersistence]
+  );
+
+  const commitNewDocument = useCallback(
+    async (pages: DocumentPage[], docName: string, skipDuplicateCheck = false) => {
+      const fingerprint = pages[0] ? computeImageFingerprint(pages[0].originalImage) : undefined;
+      if (!skipDuplicateCheck && fingerprint && pages.length === 1) {
+        const existing = await dbService.findDuplicateByFingerprint(fingerprint);
+        if (existing) {
+          setDuplicateAlert({
+            existing,
+            pendingPages: pages,
+            pendingName: docName,
+          });
+          return;
+        }
+      }
+
+      const now = Date.now();
+      const newDoc: ScannedDocument = {
+        id: generateId('doc'),
+        name: docName.trim() || generateDefaultDocName(),
+        category: 'Personal',
+        folderId: null,
+        tags: [],
+        isFavorite: false,
+        isTrashed: false,
+        createdAt: now,
+        updatedAt: now,
+        lastOpenedAt: now,
+        pageCount: pages.length,
+        fileSizeBytes: 0,
+        pages: pages.map((p, idx) => ({ ...p, order: idx })),
+        ocrStatus: 'Not Run',
+        ocrText: '',
+        pdfMetadata: {
+          pageSize: profile.defaultPdfSize,
+          orientation: 'auto',
+          quality: profile.defaultPdfQuality,
+          qualityPreset: 'standard',
+          marginMode: 'compact',
+          includePageNumbers: false,
+          includeDateMetadata: true,
+        },
+        fingerprint,
+      };
+
+      try {
+        const saved = await trackPersistence(() => dbService.saveDocument(newDoc));
+        setDocuments((prev) => [saved, ...prev.filter((d) => d.id !== saved.id)]);
+        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+        showToast(`Dokumen "${saved.name}" tersimpan permanen di perangkat.`, 'success');
+      } catch {
+        showToast('Gagal menyimpan dokumen ke IndexedDB.', 'error');
+      }
+    },
+    [profile.defaultPdfQuality, profile.defaultPdfSize, showToast, trackPersistence]
+  );
+
+  const handleSaveEditorPages = useCallback(
+    async (pages: DocumentPage[], docName: string) => {
+      if (view.kind !== 'editor') return;
+
+      // Case 1: Re-editing an existing page inside an existing document
+      if (view.targetDocumentId && view.editingPageId) {
+        const existing = await dbService.getDocument(view.targetDocumentId);
+        if (!existing) {
+          await commitNewDocument(pages, docName, true);
+          return;
+        }
+        const editedPage = pages[0];
+        const nextPages = existing.pages.map((p) =>
+          p.id === view.editingPageId
+            ? {
+                ...editedPage,
+                id: p.id,
+                order: p.order,
+                ocr: p.ocr,
+                createdAt: p.createdAt,
+              }
+            : p
+        );
+        const saved = await trackPersistence(() =>
+          dbService.saveDocument({
+            ...existing,
+            pages: nextPages,
+            pageCount: nextPages.length,
+          })
+        );
+        setDocuments((prev) =>
+          [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
+            (a, b) => b.updatedAt - a.updatedAt
+          )
+        );
+        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+        showToast('Perubahan halaman berhasil disimpan.', 'success');
+        return;
+      }
+
+      // Case 2: Appending new pages to an existing document
+      if (view.targetDocumentId) {
+        const existing = await dbService.getDocument(view.targetDocumentId);
+        if (!existing) {
+          await commitNewDocument(pages, docName, true);
+          return;
+        }
+        const mergedPages = [...existing.pages, ...pages].map((p, idx) => ({
+          ...p,
+          order: idx,
+        }));
+        const saved = await trackPersistence(() =>
+          dbService.saveDocument({
+            ...existing,
+            pages: mergedPages,
+            pageCount: mergedPages.length,
+          })
+        );
+        setDocuments((prev) =>
+          [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
+            (a, b) => b.updatedAt - a.updatedAt
+          )
+        );
+        setView({ kind: 'preview', documentId: saved.id, initialTab: 'scan' });
+        showToast(`${pages.length} halaman ditambahkan ke "${saved.name}".`, 'success');
+        return;
+      }
+
+      // Case 3: Saving a brand-new scanned document
+      await commitNewDocument(pages, docName, false);
+    },
+    [commitNewDocument, showToast, trackPersistence, view]
+  );
+
+  const handleOpenDocument = useCallback((doc: ScannedDocument, initialTab: 'scan' | 'text' = 'scan') => {
+    setView({ kind: 'preview', documentId: doc.id, initialTab });
+    void dbService.markDocumentOpened(doc.id).then((updated) => {
+      if (updated) {
+        setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      }
+    });
+  }, []);
+
+  const handleRenameDocument = useCallback(
+    async (id: string, newName: string) => {
+      const updated = await trackPersistence(() => dbService.renameDocument(id, newName));
+      if (updated) {
+        setDocuments((prev) =>
+          prev
+            .map((d) => (d.id === id ? updated : d))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        );
+        showToast('Nama dokumen berhasil diubah.', 'success');
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleDuplicateDocument = useCallback(
+    async (doc: ScannedDocument) => {
+      try {
+        const copy = await trackPersistence(() => dbService.duplicateDocument(doc.id));
+        if (copy) {
+          setDocuments((prev) => [copy, ...prev]);
+          showToast(`Salinan "${copy.name}" berhasil dibuat.`, 'success');
+        }
+      } catch {
+        showToast('Gagal menduplikasi dokumen.', 'error');
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleToggleFavorite = useCallback(
+    async (doc: ScannedDocument) => {
+      const updated = await trackPersistence(() => dbService.toggleFavorite(doc.id));
+      if (updated) {
+        setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+        showToast(
+          updated.isFavorite
+            ? `"${updated.name}" ditandai sebagai Favorit.`
+            : `"${updated.name}" dihapus dari Favorit.`,
+          'info'
+        );
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleUpdateDocument = useCallback(
+    async (updatedDoc: ScannedDocument) => {
+      const saved = await trackPersistence(() => dbService.saveDocument(updatedDoc));
+      setDocuments((prev) =>
+        prev
+          .map((d) => (d.id === saved.id ? saved : d))
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+      );
+    },
+    [trackPersistence]
+  );
+
+  const handleDeleteDocument = useCallback(
+    (doc: ScannedDocument) => {
+      if (doc.isTrashed) {
+        setPendingPermanentDeleteDoc(doc);
+        return;
+      }
+      void trackPersistence(() => dbService.moveToTrash(doc.id)).then((updated) => {
+        if (updated) {
+          setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+          if (view.kind === 'preview' && view.documentId === doc.id) {
+            setView({ kind: 'tab', tab: 'home' });
+          }
+          showToast(`"${doc.name}" dipindahkan ke Sampah.`, 'info');
+        }
+      });
+    },
+    [showToast, trackPersistence, view]
+  );
+
+  const handleRestoreDocument = useCallback(
+    async (doc: ScannedDocument) => {
+      const restored = await trackPersistence(() => dbService.restoreFromTrash(doc.id));
+      if (restored) {
+        setDocuments((prev) => prev.map((d) => (d.id === restored.id ? restored : d)));
+        showToast(`"${restored.name}" berhasil dipulihkan.`, 'success');
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!pendingPermanentDeleteDoc) return;
+    const target = pendingPermanentDeleteDoc;
+    setPendingPermanentDeleteDoc(null);
+    await trackPersistence(() => dbService.deleteDocumentPermanently(target.id));
+    setDocuments((prev) => prev.filter((d) => d.id !== target.id));
+    if (view.kind === 'preview' && view.documentId === target.id) {
+      setView({ kind: 'tab', tab: 'home' });
+    }
+    showToast(`Dokumen "${target.name}" dihapus permanen.`, 'success');
+  };
+
+  const handleDeleteMultiple = useCallback(
+    async (ids: string[], permanent: boolean) => {
+      if (permanent) {
+        await trackPersistence(() => dbService.deleteMultipleDocuments(ids));
+        setDocuments((prev) => prev.filter((d) => !ids.includes(d.id)));
+        showToast(`${ids.length} dokumen dihapus permanen.`, 'success');
+      } else {
+        await trackPersistence(async () => {
+          for (const id of ids) {
+            await dbService.moveToTrash(id);
+          }
+        });
+        const refreshed = await dbService.listDocuments(true);
+        setDocuments(refreshed);
+        showToast(`${ids.length} dokumen dipindahkan ke Sampah.`, 'info');
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleEmptyTrash = useCallback(async () => {
+    const count = await trackPersistence(() => dbService.emptyTrash());
+    setDocuments((prev) => prev.filter((d) => !d.isTrashed));
+    showToast(`${count} dokumen di Sampah dihapus permanen.`, 'success');
+  }, [showToast, trackPersistence]);
+
+  const handleCreateFolder = useCallback(
+    async (name: string) => {
+      try {
+        const folder = await trackPersistence(() => dbService.createFolder(name));
+        setFolders((prev) =>
+          [...prev, folder].sort((a, b) => a.name.localeCompare(b.name, 'id'))
+        );
+        showToast(`Folder "${folder.name}" berhasil dibuat.`, 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Gagal membuat folder.', 'error');
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      await trackPersistence(() => dbService.deleteFolder(folderId));
+      setFolders((prev) => prev.filter((f) => f.id !== folderId));
+      setDocuments((prev) =>
+        prev.map((d) => (d.folderId === folderId ? { ...d, folderId: null } : d))
+      );
+      showToast('Folder dihapus. Dokumen di dalamnya tetap tersimpan.', 'info');
+    },
+    [showToast, trackPersistence]
+  );
+
+  const handleClearAllDocuments = useCallback(async () => {
+    await trackPersistence(() => dbService.clearAllDocuments());
+    setDocuments([]);
+    setFolders([]);
+    showToast('Seluruh dokumen dan folder lokal telah dihapus.', 'info');
+  }, [showToast, trackPersistence]);
+
+  const handleShareDocument = useCallback(
+    async (doc: ScannedDocument) => {
+      try {
+        if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
+          const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
+          const blob = await resp.blob();
+          const fileName = sanitizeFileName(doc.name, 'pdf');
+          triggerBlobDownload(blob, fileName);
+          showToast('File PDF diunduh untuk dibagikan.', 'info');
+          return;
+        }
+        const result = await shareDocumentFile(doc.pages, doc.name);
+        if (result === 'downloaded') {
+          showToast('Browser tidak mendukung Share file langsung — PDF diunduh.', 'info');
+        } else {
+          showToast('Dokumen siap dibagikan.', 'success');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal membagikan dokumen.',
+          'error'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const activeDocCount = documents.filter((d) => !d.isTrashed).length;
+  const favoriteCount = documents.filter((d) => !d.isTrashed && d.isFavorite).length;
+  const activePreviewDoc =
+    view.kind === 'preview' ? documents.find((d) => d.id === view.documentId) : undefined;
+
+  const renderMainContent = () => {
+    if (view.kind === 'camera') {
+      return (
+        <CameraScannerView
+          autoCaptureDefault={profile.autoCaptureDefault}
+          defaultResolution={profile.defaultResolution}
+          onCancel={() => {
+            if (view.targetDocumentId) {
+              setView({ kind: 'preview', documentId: view.targetDocumentId });
+            } else {
+              setView({ kind: 'tab', tab: 'home' });
+            }
+          }}
+          onCompleteCapture={(draftPages) =>
+            setView({
+              kind: 'editor',
+              draftPages,
+              targetDocumentId: view.targetDocumentId,
+            })
+          }
+          onToast={showToast}
+        />
+      );
+    }
+
+    if (view.kind === 'editor') {
+      return (
+        <DocumentEditorView
+          draftPages={view.draftPages}
+          defaultFilter={profile.defaultFilter}
+          initialDocName={view.initialDocName}
+          isUpdatingSinglePage={Boolean(view.editingPageId)}
+          onCancel={() => {
+            if (view.targetDocumentId) {
+              setView({ kind: 'preview', documentId: view.targetDocumentId });
+            } else {
+              setView({ kind: 'tab', tab: 'home' });
+            }
+          }}
+          onSavePages={handleSaveEditorPages}
+          onToast={showToast}
+        />
+      );
+    }
+
+    if (view.kind === 'preview') {
+      if (!activePreviewDoc) {
+        return (
+          <div className="min-h-screen bg-[#F7F9FC] flex items-center justify-center p-6">
+            <div className="rounded-3xl bg-white border border-[#E8EDF4] p-7 text-center space-y-3 shadow-soft max-w-sm w-full">
+              <p className="text-sm text-[#7A8495]">Dokumen tidak ditemukan.</p>
+              <button
+                type="button"
+                onClick={() => setView({ kind: 'tab', tab: 'home' })}
+                className="btn-press rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] px-5 py-2.5 text-sm font-semibold text-white min-h-[44px]"
+              >
+                Kembali ke Beranda
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <DocumentPreviewView
+          document={activePreviewDoc}
+          profile={profile}
+          folders={folders}
+          initialTab={view.initialTab}
+          onBack={() => setView({ kind: 'tab', tab: 'home' })}
+          onUpdateDocument={handleUpdateDocument}
+          onAddPageCamera={() =>
+            setView({
+              kind: 'camera',
+              mode: 'append',
+              targetDocumentId: activePreviewDoc.id,
+            })
+          }
+          onAddPageUpload={(files) => void handleUploadFiles(files, activePreviewDoc.id)}
+          onReeditPage={(page) =>
+            setView({
+              kind: 'editor',
+              draftPages: [
+                {
+                  id: page.id,
+                  originalImage: page.originalImage,
+                  width: page.width,
+                  height: page.height,
+                  settings: page.settings,
+                },
+              ],
+              targetDocumentId: activePreviewDoc.id,
+              editingPageId: page.id,
+            })
+          }
+          onToast={showToast}
+        />
+      );
+    }
+
+    const activeTab: NavTab = view.tab;
+
+    return (
+      <Layout
+        activeTab={activeTab}
+        onSelectTab={(tab) => setView({ kind: 'tab', tab })}
+        onStartScan={() => setView({ kind: 'camera', mode: 'new' })}
+        onTriggerSearch={handleTriggerSearch}
+        profile={profile}
+        documentCount={activeDocCount}
+        favoriteCount={favoriteCount}
+        saveStatus={saveStatus}
+      >
+        {activeTab === 'home' && (
+          <HomeView
+            profile={profile}
+            documents={documents}
+            folders={folders}
+            loading={loadingDocs}
+            searchInputRef={searchInputRef}
+            onScanCamera={() => setView({ kind: 'camera', mode: 'new' })}
+            onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportPdf={(file) => void handleImportPdf(file)}
+            onOpenTools={handleOpenTools}
+            onNavigateTab={(tab) => setView({ kind: 'tab', tab })}
+            onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
+            onOpenDocumentOcr={(doc) => handleOpenDocument(doc, 'text')}
+            onRenameDocument={handleRenameDocument}
+            onDuplicateDocument={handleDuplicateDocument}
+            onToggleFavorite={handleToggleFavorite}
+            onDeleteDocument={handleDeleteDocument}
+            onShareDocument={handleShareDocument}
+          />
+        )}
+
+        {(activeTab === 'documents' || activeTab === 'favorites') && (
+          <DocumentsView
+            documents={documents}
+            folders={folders}
+            profile={profile}
+            favoritesOnly={activeTab === 'favorites'}
+            searchInputRef={searchInputRef}
+            onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
+            onRenameDocument={handleRenameDocument}
+            onDuplicateDocument={handleDuplicateDocument}
+            onToggleFavorite={handleToggleFavorite}
+            onDeleteDocument={handleDeleteDocument}
+            onRestoreDocument={handleRestoreDocument}
+            onDeleteMultiple={handleDeleteMultiple}
+            onEmptyTrash={handleEmptyTrash}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onShareDocument={handleShareDocument}
+            onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportPdf={(file) => void handleImportPdf(file)}
+          />
+        )}
+
+        {activeTab === 'tools' && (
+          <ToolsView
+            documents={documents}
+            initialTool={toolsInitialTab}
+            onStartCamera={() => setView({ kind: 'camera', mode: 'new' })}
+            onUploadFiles={(files) => void handleUploadFiles(files)}
+            onImportPdf={(file) => void handleImportPdf(file)}
+            onOpenForOcr={(doc) => handleOpenDocument(doc, 'text')}
+            onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
+            onReloadDocuments={loadInitialData}
+            onToast={showToast}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            profile={profile}
+            onUpdateProfile={setProfile}
+            onClearAllDocuments={handleClearAllDocuments}
+            onReplayOnboarding={() => setShowOnboarding(true)}
+            onToast={showToast}
+          />
+        )}
+      </Layout>
+    );
+  };
+
+  return (
+    <ErrorBoundary>
+      {showOnboarding ? (
+        <OnboardingScreen onComplete={handleCompleteOnboarding} />
+      ) : (
+        renderMainContent()
+      )}
+      <OfflineIndicator />
+
+      {/* Custom Permanent Delete Confirmation Modal (No window.confirm) */}
+      <ConfirmationDialog
+        open={Boolean(pendingPermanentDeleteDoc)}
+        title="Hapus Permanen Dokumen?"
+        description={
+          pendingPermanentDeleteDoc ? (
+            <>
+              Dokumen{' '}
+              <strong className="text-[#172033]">{pendingPermanentDeleteDoc.name}</strong> (
+              {pendingPermanentDeleteDoc.pageCount} halaman) akan dihapus permanen dari penyimpanan lokal IndexedDB dan tidak dapat dikembalikan.
+            </>
+          ) : null
+        }
+        confirmLabel="Hapus Permanen"
+        cancelLabel="Batal"
+        tone="danger"
+        onConfirm={() => void handleConfirmPermanentDelete()}
+        onCancel={() => setPendingPermanentDeleteDoc(null)}
+      />
+
+      {/* Duplicate Document Prevention Modal */}
+      <ConfirmationDialog
+        open={Boolean(duplicateAlert)}
+        title="Dokumen Serupa Sudah Tersimpan"
+        description={
+          duplicateAlert ? (
+            <>
+              Gambar ini identik dengan dokumen{' '}
+              <strong className="text-[#172033]">{duplicateAlert.existing.name}</strong> yang sudah ada. Anda ingin membuka dokumen tersebut atau tetap menyimpan salinan baru?
+            </>
+          ) : null
+        }
+        confirmLabel="Simpan Sebagai Baru"
+        cancelLabel="Buka Dokumen Lama"
+        tone="primary"
+        onConfirm={() => {
+          if (!duplicateAlert) return;
+          const { pendingPages, pendingName } = duplicateAlert;
+          setDuplicateAlert(null);
+          void commitNewDocument(pendingPages, pendingName, true);
+        }}
+        onCancel={() => {
+          if (!duplicateAlert) return;
+          const existing = duplicateAlert.existing;
+          setDuplicateAlert(null);
+          handleOpenDocument(existing, 'scan');
+        }}
+      />
+
+      {/* Toast Feedback Banner */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="animate-view-in fixed top-4 right-4 left-4 sm:left-auto z-[60] max-w-sm rounded-2xl bg-[#172033] text-white border border-white/10 shadow-xl px-4 py-3 flex items-center gap-3 text-sm"
+        >
+          {toast.tone === 'success' && (
+            <CheckCircle2 className="w-4 h-4 text-[#38B87C] shrink-0" />
+          )}
+          {toast.tone === 'error' && (
+            <AlertCircle className="w-4 h-4 text-[#EB6464] shrink-0" />
+          )}
+          {toast.tone === 'info' && (
+            <Info className="w-4 h-4 text-[#4B9BFF] shrink-0" />
+          )}
+          <span className="flex-1 leading-snug">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="p-1 rounded-lg text-white/60 hover:text-white shrink-0"
+            aria-label="Tutup notifikasi"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+    </ErrorBoundary>
+  );
+}

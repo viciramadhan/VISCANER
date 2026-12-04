@@ -1,0 +1,6 @@
+{
+  "name": "VISCANER",
+  "description": "Professional PWA document scanner with live camera capture, OpenCV perspective correction, adaptive enhancement filters, Gemini AI OCR, multi-page PDF export, and offline IndexedDB storage.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
