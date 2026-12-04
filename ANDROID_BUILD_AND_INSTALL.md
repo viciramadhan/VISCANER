@@ -43,24 +43,25 @@ Repository ini sudah dilengkapi workflow `.github/workflows/android-build.yml`.
 ## 4. Cara Build APK Secara Lokal (Android Studio / CLI)
 
 ### Prasyarat Lokal
-- Node.js 20 atau 22 LTS
+- Bun 1.2+ / 1.4+ (repository menggunakan `bun.lock`)
+- Node.js 22 LTS (untuk kompatibilitas Capacitor CLI)
 - JDK 21 (Temurin / Android Studio embedded JBR)
-- Android Studio (Android SDK Platform 35 + Build-Tools)
+- Android Studio (Android SDK Platform 35 + Build-Tools 35.0.0)
 
 ### Langkah Build Debug APK
 ```bash
-npm install
+bun install --frozen-lockfile
 # Opsional: set URL proxy backend HTTPS sebelum build web
 # export VITE_API_BASE_URL="https://backend-anda.run.app"
-npm run android:apk:debug
+bun run android:apk:debug
 ```
 Hasil APK berada di:
 `android/app/build/outputs/apk/debug/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk`
 
 ### Langkah Membuka di Android Studio
 ```bash
-npm run android:sync
-npm run cap:open:android
+bun run android:sync
+bun run cap:open:android
 ```
 Di Android Studio: **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
 
@@ -78,8 +79,8 @@ keyPassword=YOUR_KEY_PASSWORD
 ```
 Jalankan build:
 ```bash
-npm run android:apk:release
-npm run android:aab:release
+bun run android:apk:release
+bun run android:aab:release
 ```
 Hasil output:
 - `android/app/build/outputs/apk/release/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk`

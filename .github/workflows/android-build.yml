@@ -11,6 +11,11 @@ on:
         description: 'Public HTTPS backend proxy URL for Gemini OCR (optional, never put API keys here)'
         required: false
         default: ''
+      bundle_offline_opencv:
+        description: 'Bundle OpenCV.js locally inside APK assets for 100% offline OpenCV (adds ~3 MB compressed)'
+        type: boolean
+        required: false
+        default: true
 
 jobs:
   build-android:
@@ -21,11 +26,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 22 (for Capacitor CLI & tooling compatibility)
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -33,37 +50,88 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK 35
         uses: android-actions/setup-android@v3
 
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: TypeScript check & Unit tests
+      - name: Install Android SDK 35 platform & build-tools
         run: |
-          npm run lint
-          npm test
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Install dependencies (Bun frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: bun run lint
+
+      - name: Unit tests
+        run: bun run test
+
+      - name: Bundle local OpenCV.js for offline APK (optional with Canvas-CV fallback)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_offline_opencv != false }}
+        run: |
+          mkdir -p public/vendor
+          if curl -fsSL --retry 2 --max-time 60 \
+            "https://docs.opencv.org/4.10.0/opencv.js" \
+            -o public/vendor/opencv.js; then
+            ls -lh public/vendor/opencv.js
+          else
+            rm -f public/vendor/opencv.js
+            echo "::warning::Failed to download OpenCV.js; APK will use built-in offline Canvas-CV fallback."
+          fi
 
       - name: Build production web assets
         env:
           VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
-        run: npm run build
+        run: bun run build
 
       - name: Sync Capacitor Android project
-        run: npx cap sync android
+        run: bunx cap sync android
 
       - name: Grant Gradle Wrapper execute permission
         run: chmod +x android/gradlew
 
-      - name: Build Debug APK
+      - name: Build Debug APK (Gradle assembleDebug)
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Collect Debug APK artifact
+      - name: Verify & Collect Debug APK artifact
         run: |
+          set -euo pipefail
           mkdir -p release-artifacts
-          cp android/app/build/outputs/apk/debug/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
-          ls -lh release-artifacts/
+          APK_DIR="android/app/build/outputs/apk/debug"
+          echo "Inspecting $APK_DIR:"
+          ls -la "$APK_DIR"
+
+          SOURCE_APK=""
+          if [ -f "$APK_DIR/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk" ]; then
+            SOURCE_APK="$APK_DIR/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk"
+          else
+            SOURCE_APK=$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1 || true)
+          fi
+
+          if [ -z "$SOURCE_APK" ] || [ ! -s "$SOURCE_APK" ]; then
+            echo "::error::Valid Debug APK not found in $APK_DIR"
+            exit 1
+          fi
+
+          # Verify APK archive integrity (valid ZIP structure with AndroidManifest.xml & classes.dex)
+          unzip -t "$SOURCE_APK" > /dev/null
+          unzip -l "$SOURCE_APK" | grep -q "AndroidManifest.xml"
+          unzip -l "$SOURCE_APK" | grep -q "assets/public/index.html"
+
+          cp "$SOURCE_APK" release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          ls -lh release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -95,13 +163,30 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease bundleRelease --no-daemon
+        run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
 
-      - name: Collect Release APK & AAB artifacts
+      - name: Verify & Collect Release APK & AAB artifacts
         if: steps.signing.outputs.signed == 'true'
         run: |
-          cp android/app/build/outputs/apk/release/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
-          cp android/app/build/outputs/bundle/release/app-release.aab release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
+          set -euo pipefail
+          REL_APK_DIR="android/app/build/outputs/apk/release"
+          REL_AAB_DIR="android/app/build/outputs/bundle/release"
+
+          SOURCE_REL_APK=$(find "$REL_APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1 || true)
+          SOURCE_REL_AAB=$(find "$REL_AAB_DIR" -maxdepth 1 -name '*.aab' -type f | head -n 1 || true)
+
+          if [ -z "$SOURCE_REL_APK" ] || [ ! -s "$SOURCE_REL_APK" ]; then
+            echo "::error::Valid Release APK not found in $REL_APK_DIR"
+            exit 1
+          fi
+          if [ -z "$SOURCE_REL_AAB" ] || [ ! -s "$SOURCE_REL_AAB" ]; then
+            echo "::error::Valid Release AAB not found in $REL_AAB_DIR"
+            exit 1
+          fi
+
+          unzip -t "$SOURCE_REL_APK" > /dev/null
+          cp "$SOURCE_REL_APK" release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
+          cp "$SOURCE_REL_AAB" release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
           rm -f "${RUNNER_TEMP}/release.keystore"
           ls -lh release-artifacts/
 

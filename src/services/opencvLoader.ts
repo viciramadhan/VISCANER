@@ -70,8 +70,10 @@ declare global {
 }
 
 export type OpenCVStatus = 'idle' | 'loading' | 'ready' | 'fallback';
+export type OpenCVSource = 'none' | 'local' | 'cdn' | 'canvas-fallback';
 
 let currentStatus: OpenCVStatus = 'idle';
+let currentSource: OpenCVSource = 'none';
 let loadPromise: Promise<OpenCVInstance | null> | null = null;
 const listeners = new Set<(status: OpenCVStatus) => void>();
 
@@ -82,6 +84,10 @@ function notify(status: OpenCVStatus) {
 
 export function getOpenCVStatus(): OpenCVStatus {
   return currentStatus;
+}
+
+export function getOpenCVSource(): OpenCVSource {
+  return currentSource;
 }
 
 export function subscribeOpenCVStatus(cb: (status: OpenCVStatus) => void): () => void {
@@ -97,12 +103,27 @@ export function getLoadedOpenCV(): OpenCVInstance | null {
   return null;
 }
 
+const LOCAL_OPENCV_URL = '/vendor/opencv.js';
+
 const OPENCV_CDNS = [
   'https://docs.opencv.org/4.10.0/opencv.js',
   'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
 ];
 
-function injectScript(src: string, timeoutMs = 15000): Promise<OpenCVInstance> {
+async function hasLocalOpenCVBundle(): Promise<boolean> {
+  try {
+    const resp = await fetch(LOCAL_OPENCV_URL, { method: 'HEAD' });
+    if (!resp.ok) return false;
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    // Guard against SPA fallback returning index.html with 200 OK
+    if (contentType.includes('text/html')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function injectScript(src: string, timeoutMs = 12000): Promise<OpenCVInstance> {
   return new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[data-opencv-src="${src}"]`);
     if (existing) existing.remove();
@@ -148,27 +169,63 @@ function injectScript(src: string, timeoutMs = 15000): Promise<OpenCVInstance> {
   });
 }
 
+/**
+ * Loads OpenCV.js using a Local-First strategy:
+ * 1. Tries local bundled `/vendor/opencv.js` first (works 100% offline in Android APK & PWA).
+ * 2. If not bundled and offline, switches immediately to the built-in Canvas-CV fallback
+ *    without blocking on network timeouts.
+ * 3. When online, attempts CDN mirrors (cached via Service Worker on PWA) and allows
+ *    retrying if an earlier load fell back while offline.
+ */
 export function loadOpenCV(): Promise<OpenCVInstance | null> {
   if (typeof window === 'undefined') return Promise.resolve(null);
   const ready = getLoadedOpenCV();
   if (ready) {
+    if (currentSource === 'none') currentSource = 'local';
     notify('ready');
     return Promise.resolve(ready);
   }
-  if (loadPromise) return loadPromise;
+  if (loadPromise && currentStatus === 'loading') {
+    return loadPromise;
+  }
 
   notify('loading');
   loadPromise = (async () => {
+    // 1. Local bundled OpenCV.js (100% offline capable inside Android APK)
+    if (await hasLocalOpenCVBundle()) {
+      try {
+        const cv = await injectScript(LOCAL_OPENCV_URL, 15000);
+        currentSource = 'local';
+        notify('ready');
+        return cv;
+      } catch {
+        // Proceed to CDN or Canvas-CV fallback
+      }
+    }
+
+    // 2. Skip remote CDNs immediately when offline so Canvas-CV fallback activates without delay
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      currentSource = 'canvas-fallback';
+      notify('fallback');
+      loadPromise = null;
+      return null;
+    }
+
+    // 3. Remote CDN fallback when online
     for (const url of OPENCV_CDNS) {
       try {
-        const cv = await injectScript(url, 15000);
+        const cv = await injectScript(url, 12000);
+        currentSource = 'cdn';
         notify('ready');
         return cv;
       } catch {
         // Try next CDN
       }
     }
+
+    currentSource = 'canvas-fallback';
     notify('fallback');
+    loadPromise = null;
     return null;
   })();
 
