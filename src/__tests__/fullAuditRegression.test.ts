@@ -257,4 +257,39 @@ describe('VISCANER Full Audit — Camera, Crop Editor & Error Handling Guards', 
     expect(previewSrc).toContain('mountedRef');
     expect(previewSrc).toContain('Android WebView tidak menampilkan pratinjau PDF inline');
   });
+
+  it('prevents Page Unresponsive freezes: no OpenCV CDN auto-load, non-overlapping camera loop, fast 160x120 detection', () => {
+    const cameraSrc = fs.readFileSync(
+      path.join(root, 'src/components/CameraScannerView.tsx'),
+      'utf8'
+    );
+    const editorSrc = fs.readFileSync(
+      path.join(root, 'src/components/DocumentEditorView.tsx'),
+      'utf8'
+    );
+    expect(cameraSrc).not.toContain('loadOpenCV(');
+    expect(editorSrc).not.toContain('loadOpenCV(');
+    expect(cameraSrc).not.toContain('setInterval(');
+    expect(cameraSrc).toContain('scheduleNext');
+
+    // Benchmark a realistic noisy 160x120 live frame (must finish rapidly without stalling main thread)
+    const w = 160;
+    const h = 120;
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const hash = ((x * 73856093) ^ (y * 19349663)) & 255;
+        buf[idx] = 60 + (hash % 120);
+        buf[idx + 1] = 50 + ((hash * 3) % 120);
+        buf[idx + 2] = 45 + ((hash * 7) % 120);
+        buf[idx + 3] = 255;
+      }
+    }
+    const t0 = performance.now();
+    const res = detectDocumentCornersFromRgba(buf, w, h, { meanLuminance: 120, blurScore: 100 });
+    const elapsed = performance.now() - t0;
+    expect(res.detected).toBe(false);
+    expect(elapsed).toBeLessThan(120);
+  });
 });

@@ -24,7 +24,6 @@ import {
 } from '../services/cameraService';
 import { generateDefaultDocName, generateId } from '../services/dbService';
 import { renderProcessedDocument } from '../services/imageProcessor';
-import { loadOpenCV } from '../services/opencvLoader';
 import { detectDocumentCorners, validateQuadCorners } from '../services/visionService';
 import {
   createDefaultPageSettings,
@@ -128,10 +127,6 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const quadValidation = currentSettings
     ? validateQuadCorners(currentSettings.corners)
     : { valid: true };
-
-  useEffect(() => {
-    void loadOpenCV();
-  }, []);
 
   useEffect(() => {
     setZoomScale(1);

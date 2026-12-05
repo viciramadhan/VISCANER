@@ -80,6 +80,9 @@ describe('Storage Engine Helpers & Formatters', () => {
     expect(formatBytes(1024 * 1024 * 2.5)).toBe('2.50 MB');
 
     const now = Date.now();
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const yesterdayTs = todayStart.getTime() - 2 * 60 * 60 * 1000;
     const mkDoc = (id: string, createdAt: number) =>
       ({
         id,
@@ -90,7 +93,7 @@ describe('Storage Engine Helpers & Formatters', () => {
 
     const groups = groupDocumentsByDate([
       mkDoc('today', now),
-      mkDoc('yesterday', now - 26 * 60 * 60 * 1000),
+      mkDoc('yesterday', yesterdayTs),
       mkDoc('older', now - 20 * 24 * 60 * 60 * 1000),
     ]);
     expect(groups.map((g) => g.label)).toEqual(['Hari Ini', 'Kemarin', 'Lebih Lama']);

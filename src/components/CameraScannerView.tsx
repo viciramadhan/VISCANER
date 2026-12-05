@@ -34,7 +34,6 @@ import {
   pickNativeAndroidGalleryImages,
   subscribeAppVisibility,
 } from '../services/nativeBridge';
-import { loadOpenCV } from '../services/opencvLoader';
 import { detectDocumentCorners } from '../services/visionService';
 import type {
   CameraGuidanceStatus,
@@ -180,7 +179,6 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
   useEffect(() => {
     mountedRef.current = true;
-    void loadOpenCV();
     return () => {
       mountedRef.current = false;
       initRequestIdRef.current += 1;
@@ -350,75 +348,165 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }
   }, [appendCapturedDraft, nativeBusy, onToast, resolution, stopActiveStream]);
 
-  // Live document edge detection loop (runs strictly in live mode; uses refs so interval never resets on corner updates)
+  // Live document edge detection loop:
+  // Uses a non-overlapping self-scheduling setTimeout with adaptive backoff and deduplicated state updates
+  // so browser click/touch handlers ALWAYS remain responsive even on low-end CPUs or iframe previews.
   useEffect(() => {
     if (engineMode !== 'live' || initializing || cameraError || nativeBusy) return;
 
+    let cancelled = false;
+    let timerId: number | null = null;
     const autoEnabled = autoCapture || captureMode === 'batch';
+    const baseDelayMs = autoEnabled ? 420 : 750;
 
-    const timer = window.setInterval(() => {
+    let prevGuidance: CameraGuidanceStatus | null = null;
+    let prevMessage = '';
+    let prevProgress = -1;
+    let prevHasCorners = false;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      timerId = window.setTimeout(runTick, delayMs);
+    };
+
+    const runTick = () => {
+      if (cancelled) return;
+
       const video = videoRef.current;
-      if (!video || video.videoWidth === 0 || video.videoHeight === 0) return;
+      if (
+        (typeof document !== 'undefined' && document.hidden) ||
+        !video ||
+        video.paused ||
+        video.readyState < 2 ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        scheduleNext(baseDelayMs);
+        return;
+      }
 
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       try {
         const result = detectDocumentCorners(video);
 
+        if (cancelled) return;
+
         if (result.detected && result.corners) {
           detectedCornersRef.current = result.corners;
+          prevHasCorners = true;
           setDetectedCorners(result.corners);
 
           if (result.guidance === 'DOCUMENT DETECTED') {
             if (!autoEnabled) {
-              // Manual mode: never show fake HOLD STEADY auto-capture progress bar
               stableSinceRef.current = null;
-              setStabilityProgress(0);
-              setGuidanceStatus('READY TO CAPTURE');
-              setAlignmentMessage('Dokumen terdeteksi — ketuk tombol kamera biru untuk memotret.');
+              if (prevProgress !== 0) {
+                prevProgress = 0;
+                setStabilityProgress(0);
+              }
+              if (prevGuidance !== 'READY TO CAPTURE') {
+                prevGuidance = 'READY TO CAPTURE';
+                setGuidanceStatus('READY TO CAPTURE');
+              }
+              const nextMsg = 'Dokumen terdeteksi — ketuk tombol kamera biru untuk memotret.';
+              if (prevMessage !== nextMsg) {
+                prevMessage = nextMsg;
+                setAlignmentMessage(nextMsg);
+              }
               lastCornersRef.current = result.corners;
             } else {
-              setAlignmentMessage(result.message);
+              if (prevMessage !== result.message) {
+                prevMessage = result.message;
+                setAlignmentMessage(result.message);
+              }
               const prev = lastCornersRef.current;
               if (prev && cornersDistance(prev, result.corners) < 0.032) {
                 if (!stableSinceRef.current) {
                   stableSinceRef.current = Date.now();
                 }
-                const elapsed = Date.now() - stableSinceRef.current;
-                const pct = Math.min(100, Math.round((elapsed / 1200) * 100));
-                setStabilityProgress(pct);
-                setGuidanceStatus(pct >= 65 ? 'READY TO CAPTURE' : 'HOLD STEADY');
+                const elapsedStable = Date.now() - stableSinceRef.current;
+                const pct = Math.min(100, Math.round((elapsedStable / 1200) * 100));
+                if (prevProgress !== pct) {
+                  prevProgress = pct;
+                  setStabilityProgress(pct);
+                }
+                const nextGuidance: CameraGuidanceStatus =
+                  pct >= 65 ? 'READY TO CAPTURE' : 'HOLD STEADY';
+                if (prevGuidance !== nextGuidance) {
+                  prevGuidance = nextGuidance;
+                  setGuidanceStatus(nextGuidance);
+                }
 
-                if (elapsed >= 1200) {
+                if (elapsedStable >= 1200) {
                   handleLiveCaptureRef.current();
                 }
               } else {
                 stableSinceRef.current = Date.now();
-                setStabilityProgress(15);
-                setGuidanceStatus('HOLD STEADY');
+                if (prevProgress !== 15) {
+                  prevProgress = 15;
+                  setStabilityProgress(15);
+                }
+                if (prevGuidance !== 'HOLD STEADY') {
+                  prevGuidance = 'HOLD STEADY';
+                  setGuidanceStatus('HOLD STEADY');
+                }
               }
               lastCornersRef.current = result.corners;
             }
           } else {
-            setAlignmentMessage(result.message);
-            setGuidanceStatus(result.guidance);
+            if (prevMessage !== result.message) {
+              prevMessage = result.message;
+              setAlignmentMessage(result.message);
+            }
+            if (prevGuidance !== result.guidance) {
+              prevGuidance = result.guidance;
+              setGuidanceStatus(result.guidance);
+            }
             stableSinceRef.current = null;
-            setStabilityProgress(0);
+            if (prevProgress !== 0) {
+              prevProgress = 0;
+              setStabilityProgress(0);
+            }
             lastCornersRef.current = result.corners;
           }
         } else {
           detectedCornersRef.current = null;
-          setDetectedCorners(null);
-          setAlignmentMessage(result.message);
-          setGuidanceStatus(result.guidance);
+          if (prevHasCorners) {
+            prevHasCorners = false;
+            setDetectedCorners(null);
+          }
+          if (prevMessage !== result.message) {
+            prevMessage = result.message;
+            setAlignmentMessage(result.message);
+          }
+          if (prevGuidance !== result.guidance) {
+            prevGuidance = result.guidance;
+            setGuidanceStatus(result.guidance);
+          }
           lastCornersRef.current = null;
           stableSinceRef.current = null;
-          setStabilityProgress(0);
+          if (prevProgress !== 0) {
+            prevProgress = 0;
+            setStabilityProgress(0);
+          }
         }
       } catch {
         // Skip noisy frame
       }
-    }, 320);
 
-    return () => window.clearInterval(timer);
+      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+      // Guarantee at least 85% main-thread idle budget between frames even on slow devices
+      const adaptiveDelay = Math.max(baseDelayMs, Math.min(2000, Math.round(elapsedMs * 8)));
+      scheduleNext(adaptiveDelay);
+    };
+
+    scheduleNext(baseDelayMs);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
   }, [autoCapture, cameraError, captureMode, engineMode, initializing, nativeBusy]);
 
   const handleToggleTorch = async () => {

@@ -272,7 +272,7 @@ export const DeveloperDiagnosticsPanel: React.FC<DeveloperDiagnosticsPanelProps>
         <SecondaryButton
           size="sm"
           disabled={cvStatus === 'ready' || cvStatus === 'loading'}
-          onClick={() => void loadOpenCV()}
+          onClick={() => void loadOpenCV({ allowRemoteCdn: true })}
         >
           <RefreshCw
             className={`w-3.5 h-3.5 text-[#287FF5] ${cvStatus === 'loading' ? 'animate-spin' : ''}`}

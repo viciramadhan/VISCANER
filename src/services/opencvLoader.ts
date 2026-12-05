@@ -177,7 +177,9 @@ function injectScript(src: string, timeoutMs = 12000): Promise<OpenCVInstance> {
  * 3. When online, attempts CDN mirrors (cached via Service Worker on PWA) and allows
  *    retrying if an earlier load fell back while offline.
  */
-export function loadOpenCV(): Promise<OpenCVInstance | null> {
+export function loadOpenCV(options?: {
+  allowRemoteCdn?: boolean;
+}): Promise<OpenCVInstance | null> {
   if (typeof window === 'undefined') return Promise.resolve(null);
   const ready = getLoadedOpenCV();
   if (ready) {
@@ -189,9 +191,11 @@ export function loadOpenCV(): Promise<OpenCVInstance | null> {
     return loadPromise;
   }
 
+  const allowRemoteCdn = options?.allowRemoteCdn === true;
+
   notify('loading');
   loadPromise = (async () => {
-    // 1. Local bundled OpenCV.js (100% offline capable inside Android APK)
+    // 1. Local bundled OpenCV.js (100% offline capable if explicitly bundled)
     if (await hasLocalOpenCVBundle()) {
       try {
         const cv = await injectScript(LOCAL_OPENCV_URL, 15000);
@@ -199,19 +203,20 @@ export function loadOpenCV(): Promise<OpenCVInstance | null> {
         notify('ready');
         return cv;
       } catch {
-        // Proceed to CDN or Canvas-CV fallback
+        // Proceed to fast built-in Canvas-CV fallback
       }
     }
 
-    // 2. Skip remote CDNs immediately when offline so Canvas-CV fallback activates without delay
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    // 2. Skip heavy (~11MB) remote OpenCV CDN downloads by default to prevent
+    // synchronous WASM parse/init main-thread freezes ("Page Unresponsive").
+    if (!allowRemoteCdn || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
       currentSource = 'canvas-fallback';
       notify('fallback');
       loadPromise = null;
       return null;
     }
 
-    // 3. Remote CDN fallback when online
+    // 3. Explicit developer-triggered CDN load only
     for (const url of OPENCV_CDNS) {
       try {
         const cv = await injectScript(url, 12000);
