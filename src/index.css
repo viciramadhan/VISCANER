@@ -201,3 +201,11 @@ html[data-theme="dark"] .text-\[\#7A8495\] {
   color: #94A3B8 !important;
 }
 
+/* Transparent WebView window strictly while native Android CameraX PreviewView is active behind the viewfinder */
+html.camerax-preview-active,
+html.camerax-preview-active body,
+html.camerax-preview-active #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+

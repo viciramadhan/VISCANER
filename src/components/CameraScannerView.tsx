@@ -7,6 +7,7 @@ import {
   Loader2,
   RefreshCw,
   Sparkles,
+  SunMedium,
   Trash2,
   Upload,
   Video,
@@ -27,6 +28,15 @@ import {
   triggerCameraFocus,
   type CameraCapabilitiesInfo,
 } from '../services/cameraService';
+import {
+  CameraXScanner,
+  isCameraXNativeAvailable,
+  loadCameraXCaptureAsDraftImage,
+  normalizeCameraXError,
+  selectScannerVisionEngine,
+  type CameraXFrameAnalysisEvent,
+  type CameraXSessionState,
+} from '../services/cameraXBridge';
 import { generateId } from '../services/dbService';
 import {
   captureNativeAndroidPhoto,
@@ -51,7 +61,7 @@ interface CameraScannerViewProps {
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type CameraEngineMode = 'native' | 'live';
+type CameraEngineMode = 'camerax' | 'live' | 'native';
 
 function cornersDistance(a: CornerPoints, b: CornerPoints): number {
   const d1 = Math.hypot(a.topLeft.x - b.topLeft.x, a.topLeft.y - b.topLeft.y);
@@ -59,6 +69,11 @@ function cornersDistance(a: CornerPoints, b: CornerPoints): number {
   const d3 = Math.hypot(a.bottomRight.x - b.bottomRight.x, a.bottomRight.y - b.bottomRight.y);
   const d4 = Math.hypot(a.bottomLeft.x - b.bottomLeft.x, a.bottomLeft.y - b.bottomLeft.y);
   return (d1 + d2 + d3 + d4) / 4;
+}
+
+function setDocumentCameraXTransparent(active: boolean) {
+  if (typeof document === 'undefined') return;
+  document.documentElement.classList.toggle('camerax-preview-active', active);
 }
 
 export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
@@ -69,9 +84,12 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   onToast,
 }) => {
   const nativeAndroid = isNativeAndroid();
+  const cameraXAvailable = isCameraXNativeAvailable();
+  const activeVisionEngine = selectScannerVisionEngine(cameraXAvailable);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cameraXStageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
   const lastCornersRef = useRef<CornerPoints | null>(null);
@@ -82,6 +100,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const nativeActionActiveRef = useRef(false);
   const detectedCornersRef = useRef<CornerPoints | null>(null);
   const handleLiveCaptureRef = useRef<() => void>(() => {});
+  const autoCaptureEnabledRef = useRef<boolean>(autoCaptureDefault);
+  const focusIndicatorTimerRef = useRef<number | null>(null);
 
   const isInIframe = (() => {
     try {
@@ -91,16 +111,20 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }
   })();
 
-  // On Android APK, default to reliable Native Capacitor Camera mode so WebView getUserMedia
-  // never traps the user on "MENYALAKAN KAMERA...". Users can switch to Live View anytime.
+  // Explicit engine selection:
+  // - Android APK with CameraXScanner plugin -> embedded native CameraX Preview + background ImageAnalysis
+  // - Android without CameraX plugin -> @capacitor/camera native capture fallback
+  // - Browser / PWA / Preview -> Web getUserMedia + fast 160px Canvas-CV fallback
   const [engineMode, setEngineMode] = useState<CameraEngineMode>(
-    nativeAndroid ? 'native' : 'live'
+    cameraXAvailable ? 'camerax' : nativeAndroid ? 'native' : 'live'
   );
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [resolution, setResolution] = useState<CaptureResolutionPreset>(defaultResolution);
   const [capabilities, setCapabilities] = useState<CameraCapabilitiesInfo | null>(null);
+  const [cameraXState, setCameraXState] = useState<CameraXSessionState | null>(null);
   const [torchOn, setTorchOn] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [exposure, setExposure] = useState(0);
   const [autoCapture, setAutoCapture] = useState(autoCaptureDefault);
   const [captureMode, setCaptureMode] = useState<'single' | 'multi' | 'batch'>('single');
   const [capturedPages, setCapturedPages] = useState<DraftCapturePage[]>([]);
@@ -111,12 +135,15 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   );
   const [stabilityProgress, setStabilityProgress] = useState(0);
   const [videoAspect, setVideoAspect] = useState<number>(3 / 4);
-  const [initializing, setInitializing] = useState(!nativeAndroid);
+  const [initializing, setInitializing] = useState(cameraXAvailable || !nativeAndroid);
   const [capturing, setCapturing] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [shutterFlash, setShutterFlash] = useState(false);
+  const [focusReticle, setFocusReticle] = useState<{ x: number; y: number } | null>(null);
+
+  autoCaptureEnabledRef.current = autoCapture || captureMode === 'batch';
 
   const stopActiveStream = useCallback(() => {
     if (videoRef.current) {
@@ -131,13 +158,163 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     streamRef.current = null;
   }, []);
 
+  const stopCameraXSession = useCallback(async () => {
+    setDocumentCameraXTransparent(false);
+    if (!cameraXAvailable) return;
+    try {
+      await CameraXScanner.stopPreview();
+    } catch {
+      // Ignore stop errors if already released
+    }
+    if (mountedRef.current) {
+      setCameraXState(null);
+      setTorchOn(false);
+    }
+  }, [cameraXAvailable]);
+
+  const stopAllCameraEngines = useCallback(() => {
+    initRequestIdRef.current += 1;
+    stopActiveStream();
+    void stopCameraXSession();
+  }, [stopActiveStream, stopCameraXSession]);
+
+  const readCameraXStageBounds = useCallback(() => {
+    const el = cameraXStageRef.current;
+    if (!el) return undefined;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+    return {
+      x: Math.round(rect.left),
+      y: Math.round(rect.top),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+  }, []);
+
+  const applyFrameDetectionResult = useCallback(
+    (result: {
+      detected: boolean;
+      corners: CornerPoints | null;
+      guidance: CameraGuidanceStatus;
+      message: string;
+    }) => {
+      const autoEnabled = autoCaptureEnabledRef.current;
+
+      if (result.detected && result.corners) {
+        detectedCornersRef.current = result.corners;
+        setDetectedCorners(result.corners);
+
+        if (result.guidance === 'DOCUMENT DETECTED') {
+          if (!autoEnabled) {
+            stableSinceRef.current = null;
+            setStabilityProgress(0);
+            setGuidanceStatus('READY TO CAPTURE');
+            setAlignmentMessage('Dokumen terdeteksi — ketuk tombol kamera biru untuk memotret.');
+            lastCornersRef.current = result.corners;
+          } else {
+            setAlignmentMessage(result.message);
+            const prev = lastCornersRef.current;
+            if (prev && cornersDistance(prev, result.corners) < 0.032) {
+              if (!stableSinceRef.current) {
+                stableSinceRef.current = Date.now();
+              }
+              const elapsedStable = Date.now() - stableSinceRef.current;
+              const pct = Math.min(100, Math.round((elapsedStable / 1200) * 100));
+              setStabilityProgress(pct);
+              setGuidanceStatus(pct >= 65 ? 'READY TO CAPTURE' : 'HOLD STEADY');
+              if (elapsedStable >= 1200) {
+                handleLiveCaptureRef.current();
+              }
+            } else {
+              stableSinceRef.current = Date.now();
+              setStabilityProgress(15);
+              setGuidanceStatus('HOLD STEADY');
+            }
+            lastCornersRef.current = result.corners;
+          }
+        } else {
+          setAlignmentMessage(result.message);
+          setGuidanceStatus(result.guidance);
+          stableSinceRef.current = null;
+          setStabilityProgress(0);
+          lastCornersRef.current = result.corners;
+        }
+      } else {
+        detectedCornersRef.current = null;
+        setDetectedCorners(null);
+        setAlignmentMessage(result.message);
+        setGuidanceStatus(result.guidance);
+        lastCornersRef.current = null;
+        stableSinceRef.current = null;
+        setStabilityProgress(0);
+      }
+    },
+    []
+  );
+
+  // Start embedded native CameraX Preview + Background ImageAnalysis
+  const initCameraXPreview = useCallback(
+    async (mode: 'environment' | 'user', resPreset: CaptureResolutionPreset) => {
+      if (!cameraXAvailable) return;
+      const requestId = ++initRequestIdRef.current;
+      setInitializing(true);
+      setCameraError(null);
+      setTorchOn(false);
+      stopActiveStream();
+
+      try {
+        const bounds = readCameraXStageBounds();
+        const session = await CameraXScanner.startPreview({
+          facing: mode,
+          resolution: resPreset,
+          enableAnalysis: true,
+          analysisIntervalMs: autoCaptureEnabledRef.current ? 360 : 520,
+          bounds,
+        });
+
+        if (!mountedRef.current || requestId !== initRequestIdRef.current) {
+          void CameraXScanner.stopPreview().catch(() => {});
+          return;
+        }
+
+        setDocumentCameraXTransparent(true);
+        setCameraXState(session);
+        setTorchOn(session.torchEnabled);
+        setZoom(session.zoomRatio || session.minZoomRatio || 1);
+        setExposure(session.exposureCompensation || 0);
+        setCapabilities({
+          hasTorch: session.hasTorch,
+          zoomMin: session.minZoomRatio,
+          zoomMax: Math.min(session.maxZoomRatio, 6),
+          zoomStep: 0.1,
+          hasZoom: session.maxZoomRatio > session.minZoomRatio,
+          hasFocusMode: true,
+          facingMode: session.facing,
+          hasMultipleCameras: session.hasMultipleCameras,
+        });
+      } catch (err) {
+        setDocumentCameraXTransparent(false);
+        if (mountedRef.current && requestId === initRequestIdRef.current) {
+          const normalized = normalizeCameraXError(err);
+          setCameraError(normalized.message);
+        }
+      } finally {
+        if (mountedRef.current && requestId === initRequestIdRef.current) {
+          setInitializing(false);
+        }
+      }
+    },
+    [cameraXAvailable, readCameraXStageBounds, stopActiveStream]
+  );
+
+  // Start Web getUserMedia Live Preview (Browser / PWA fallback)
   const initLiveCamera = useCallback(
     async (mode: 'environment' | 'user', resPreset: CaptureResolutionPreset) => {
       const requestId = ++initRequestIdRef.current;
       setInitializing(true);
       setCameraError(null);
       setTorchOn(false);
-
+      setDocumentCameraXTransparent(false);
       stopActiveStream();
 
       try {
@@ -181,18 +358,130 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      initRequestIdRef.current += 1;
-      stopActiveStream();
+      if (focusIndicatorTimerRef.current !== null) {
+        window.clearTimeout(focusIndicatorTimerRef.current);
+      }
+      stopAllCameraEngines();
     };
-  }, [stopActiveStream]);
+  }, [stopAllCameraEngines]);
 
-  // Run WebView live stream ONLY when engineMode === 'live'
+  // Embedded Native CameraX lifecycle + frameAnalysis / cameraState event listeners
+  useEffect(() => {
+    if (engineMode !== 'camerax' || !cameraXAvailable) {
+      if (cameraXAvailable) {
+        void stopCameraXSession();
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const handles: Array<{ remove: () => Promise<void> }> = [];
+
+    void CameraXScanner.addListener('frameAnalysis', (ev: CameraXFrameAnalysisEvent) => {
+      if (cancelled || !mountedRef.current) return;
+      applyFrameDetectionResult({
+        detected: Boolean(ev.detected && ev.corners),
+        corners: ev.corners ?? null,
+        guidance: ev.guidance || 'SEARCHING',
+        message: ev.message || 'Arahkan kamera ke dokumen.',
+      });
+    })
+      .then((h) => {
+        if (cancelled) void h.remove();
+        else handles.push(h);
+      })
+      .catch(() => {});
+
+    void CameraXScanner.addListener('cameraState', (state: CameraXSessionState) => {
+      if (cancelled || !mountedRef.current) return;
+      setCameraXState(state);
+      if (state.state === 'error' && state.errorMessage) {
+        setDocumentCameraXTransparent(false);
+        setCameraError(state.errorMessage);
+      }
+    })
+      .then((h) => {
+        if (cancelled) void h.remove();
+        else handles.push(h);
+      })
+      .catch(() => {});
+
+    // Wait one animation frame so cameraXStageRef layout bounds are measured before attaching PreviewView
+    const rafId = window.requestAnimationFrame(() => {
+      if (!cancelled) {
+        void initCameraXPreview(facingMode, resolution);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      handles.forEach((h) => {
+        void h.remove().catch(() => {});
+      });
+      initRequestIdRef.current += 1;
+      void stopCameraXSession();
+    };
+  }, [
+    applyFrameDetectionResult,
+    cameraXAvailable,
+    engineMode,
+    facingMode,
+    initCameraXPreview,
+    resolution,
+    stopCameraXSession,
+  ]);
+
+  // Keep native CameraX PreviewView bounds synced with the exact viewfinder stage container
+  useEffect(() => {
+    if (engineMode !== 'camerax' || !cameraXAvailable || initializing || cameraError) return;
+    const stageEl = cameraXStageRef.current;
+    if (!stageEl) return;
+
+    const syncBounds = () => {
+      const bounds = readCameraXStageBounds();
+      if (bounds) {
+        void CameraXScanner.updatePreviewBounds(bounds).catch(() => {});
+      }
+    };
+
+    syncBounds();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncBounds);
+      observer.observe(stageEl);
+    }
+    window.addEventListener('resize', syncBounds);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', syncBounds);
+    };
+  }, [
+    cameraError,
+    cameraXAvailable,
+    capturedPages.length,
+    engineMode,
+    initializing,
+    readCameraXStageBounds,
+  ]);
+
+  // Adjust CameraX background analysis throttle when Auto ON/OFF toggles
+  useEffect(() => {
+    if (engineMode !== 'camerax' || !cameraXAvailable || initializing || cameraError) return;
+    void CameraXScanner.setAnalysisEnabled({
+      enabled: true,
+      intervalMs: autoCapture || captureMode === 'batch' ? 360 : 520,
+    }).catch(() => {});
+  }, [autoCapture, cameraError, cameraXAvailable, captureMode, engineMode, initializing]);
+
+  // Run WebView getUserMedia live stream ONLY when engineMode === 'live'
   useEffect(() => {
     if (engineMode !== 'live') {
-      initRequestIdRef.current += 1;
       stopActiveStream();
-      setInitializing(false);
-      setCameraError(null);
+      if (engineMode === 'native') {
+        setInitializing(false);
+        setCameraError(null);
+      }
       return;
     }
 
@@ -203,7 +492,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     };
   }, [engineMode, facingMode, initLiveCamera, resolution, stopActiveStream]);
 
-  // Release live stream when Android sends app to background; restore only if in live mode
+  // Release Web live stream when app goes to background (CameraX plugin handles its own native pause/resume)
   useEffect(() => {
     return subscribeAppVisibility(
       () => {
@@ -229,8 +518,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const appendCapturedDraft = useCallback(
     (newDraft: DraftCapturePage) => {
       if (captureMode === 'single') {
-        initRequestIdRef.current += 1;
-        stopActiveStream();
+        stopAllCameraEngines();
         onCompleteCapture([newDraft]);
       } else {
         setCapturedPages((prev) => {
@@ -247,10 +535,53 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         setStabilityProgress(0);
       }
     },
-    [captureMode, onCompleteCapture, onToast, stopActiveStream]
+    [captureMode, onCompleteCapture, onToast, stopAllCameraEngines]
   );
 
+  // Capture via embedded native CameraX ImageCapture (file URI -> Blob, no large Base64 bridge transfer)
+  const handleCameraXCapture = useCallback(async () => {
+    if (capturing || !cameraXAvailable) return;
+    const now = Date.now();
+    if (now - lastCaptureAtRef.current < 450) return;
+    lastCaptureAtRef.current = now;
+
+    setCapturing(true);
+    try {
+      const captured = await CameraXScanner.capturePhoto();
+      if (!mountedRef.current) return;
+
+      setShutterFlash(true);
+      window.setTimeout(() => setShutterFlash(false), 140);
+
+      const loaded = await loadCameraXCaptureAsDraftImage(captured, resolution);
+      if (!mountedRef.current) return;
+
+      const corners = captured.corners ?? detectedCornersRef.current ?? undefined;
+      const newDraft: DraftCapturePage = {
+        id: generateId('page'),
+        originalImage: loaded.dataUrl,
+        width: loaded.width,
+        height: loaded.height,
+        settings: corners ? { corners, applyPerspective: true } : undefined,
+      };
+      appendCapturedDraft(newDraft);
+    } catch (err) {
+      const normalized = normalizeCameraXError(err);
+      onToast(normalized.message, 'error');
+    } finally {
+      if (mountedRef.current) {
+        setCapturing(false);
+      }
+    }
+  }, [appendCapturedDraft, cameraXAvailable, capturing, onToast, resolution]);
+
+  // Capture via Web getUserMedia <video> frame (Browser / PWA fallback)
   const handleLiveCapture = useCallback(() => {
+    if (engineMode === 'camerax') {
+      void handleCameraXCapture();
+      return;
+    }
+
     const video = videoRef.current;
     if (capturing) return;
     if (!video || video.videoWidth === 0 || video.videoHeight === 0) {
@@ -288,14 +619,12 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     } finally {
       setCapturing(false);
     }
-  }, [appendCapturedDraft, capturing, onToast, resolution]);
+  }, [appendCapturedDraft, capturing, engineMode, handleCameraXCapture, onToast, resolution]);
 
   handleLiveCaptureRef.current = handleLiveCapture;
 
   /**
-   * Captures a real photo via @capacitor/camera on Android.
-   * Explicitly cancels any pending live WebView camera startup first so the UI
-   * can NEVER remain stuck on "MENYALAKAN KAMERA...".
+   * Secondary fallback: captures a photo via @capacitor/camera system intent on Android.
    */
   const handleNativeAndroidCapture = useCallback(async () => {
     if (nativeBusy) return;
@@ -306,8 +635,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     setNativeError(null);
     setNativeBusy(true);
     nativeActionActiveRef.current = true;
-    initRequestIdRef.current += 1;
-    stopActiveStream();
+    stopAllCameraEngines();
 
     try {
       const result = await captureNativeAndroidPhoto();
@@ -327,17 +655,16 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       } else if (result.status === 'error') {
         const errMsg =
           result.message ||
-          'Gagal membuka kamera native Android. Ketuk Coba Lagi atau pilih foto dari Galeri.';
+          'Gagal membuka kamera sistem Android. Ketuk Coba Lagi atau pilih foto dari Galeri.';
         setNativeError(errMsg);
         onToast(errMsg, 'error');
       } else {
-        // User pressed back/cancel inside Android camera — stay cleanly ready on Native screen
         onToast('Pengambilan foto dibatalkan. Ketuk tombol kamera untuk mencoba lagi.', 'info');
       }
     } catch (err) {
       if (!mountedRef.current) return;
       const errMsg =
-        err instanceof Error ? err.message : 'Gagal memproses foto dari kamera native.';
+        err instanceof Error ? err.message : 'Gagal memproses foto dari kamera sistem.';
       setNativeError(errMsg);
       onToast(errMsg, 'error');
     } finally {
@@ -346,11 +673,11 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         setNativeBusy(false);
       }
     }
-  }, [appendCapturedDraft, nativeBusy, onToast, resolution, stopActiveStream]);
+  }, [appendCapturedDraft, nativeBusy, onToast, resolution, stopAllCameraEngines]);
 
-  // Live document edge detection loop:
-  // Uses a non-overlapping self-scheduling setTimeout with adaptive backoff and deduplicated state updates
-  // so browser click/touch handlers ALWAYS remain responsive even on low-end CPUs or iframe previews.
+  // Browser Canvas-CV live document edge detection loop:
+  // Runs STRICTLY when engineMode === 'live' (never runs simultaneously with CameraX on Android).
+  // Uses a non-overlapping self-scheduling setTimeout with adaptive backoff and deduplicated state updates.
   useEffect(() => {
     if (engineMode !== 'live' || initializing || cameraError || nativeBusy) return;
 
@@ -388,7 +715,6 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       try {
         const result = detectDocumentCorners(video);
-
         if (cancelled) return;
 
         if (result.detected && result.corners) {
@@ -493,8 +819,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         // Skip noisy frame
       }
 
-      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
-      // Guarantee at least 85% main-thread idle budget between frames even on slow devices
+      const elapsedMs =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
       const adaptiveDelay = Math.max(baseDelayMs, Math.min(2000, Math.round(elapsedMs * 8)));
       scheduleNext(adaptiveDelay);
     };
@@ -511,6 +837,20 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
   const handleToggleTorch = async () => {
     const next = !torchOn;
+    if (engineMode === 'camerax' && cameraXAvailable) {
+      try {
+        const res = await CameraXScanner.setTorch({ enabled: next });
+        if (res.supported) {
+          setTorchOn(res.torchEnabled);
+        } else {
+          onToast('Perangkat ini tidak memiliki lampu flash kamera.', 'info');
+        }
+      } catch {
+        onToast('Gagal mengatur lampu flash kamera.', 'info');
+      }
+      return;
+    }
+
     const ok = await setCameraTorch(streamRef.current, next);
     if (ok) {
       setTorchOn(next);
@@ -519,7 +859,23 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }
   };
 
-  const handleTapFocus = async () => {
+  const handleTapFocus = async (normX = 0.5, normY = 0.5) => {
+    if (engineMode === 'camerax' && cameraXAvailable) {
+      setFocusReticle({ x: normX, y: normY });
+      if (focusIndicatorTimerRef.current !== null) {
+        window.clearTimeout(focusIndicatorTimerRef.current);
+      }
+      focusIndicatorTimerRef.current = window.setTimeout(() => {
+        setFocusReticle(null);
+      }, 900);
+      try {
+        await CameraXScanner.focusAtPoint({ x: normX, y: normY });
+      } catch {
+        // Ignore focus errors if camera busy
+      }
+      return;
+    }
+
     const ok = await triggerCameraFocus(streamRef.current);
     if (ok) {
       onToast('Fokus kamera diperbarui.', 'info');
@@ -528,9 +884,46 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }
   };
 
+  const handleCameraXStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (engineMode !== 'camerax' || initializing || cameraError) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    void handleTapFocus(nx, ny);
+  };
+
   const handleZoomChange = async (nextZoom: number) => {
     setZoom(nextZoom);
+    if (engineMode === 'camerax' && cameraXAvailable) {
+      try {
+        const res = await CameraXScanner.setZoom({ zoomRatio: nextZoom });
+        setZoom(res.zoomRatio);
+      } catch {
+        // Ignore transient zoom error
+      }
+      return;
+    }
     await setCameraZoom(streamRef.current, nextZoom);
+  };
+
+  const handleExposureChange = async (nextIndex: number) => {
+    setExposure(nextIndex);
+    if (engineMode === 'camerax' && cameraXAvailable) {
+      try {
+        const res = await CameraXScanner.setExposure({ exposureIndex: nextIndex });
+        if (res.supported) {
+          setExposure(res.exposureCompensation);
+        }
+      } catch {
+        // Ignore unsupported exposure
+      }
+    }
+  };
+
+  const handleSwitchFacing = () => {
+    const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextFacing);
   };
 
   const handleOpenGallery = useCallback(async () => {
@@ -539,8 +932,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       setNativeBusy(true);
       setNativeError(null);
       nativeActionActiveRef.current = true;
-      initRequestIdRef.current += 1;
-      stopActiveStream();
+      stopAllCameraEngines();
 
       try {
         const res = await pickNativeAndroidGalleryImages(true);
@@ -568,6 +960,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         } else if (res.status === 'error') {
           onToast(res.message || 'Gagal membuka galeri Android. Membuka pemilih file...', 'info');
           fileInputRef.current?.click();
+        } else if (engineMode === 'camerax' && cameraXAvailable && !cameraError) {
+          void initCameraXPreview(facingMode, resolution);
         } else if (engineMode === 'live' && !cameraError) {
           void initLiveCamera(facingMode, resolution);
         }
@@ -581,16 +975,18 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     fileInputRef.current?.click();
   }, [
     cameraError,
+    cameraXAvailable,
     capturedPages,
     engineMode,
     facingMode,
+    initCameraXPreview,
     initLiveCamera,
     nativeAndroid,
     nativeBusy,
     onCompleteCapture,
     onToast,
     resolution,
-    stopActiveStream,
+    stopAllCameraEngines,
   ]);
 
   const handleOpenDeviceCamera = useCallback(() => {
@@ -598,18 +994,15 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       void handleNativeAndroidCapture();
       return;
     }
-    // If live preview is still trying to initialize when the user opts for Device Camera,
-    // cancel the pending live stream attempt so cancelling the OS camera never leaves a spinner.
     if (initializing) {
-      initRequestIdRef.current += 1;
-      stopActiveStream();
+      stopAllCameraEngines();
       setInitializing(false);
       setCameraError(
         'Mode Kamera HP aktif. Ketuk tombol di bawah untuk memotret dokumen atau ketuk Coba Lagi untuk pratinjau langsung.'
       );
     }
     cameraCaptureInputRef.current?.click();
-  }, [handleNativeAndroidCapture, initializing, nativeAndroid, stopActiveStream]);
+  }, [handleNativeAndroidCapture, initializing, nativeAndroid, stopAllCameraEngines]);
 
   const handleSystemCameraCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -662,16 +1055,14 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     e.target.value = '';
 
     if (uploaded.length > 0) {
-      initRequestIdRef.current += 1;
-      stopActiveStream();
+      stopAllCameraEngines();
       onCompleteCapture([...capturedPages, ...uploaded]);
     }
   };
 
   const handleFinishSession = () => {
     if (capturedPages.length === 0) return;
-    initRequestIdRef.current += 1;
-    stopActiveStream();
+    stopAllCameraEngines();
     onCompleteCapture(capturedPages);
   };
 
@@ -683,9 +1074,10 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     if (nextMode === engineMode) return;
     setNativeError(null);
     setCameraError(null);
+    setDetectedCorners(null);
+    detectedCornersRef.current = null;
     if (nextMode === 'native') {
-      initRequestIdRef.current += 1;
-      stopActiveStream();
+      stopAllCameraEngines();
       setInitializing(false);
     }
     setEngineMode(nextMode);
@@ -706,20 +1098,29 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         ? 'text-[#F2B94B]'
         : 'text-[#287FF5]';
 
-  // Shutter is ALWAYS actionable (except while actively encoding a capture):
-  // - Native mode -> @capacitor/camera
-  // - Active live stream -> instant canvas frame capture
-  // - Live still initializing or unavailable -> launches device camera directly
+  const isLiveOrCameraX = engineMode === 'camerax' || engineMode === 'live';
+  const isTransparentCameraXStage =
+    engineMode === 'camerax' && !cameraError && !initializing;
+
   const shutterReady = !capturing && !nativeBusy;
   const handleShutterPress =
     engineMode === 'native'
       ? () => void handleNativeAndroidCapture()
-      : cameraError || initializing
-        ? handleOpenDeviceCamera
-        : handleLiveCapture;
+      : engineMode === 'camerax'
+        ? cameraError || initializing
+          ? handleOpenDeviceCamera
+          : () => void handleCameraXCapture()
+        : cameraError || initializing
+          ? handleOpenDeviceCamera
+          : handleLiveCapture;
 
   return (
-    <div className="fixed inset-0 z-40 bg-[#172033] flex flex-col">
+    <div
+      data-vision-engine={activeVisionEngine}
+      className={`fixed inset-0 z-40 flex flex-col ${
+        isTransparentCameraXStage ? 'bg-transparent' : 'bg-[#172033]'
+      }`}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -737,13 +1138,12 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         className="sr-only"
       />
 
-      {/* Minimalist White Top Camera Navigation Bar */}
+      {/* Minimalist White Top Camera Navigation Bar (Always opaque & interactive above CameraX preview) */}
       <header className="shrink-0 bg-white border-b border-[#E8EDF4] px-3 sm:px-4 min-h-[56px] flex items-center justify-between gap-2 pt-safe z-20 text-[#172033]">
         <button
           type="button"
           onClick={() => {
-            initRequestIdRef.current += 1;
-            stopActiveStream();
+            stopAllCameraEngines();
             onCancel();
           }}
           className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC]"
@@ -753,9 +1153,24 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         </button>
 
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {/* Explicit Android Native / Live Mode Switcher */}
+          {/* Android Engine Switcher: Embedded CameraX Live Preview vs System Camera fallback */}
           {nativeAndroid && (
             <div className="inline-flex items-center gap-0.5 p-0.5 rounded-xl bg-[#F2F5FA] border border-[#E8EDF4]">
+              {cameraXAvailable && (
+                <button
+                  type="button"
+                  disabled={nativeBusy}
+                  onClick={() => handleSwitchEngine('camerax')}
+                  className={`btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[34px] whitespace-nowrap transition-colors ${
+                    engineMode === 'camerax'
+                      ? 'bg-[#287FF5] text-white shadow-xs'
+                      : 'text-[#7A8495] hover:text-[#172033]'
+                  }`}
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  Live
+                </button>
+              )}
               <button
                 type="button"
                 disabled={nativeBusy}
@@ -767,25 +1182,12 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 }`}
               >
                 <Camera className="w-3.5 h-3.5" />
-                Native
-              </button>
-              <button
-                type="button"
-                disabled={nativeBusy}
-                onClick={() => handleSwitchEngine('live')}
-                className={`btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[34px] whitespace-nowrap transition-colors ${
-                  engineMode === 'live'
-                    ? 'bg-[#287FF5] text-white shadow-xs'
-                    : 'text-[#7A8495] hover:text-[#172033]'
-                }`}
-              >
-                <Video className="w-3.5 h-3.5" />
-                Live
+                Sistem
               </button>
             </div>
           )}
 
-          {engineMode === 'live' && capabilities?.hasTorch && (
+          {isLiveOrCameraX && capabilities?.hasTorch && (
             <button
               type="button"
               onClick={() => void handleToggleTorch()}
@@ -810,10 +1212,10 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
             {resolution}
           </button>
 
-          {engineMode === 'live' && capabilities?.hasFocusMode && (
+          {isLiveOrCameraX && capabilities?.hasFocusMode && (
             <button
               type="button"
-              onClick={() => void handleTapFocus()}
+              onClick={() => void handleTapFocus(0.5, 0.5)}
               aria-label="Fokus kamera"
               className="btn-press min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC]"
             >
@@ -821,7 +1223,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
             </button>
           )}
 
-          {engineMode === 'live' && (
+          {isLiveOrCameraX && (
             <>
               {!nativeAndroid && (
                 <button
@@ -850,7 +1252,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setFacingMode((m) => (m === 'environment' ? 'user' : 'environment'))}
+                onClick={handleSwitchFacing}
                 aria-label="Ganti kamera depan atau belakang"
                 className="btn-press min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-[#172033] hover:bg-[#F7F9FC]"
               >
@@ -861,10 +1263,16 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         </div>
       </header>
 
-      {/* Main Viewfinder / Native Android Camera Stage */}
+      {/* Main Viewfinder Stage: Transparent when native CameraX PreviewView is mounted behind */}
       <div
-        className={`relative flex-1 bg-[#0E1624] flex items-center justify-center ${
-          engineMode === 'live' && !cameraError ? 'overflow-hidden p-0' : 'overflow-y-auto p-4'
+        ref={cameraXStageRef}
+        onClick={handleCameraXStageClick}
+        className={`relative flex-1 flex items-center justify-center ${
+          isTransparentCameraXStage
+            ? 'bg-transparent overflow-hidden p-0'
+            : isLiveOrCameraX && !cameraError
+              ? 'bg-[#0E1624] overflow-hidden p-0'
+              : 'bg-[#0E1624] overflow-y-auto p-4'
         }`}
       >
         {engineMode === 'native' ? (
@@ -890,8 +1298,8 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 {nativeBusy
                   ? 'Membuka Kamera Perangkat...'
                   : nativeError
-                    ? 'Kamera Native Gagal Dibuka'
-                    : 'Kamera Native Android Siap'}
+                    ? 'Kamera Sistem Gagal Dibuka'
+                    : 'Kamera Sistem Android Siap'}
               </h2>
               <p className="text-sm text-[#7A8495] leading-relaxed">
                 {nativeBusy
@@ -937,7 +1345,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 <button
                   type="button"
                   disabled={nativeBusy}
-                  onClick={() => handleSwitchEngine('live')}
+                  onClick={() => handleSwitchEngine(cameraXAvailable ? 'camerax' : 'live')}
                   className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-4 py-3 text-xs font-semibold text-[#172033] min-h-[46px]"
                 >
                   <Video className="w-4 h-4 text-[#287FF5]" />
@@ -970,7 +1378,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] disabled:opacity-55 px-5 py-3.5 text-sm font-semibold text-white min-h-[48px]"
               >
                 <Camera className="w-4 h-4" />
-                {nativeAndroid ? 'Gunakan Kamera Native Android' : 'Ambil Foto dengan Kamera HP'}
+                {nativeAndroid ? 'Gunakan Kamera Sistem Android' : 'Ambil Foto dengan Kamera HP'}
               </button>
               <div className="grid grid-cols-2 gap-2.5">
                 <button
@@ -983,7 +1391,13 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void initLiveCamera(facingMode, resolution)}
+                  onClick={() => {
+                    if (engineMode === 'camerax') {
+                      void initCameraXPreview(facingMode, resolution);
+                    } else {
+                      void initLiveCamera(facingMode, resolution);
+                    }
+                  }}
                   className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-4 py-3 text-sm font-medium text-[#172033] min-h-[46px]"
                 >
                   <RefreshCw className="w-4 h-4 text-[#287FF5]" />
@@ -994,81 +1408,145 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
           </div>
         ) : (
           <div className="relative w-full h-full flex items-center justify-center overflow-hidden [container-type:size]">
-            {/* Exact fitted video + SVG overlay box so blue quad always aligns 1:1 with the rendered video frame */}
-            <div
-              className="relative flex items-center justify-center"
-              style={{
-                aspectRatio: String(videoAspect),
-                width: `min(100cqw, calc(100cqh * ${videoAspect}))`,
-                height: `min(100cqh, calc(100cqw / ${videoAspect}))`,
-              }}
-            >
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                autoPlay
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  if (v.videoWidth > 0 && v.videoHeight > 0) {
-                    setVideoAspect(v.videoWidth / v.videoHeight);
-                  }
-                }}
-                onClick={() => capabilities?.hasFocusMode && void handleTapFocus()}
-                className="w-full h-full object-contain"
-              />
-
-              {shutterFlash && (
-                <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
-              )}
-
-              {/* Blue Document Detection Overlay aligned strictly to video bounds */}
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="pointer-events-none absolute inset-0 w-full h-full"
-              >
-                {!detectedCorners && (
-                  <g stroke="rgba(255,255,255,0.55)" strokeWidth="0.45" fill="none">
-                    <path d="M12 20 V12 H20" />
-                    <path d="M80 12 H88 V20" />
-                    <path d="M12 80 V88 H20" />
-                    <path d="M88 80 V88 H80" />
-                  </g>
+            {/* Native CameraX Overlay Stage (Video renders directly in native PreviewView behind WebView) */}
+            {engineMode === 'camerax' ? (
+              <div className="relative w-full h-full pointer-events-none">
+                {shutterFlash && (
+                  <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
                 )}
 
-                {detectedCorners && (
-                  <>
-                    <polygon
-                      points={polygonPoints}
-                      fill={
-                        guidanceStatus === 'READY TO CAPTURE'
-                          ? 'rgba(56, 184, 124, 0.18)'
-                          : 'rgba(40, 127, 245, 0.18)'
-                      }
-                      stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
-                      strokeWidth="0.65"
-                    />
-                    {[
-                      detectedCorners.topLeft,
-                      detectedCorners.topRight,
-                      detectedCorners.bottomRight,
-                      detectedCorners.bottomLeft,
-                    ].map((pt, idx) => (
-                      <circle
-                        key={idx}
-                        cx={pt.x * 100}
-                        cy={pt.y * 100}
-                        r="1.3"
-                        fill="#FFFFFF"
+                {focusReticle && (
+                  <div
+                    className="pointer-events-none absolute w-14 h-14 -translate-x-1/2 -translate-y-1/2 rounded-2xl border-2 border-[#287FF5] shadow-md transition-opacity"
+                    style={{
+                      left: `${focusReticle.x * 100}%`,
+                      top: `${focusReticle.y * 100}%`,
+                    }}
+                  />
+                )}
+
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 w-full h-full"
+                >
+                  {!detectedCorners && (
+                    <g stroke="rgba(255,255,255,0.65)" strokeWidth="0.45" fill="none">
+                      <path d="M12 20 V12 H20" />
+                      <path d="M80 12 H88 V20" />
+                      <path d="M12 80 V88 H20" />
+                      <path d="M88 80 V88 H80" />
+                    </g>
+                  )}
+
+                  {detectedCorners && (
+                    <>
+                      <polygon
+                        points={polygonPoints}
+                        fill={
+                          guidanceStatus === 'READY TO CAPTURE'
+                            ? 'rgba(56, 184, 124, 0.18)'
+                            : 'rgba(40, 127, 245, 0.18)'
+                        }
                         stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
-                        strokeWidth="0.45"
+                        strokeWidth="0.65"
                       />
-                    ))}
-                  </>
+                      {[
+                        detectedCorners.topLeft,
+                        detectedCorners.topRight,
+                        detectedCorners.bottomRight,
+                        detectedCorners.bottomLeft,
+                      ].map((pt, idx) => (
+                        <circle
+                          key={idx}
+                          cx={pt.x * 100}
+                          cy={pt.y * 100}
+                          r="1.3"
+                          fill="#FFFFFF"
+                          stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
+                          strokeWidth="0.45"
+                        />
+                      ))}
+                    </>
+                  )}
+                </svg>
+              </div>
+            ) : (
+              /* Browser / PWA WebView fallback: Aspect-matched <video> + SVG overlay */
+              <div
+                className="relative flex items-center justify-center"
+                style={{
+                  aspectRatio: String(videoAspect),
+                  width: `min(100cqw, calc(100cqh * ${videoAspect}))`,
+                  height: `min(100cqh, calc(100cqw / ${videoAspect}))`,
+                }}
+              >
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  autoPlay
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setVideoAspect(v.videoWidth / v.videoHeight);
+                    }
+                  }}
+                  onClick={() => capabilities?.hasFocusMode && void handleTapFocus(0.5, 0.5)}
+                  className="w-full h-full object-contain"
+                />
+
+                {shutterFlash && (
+                  <div className="pointer-events-none absolute inset-0 bg-white/80 transition-opacity" />
                 )}
-              </svg>
-            </div>
+
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 w-full h-full"
+                >
+                  {!detectedCorners && (
+                    <g stroke="rgba(255,255,255,0.55)" strokeWidth="0.45" fill="none">
+                      <path d="M12 20 V12 H20" />
+                      <path d="M80 12 H88 V20" />
+                      <path d="M12 80 V88 H20" />
+                      <path d="M88 80 V88 H80" />
+                    </g>
+                  )}
+
+                  {detectedCorners && (
+                    <>
+                      <polygon
+                        points={polygonPoints}
+                        fill={
+                          guidanceStatus === 'READY TO CAPTURE'
+                            ? 'rgba(56, 184, 124, 0.18)'
+                            : 'rgba(40, 127, 245, 0.18)'
+                        }
+                        stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
+                        strokeWidth="0.65"
+                      />
+                      {[
+                        detectedCorners.topLeft,
+                        detectedCorners.topRight,
+                        detectedCorners.bottomRight,
+                        detectedCorners.bottomLeft,
+                      ].map((pt, idx) => (
+                        <circle
+                          key={idx}
+                          cx={pt.x * 100}
+                          cy={pt.y * 100}
+                          r="1.3"
+                          fill="#FFFFFF"
+                          stroke={guidanceStatus === 'READY TO CAPTURE' ? '#38B87C' : '#287FF5'}
+                          strokeWidth="0.45"
+                        />
+                      ))}
+                    </>
+                  )}
+                </svg>
+              </div>
+            )}
 
             {/* Clean White Floating Guidance Card */}
             <div className="absolute top-3 inset-x-3 flex flex-col items-center gap-2 pointer-events-none">
@@ -1095,7 +1573,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                 )}
               </div>
 
-              {/* Immediate non-blocking device camera & gallery controls while live stream initializes */}
+              {/* Immediate non-blocking fallback controls while camera initializes */}
               {initializing && (
                 <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-2xl bg-white border border-[#E8EDF4] px-3 py-2 shadow-lg">
                   <button
@@ -1104,7 +1582,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
                     className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] px-3.5 py-2 text-xs font-semibold text-white min-h-[38px]"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                    {nativeAndroid ? 'Kamera Native' : 'Buka Kamera HP'}
+                    {nativeAndroid ? 'Kamera Sistem' : 'Buka Kamera HP'}
                   </button>
                   <button
                     type="button"
@@ -1118,32 +1596,58 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
               )}
             </div>
 
-            {/* Hardware Zoom Control */}
-            {capabilities?.hasZoom && !initializing && (
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 rounded-2xl bg-white border border-[#E8EDF4] px-4 py-2 shadow-soft">
-                <ZoomIn className="w-4 h-4 text-[#287FF5] shrink-0" />
-                <input
-                  type="range"
-                  min={capabilities.zoomMin}
-                  max={capabilities.zoomMax}
-                  step={capabilities.zoomStep}
-                  value={zoom}
-                  onChange={(e) => void handleZoomChange(Number(e.target.value))}
-                  aria-label="Zoom kamera"
-                  className="w-32 accent-[#287FF5]"
-                />
-                <span className="font-mono text-xs tabular-nums font-semibold text-[#172033] w-9 text-right">
-                  {zoom.toFixed(1)}×
-                </span>
-              </div>
-            )}
+            {/* Hardware Zoom & Exposure Controls (stopPropagation so dragging sliders never triggers tap-to-focus) */}
+            {(capabilities?.hasZoom || (engineMode === 'camerax' && cameraXState?.hasExposure)) &&
+              !initializing && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-3 left-1/2 -translate-x-1/2 flex flex-wrap items-center justify-center gap-3 rounded-2xl bg-white/95 border border-[#E8EDF4] px-3.5 py-2 shadow-soft max-w-[92%]"
+                >
+                  {capabilities?.hasZoom && (
+                    <div className="flex items-center gap-2">
+                      <ZoomIn className="w-4 h-4 text-[#287FF5] shrink-0" />
+                      <input
+                        type="range"
+                        min={capabilities.zoomMin}
+                        max={capabilities.zoomMax}
+                        step={capabilities.zoomStep}
+                        value={zoom}
+                        onChange={(e) => void handleZoomChange(Number(e.target.value))}
+                        aria-label="Zoom kamera"
+                        className="w-24 sm:w-28 accent-[#287FF5]"
+                      />
+                      <span className="font-mono text-xs tabular-nums font-semibold text-[#172033] w-8 text-right">
+                        {zoom.toFixed(1)}×
+                      </span>
+                    </div>
+                  )}
+
+                  {engineMode === 'camerax' &&
+                    cameraXState?.hasExposure &&
+                    cameraXState.maxExposure > cameraXState.minExposure && (
+                      <div className="flex items-center gap-2 border-l border-[#E8EDF4] pl-3">
+                        <SunMedium className="w-4 h-4 text-[#F2B94B] shrink-0" />
+                        <input
+                          type="range"
+                          min={cameraXState.minExposure}
+                          max={cameraXState.maxExposure}
+                          step={1}
+                          value={exposure}
+                          onChange={(e) => void handleExposureChange(Number(e.target.value))}
+                          aria-label="Eksposur kamera"
+                          className="w-20 accent-[#F2B94B]"
+                        />
+                      </div>
+                    )}
+                </div>
+              )}
           </div>
         )}
       </div>
 
-      {/* Multi-Page / Batch Captured Strip */}
+      {/* Multi-Page / Batch Captured Strip (Always opaque white/off-white) */}
       {capturedPages.length > 0 && (
-        <div className="shrink-0 bg-[#F7F9FC] border-t border-[#E8EDF4] px-4 py-2.5 flex items-center gap-2.5 overflow-x-auto no-scrollbar">
+        <div className="shrink-0 bg-[#F7F9FC] border-t border-[#E8EDF4] px-4 py-2.5 flex items-center gap-2.5 overflow-x-auto no-scrollbar z-20">
           {capturedPages.map((pg, index) => (
             <div key={pg.id} className="relative shrink-0">
               <img
@@ -1174,7 +1678,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         captureMode={captureMode}
         onChangeMode={(mode) => {
           setCaptureMode(mode);
-          if (mode === 'batch' && engineMode === 'live') setAutoCapture(true);
+          if (mode === 'batch' && isLiveOrCameraX) setAutoCapture(true);
         }}
         capturedCount={capturedPages.length}
         lastThumbnail={capturedPages[capturedPages.length - 1]?.originalImage}

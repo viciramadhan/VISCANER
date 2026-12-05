@@ -133,6 +133,11 @@ jobs:
       - name: Grant Gradle Wrapper execute permission
         run: chmod +x android/gradlew
 
+      - name: Run Android Unit Tests (Gradle testDebugUnitTest)
+        id: gradle_unit_tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
       - name: Build Debug APK (Gradle assembleDebug)
         id: gradle_debug
         working-directory: android
@@ -266,6 +271,7 @@ jobs:
           ST_OPENCV: ${{ steps.opencv.outputs.bundled || 'false' }}
           ST_BUILD: ${{ steps.build.outcome }}
           ST_SYNC: ${{ steps.sync.outcome }}
+          ST_GRADLE_UNIT: ${{ steps.gradle_unit_tests.outcome }}
           ST_GRADLE_DEBUG: ${{ steps.gradle_debug.outcome }}
           ST_VERIFY_APK: ${{ steps.verify_apk.outcome }}
           ST_UPLOAD_DEBUG: ${{ steps.upload_debug.outcome }}
@@ -292,7 +298,8 @@ jobs:
             echo "| 3. Unit Tests (\`bun run test\`) | **$(fmt "$ST_TEST")** |"
             echo "| 4. Vite Production Build (\`bun run build\`) | **$(fmt "$ST_BUILD")** |"
             echo "| 5. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
-            echo "| 6. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
+            echo "| 6. Android Unit Tests (\`./gradlew testDebugUnitTest\`) | **$(fmt "$ST_GRADLE_UNIT")** |"
+            echo "| 7. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
             echo "| 7. APK Integrity & Package ID Check (\`com.aidocumentscanner.app\`) | **$(fmt "$ST_VERIFY_APK")** |"
             echo "| 8. Debug APK Artifact Upload (\`AI_DOCUMENT_SCANNER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
             echo "| 9. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
