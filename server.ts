@@ -71,6 +71,24 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   };
 }
 
+function parseModelJson<T>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const withoutFences = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(withoutFences) as T;
+  } catch {
+    const start = withoutFences.indexOf('{');
+    const end = withoutFences.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(withoutFences.slice(start, end + 1)) as T;
+    }
+    throw new Error('Model tidak mengembalikan JSON yang valid.');
+  }
+}
+
 async function createServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -104,9 +122,14 @@ async function createServer() {
     }
   }
 
+  const isAllowedOrigin = (origin: string): boolean => {
+    if (allowedOrigins.has(origin)) return true;
+    return /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin);
+  };
+
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && allowedOrigins.has(origin)) {
+    if (origin && isAllowedOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -274,7 +297,7 @@ async function createServer() {
         return res.status(502).json({ error: 'Respons OCR kosong dari layanan AI.' });
       }
 
-      const parsed = JSON.parse(rawJson) as {
+      const parsed = parseModelJson<{
         rawText?: string;
         structuredText?: string;
         structuredContent?: {
@@ -287,7 +310,7 @@ async function createServer() {
         ocrStatus?: string;
         confidenceNote?: string;
         detectedLanguage?: string;
-      };
+      }>(rawJson);
 
       const rawText = parsed.rawText ?? '';
       const structuredText = parsed.structuredText || rawText;
@@ -338,6 +361,7 @@ async function createServer() {
         detectedLanguage: parsed.detectedLanguage || 'Indonesia / Inggris',
       });
     } catch (err) {
+      console.error('[VISCANER /api/ocr]', err instanceof Error ? err.message : String(err));
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }
@@ -412,13 +436,18 @@ async function createServer() {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const rawSummary = (response.text ?? '').trim();
+      if (!rawSummary) {
+        return res.status(502).json({ error: 'Respons ringkasan kosong dari layanan AI.' });
+      }
+
+      const parsed = parseModelJson<{
         summary?: string;
         keyPoints?: string[];
         actionItems?: string[];
         detectedDates?: string[];
         documentType?: string;
-      };
+      }>(rawSummary);
 
       return res.json({
         summary: parsed.summary || 'Ringkasan tidak tersedia.',
@@ -428,6 +457,7 @@ async function createServer() {
         documentType: parsed.documentType || safeType || 'Other',
       });
     } catch (err) {
+      console.error('[VISCANER /api/ai/summarize]', err instanceof Error ? err.message : String(err));
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }
@@ -468,6 +498,7 @@ async function createServer() {
         cleanedText: (response.text ?? text).trim(),
       });
     } catch (err) {
+      console.error('[VISCANER /api/ai/cleanup]', err instanceof Error ? err.message : String(err));
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }

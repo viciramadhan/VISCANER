@@ -905,11 +905,15 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
             </div>
           </div>
         ) : (
-          <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
-            {/* Aspect-matched video + SVG overlay box so blue quad always aligns with the actual video frame */}
+          <div className="relative w-full h-full flex items-center justify-center overflow-hidden [container-type:size]">
+            {/* Exact fitted video + SVG overlay box so blue quad always aligns 1:1 with the rendered video frame */}
             <div
-              className="relative max-w-full max-h-full w-auto h-full flex items-center justify-center"
-              style={{ aspectRatio: String(videoAspect) }}
+              className="relative flex items-center justify-center"
+              style={{
+                aspectRatio: String(videoAspect),
+                width: `min(100cqw, calc(100cqh * ${videoAspect}))`,
+                height: `min(100cqh, calc(100cqw / ${videoAspect}))`,
+              }}
             >
               <video
                 ref={videoRef}

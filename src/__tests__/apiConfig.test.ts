@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   getApiBaseUrl,
+  normalizeBaseUrl,
   resolveApiUrl,
   saveCustomApiBaseUrl,
 } from '../services/apiConfig';
@@ -37,6 +38,14 @@ describe('API Proxy Config (Android APK & Web)', () => {
     expect(res.ok).toBe(true);
     expect(res.normalized).toBe('https://scanner-backend.example.run.app');
     expect(resolveApiUrl('/api/ocr')).toBe('https://scanner-backend.example.run.app/api/ocr');
+  });
+
+  it('unwraps accidental Google redirect URLs and rejects bare google.com hosts', () => {
+    const wrapped =
+      'https://www.google.com/url?sa=E&q=https%3A%2F%2Fais-pre-example.asia-east1.run.app';
+    expect(normalizeBaseUrl(wrapped, false)).toBe('https://ais-pre-example.asia-east1.run.app');
+    expect(normalizeBaseUrl('https://www.google.com/url', false)).toBe('');
+    expect(normalizeBaseUrl('https://www.google.com', false)).toBe('');
   });
 
   it('rejects insecure HTTP remote URLs and unsafe schemes', () => {

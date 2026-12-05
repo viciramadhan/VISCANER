@@ -11,11 +11,30 @@ export interface AiServiceStatusResult {
   message: string;
 }
 
-function normalizeBaseUrl(raw: string, allowLocalDevHttp = IS_DEV_BUILD): string {
+export function normalizeBaseUrl(
+  raw: string,
+  allowLocalDevHttp = IS_DEV_BUILD,
+  depth = 0
+): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
+  if (!trimmed || depth > 2) return '';
   try {
     const parsed = new URL(trimmed);
+
+    // Unwrap accidental Google redirect links (e.g. https://www.google.com/url?sa=E&q=https%3A%2F%2F...)
+    if (
+      (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
+      parsed.pathname === '/url'
+    ) {
+      const target = parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
+      return target ? normalizeBaseUrl(target, allowLocalDevHttp, depth + 1) : '';
+    }
+
+    // Reject bare Google search/redirector domains as API backends
+    if (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') {
+      return '';
+    }
+
     const isHttps = parsed.protocol === 'https:';
     const isLocalDev =
       allowLocalDevHttp &&
@@ -83,6 +102,12 @@ export function getApiBaseUrl(): string {
     if (custom) return custom;
   }
 
+  // On Web/Preview browsers, the frontend and Express API share the exact same origin.
+  // Ignore build-time VITE_API_BASE_URL (intended for Android APK) so Preview/Web always hits /api/* cleanly.
+  if (!Capacitor.isNativePlatform()) {
+    return '';
+  }
+
   const envUrl = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL || '', IS_DEV_BUILD);
   if (envUrl) return envUrl;
 
@@ -96,7 +121,7 @@ export function isApiProxyConfigured(): boolean {
 
 /**
  * Resolves a backend API path (e.g. "/api/ocr") for both Web/PWA and Android Capacitor APK.
- * On Web/PWA: uses same-origin relative path unless an override base URL is set.
+ * On Web/PWA: uses same-origin relative path unless an explicit dev localStorage override is set.
  * On Android APK: resolves strictly against the build-configured HTTPS backend proxy URL
  * so GEMINI_API_KEY never ships inside the APK.
  */
