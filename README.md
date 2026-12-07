@@ -79,7 +79,7 @@ Verified directly against [`package.json`](./package.json), [`capacitor.config.t
 ## Architecture
 
 1. **Frontend Application (`src/`):** Single-page React 19 application managing camera capture, document editing, preview, OCR editing, PDF tools, library organization, and settings.
-2. **Android Runtime (`android/`, `capacitor.config.ts`):** Wraps the compiled `dist/` bundle inside a Capacitor 7 Android WebView (`https://localhost`, `com.aidocumentscanner.app`) and bridges Android Back navigation, Status Bar, Splash Screen, Keyboard resizing, Filesystem writes, and native Share Sheet.
+2. **Android Runtime (`android/`, `capacitor.config.ts`):** Wraps the compiled `dist/` bundle inside a Capacitor 7 Android WebView (`https://localhost`, `com.viciramadhan.viscaner`) and bridges Android Back navigation, Status Bar, Splash Screen, Keyboard resizing, Filesystem writes, and native Share Sheet.
 3. **Local Document Storage (`src/services/dbService.ts`):** Stores documents, page images, OCR results, folders, backup metadata, and user preferences locally in IndexedDB (`viscaner-local-db`, schema v2).
 4. **Vision & PDF Processing (`src/services/visionService.ts`, `imageProcessor.ts`, `pdfService.ts`):** Executes corner detection, perspective warps, filters, and PDF generation/merge/split/rotate/optimize directly on the client device.
 5. **Backend API Proxy (`server.ts`):** Express server serving the web app and exposing `/api/health`, `/api/ocr`, `/api/ai/summarize`, and `/api/ai/cleanup` with payload validation and CORS origin checks.
@@ -232,7 +232,7 @@ Latest verified automated build & QA baseline:
 | Capacitor Sync (`bunx cap sync android`) | **PASS** (7 Android plugins) |
 | Gradle Debug Build (`./gradlew assembleDebug`) | **PASS** |
 | APK Integrity Verification (`unzip -t`, manifest, web assets) | **PASS** |
-| Package ID (`aapt2 dump badging`) | `com.aidocumentscanner.app` |
+| Package ID (`aapt2 dump badging`) | `com.viciramadhan.viscaner` |
 
 ### Physical Device Testing Still Required
 
@@ -277,7 +277,7 @@ VISCANER/
 ├── .github/
 │   └── workflows/
 │       └── android-build.yml          # Automated Bun + Capacitor + Gradle APK/AAB pipeline
-├── android/                           # Capacitor 7 Android native project (com.aidocumentscanner.app)
+├── android/                           # Capacitor 7 Android native project (com.viciramadhan.viscaner)
 │   ├── app/
 │   │   ├── build.gradle
 │   │   └── src/main/

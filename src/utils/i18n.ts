@@ -1,7 +1,7 @@
 import type { AppLanguage, NavTab } from '../types/document';
 
-export const APP_VERSION = '2.0.0';
-export const ANDROID_PACKAGE_ID = 'com.aidocumentscanner.app';
+export const APP_VERSION = '2.2.0';
+export const ANDROID_PACKAGE_ID = 'com.viciramadhan.viscaner';
 
 const DICTIONARY = {
   id: {

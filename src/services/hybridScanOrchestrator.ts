@@ -20,8 +20,10 @@ import {
   getDocumentClassLabel,
 } from './documentScanEngine';
 import { rotateAndFlipCanvas, runAdaptivePipelineOffThread } from './imageProcessor';
+import { buildApiSecurityHeaders } from './integrityBridge';
 import {
   checkOnDeviceOnnxCapabilities,
+  isOnDeviceOnnxModelReady,
   runOnDeviceOnnxRestoration,
 } from './onnxRestorationBridge';
 import { warpPerspectiveDocument } from './visionService';
@@ -573,22 +575,28 @@ async function requestServerAiRestoration(
 
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const serializedBody = JSON.stringify({
+    imageBase64,
+    mimeType,
+    localMetrics: {
+      blurScore: metrics.blurScore,
+      shadowSeverity: metrics.shadowSeverity,
+      noiseScore: metrics.noiseScore,
+      glareRatio: metrics.glareRatio,
+      textRegionContrast: metrics.textRegionContrast,
+      chromaRatio: metrics.chromaRatio,
+    },
+  });
   try {
+    const securityHeaders = await buildApiSecurityHeaders('POST', '/api/ai/restore', serializedBody);
     const res = await fetch(endpointUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({
-        imageBase64,
-        mimeType,
-        localMetrics: {
-          blurScore: metrics.blurScore,
-          shadowSeverity: metrics.shadowSeverity,
-          noiseScore: metrics.noiseScore,
-          glareRatio: metrics.glareRatio,
-          textRegionContrast: metrics.textRegionContrast,
-          chromaRatio: metrics.chromaRatio,
-        },
-      }),
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...securityHeaders,
+      },
+      body: serializedBody,
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -784,9 +792,9 @@ export async function runHybridDocumentScan(
   if (allowAi && plan.shouldInvokeAi) {
     const aiStart = nowMs();
 
-    // Priority A: Native Android ONNX Runtime Mobile (if on Android AND .onnx weights bundled)
+    // Priority A: Native Android ONNX Runtime Mobile (ONLY if a real non-empty .onnx model file exists)
     const onnxCap = await checkOnDeviceOnnxCapabilities();
-    if (onnxCap.supported && onnxCap.modelAvailable) {
+    if (isOnDeviceOnnxModelReady(onnxCap)) {
       const base64Part = alignedOriginalDataUrl.split(',')[1] || '';
       const onnxRes = await runOnDeviceOnnxRestoration({
         imageBase64: base64Part,

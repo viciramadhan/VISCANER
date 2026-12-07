@@ -336,14 +336,14 @@ describe('WP-AI-01: Model Benchmark Registry, Native Android ONNX & Server Contr
 
   it('registers OnnxDocumentRestorationPlugin in Android project with ORT Mobile dependency without breaking CameraX', () => {
     const mainAct = readFileSync(
-      resolve(process.cwd(), 'android/app/src/main/java/com/aidocumentscanner/app/MainActivity.java'),
+      resolve(process.cwd(), 'android/app/src/main/java/com/viciramadhan/viscaner/MainActivity.java'),
       'utf8'
     );
     const buildGradle = readFileSync(resolve(process.cwd(), 'android/app/build.gradle'), 'utf8');
     const pluginKt = readFileSync(
       resolve(
         process.cwd(),
-        'android/app/src/main/java/com/aidocumentscanner/app/restoration/OnnxDocumentRestorationPlugin.kt'
+        'android/app/src/main/java/com/viciramadhan/viscaner/restoration/OnnxDocumentRestorationPlugin.kt'
       ),
       'utf8'
     );

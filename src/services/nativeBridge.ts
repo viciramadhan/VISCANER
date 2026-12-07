@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Directory, Filesystem } from '@capacitor/filesystem';
@@ -6,6 +6,27 @@ import { Keyboard } from '@capacitor/keyboard';
 import { Share } from '@capacitor/share';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { StatusBar, Style } from '@capacitor/status-bar';
+
+interface NativePhotoPickerImage {
+  dataUrl?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  filePath?: string;
+}
+
+interface NativePhotoPickerResult {
+  status: 'ok' | 'cancelled' | 'error';
+  images?: NativePhotoPickerImage[];
+  message?: string;
+}
+
+interface PhotoPickerPluginInterface {
+  isAvailable(): Promise<{ available: boolean; systemPhotoPickerAvailable: boolean }>;
+  pickImages(options?: { multiple?: boolean; limit?: number }): Promise<NativePhotoPickerResult>;
+}
+
+const PhotoPickerNative = registerPlugin<PhotoPickerPluginInterface>('PhotoPicker');
 
 export function isNativePlatform(): boolean {
   return Capacitor.isNativePlatform();
@@ -323,59 +344,59 @@ async function webPathToDataUrl(webPath: string): Promise<string> {
 }
 
 /**
- * Opens Android's native photo picker via @capacitor/camera, avoiding WebView
- * <input type="file"> OEM inconsistencies. Returns 'unsupported' on web so callers
- * cleanly use standard file input.
+ * Opens Android's native System Photo Picker (ActivityResultContracts.PickVisualMedia /
+ * PickMultipleVisualMedia via PhotoPickerPlugin), requiring ZERO broad gallery permissions
+ * (no READ_MEDIA_IMAGES). Returns 'unsupported' on web so callers cleanly use standard file input.
  */
 export async function pickNativeAndroidGalleryImages(
-  multiple = true
+  multiple = true,
+  limit = 10
 ): Promise<NativeGalleryPickResult> {
   if (!isNativeAndroid()) {
     return { status: 'unsupported', dataUrls: [] };
   }
 
   try {
-    if (multiple && typeof Camera.pickImages === 'function') {
-      const result = await Camera.pickImages({
-        quality: 92,
-        limit: 10,
-        correctOrientation: true,
-      });
-      const photos = result.photos ?? [];
-      if (photos.length === 0) {
-        return { status: 'cancelled', dataUrls: [] };
-      }
-      const dataUrls: string[] = [];
-      for (const p of photos) {
-        if (p.webPath) {
-          dataUrls.push(await webPathToDataUrl(p.webPath));
-        }
-      }
-      return dataUrls.length > 0
-        ? { status: 'ok', dataUrls }
-        : { status: 'error', dataUrls: [], message: 'Tidak ada gambar yang berhasil dimuat.' };
+    const pickerResult = await PhotoPickerNative.pickImages({
+      multiple,
+      limit: Math.max(1, Math.min(20, limit)),
+    });
+
+    if (pickerResult.status === 'cancelled') {
+      return { status: 'cancelled', dataUrls: [] };
     }
 
-    const single = await Camera.getPhoto({
-      source: CameraSource.Photos,
-      resultType: CameraResultType.DataUrl,
-      quality: 92,
-      correctOrientation: true,
-      allowEditing: false,
-    });
-    if (single.dataUrl) {
-      return { status: 'ok', dataUrls: [single.dataUrl] };
+    if (pickerResult.status === 'ok') {
+      const dataUrls = (pickerResult.images ?? [])
+        .map((img) => img.dataUrl)
+        .filter((d): d is string => typeof d === 'string' && d.startsWith('data:image/'));
+      if (dataUrls.length > 0) {
+        return { status: 'ok', dataUrls };
+      }
+      return {
+        status: 'error',
+        dataUrls: [],
+        message: 'Tidak ada gambar valid yang berhasil dimuat dari Photo Picker.',
+      };
     }
-    return { status: 'cancelled', dataUrls: [] };
+
+    return {
+      status: 'error',
+      dataUrls: [],
+      message: pickerResult.message || 'Gagal membuka Android Photo Picker.',
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err ?? '');
     if (/cancel|dismiss|no image|not selected/i.test(msg)) {
       return { status: 'cancelled', dataUrls: [] };
     }
+    if (/not implemented|unimplemented/i.test(msg)) {
+      return { status: 'unsupported', dataUrls: [] };
+    }
     return {
       status: 'error',
       dataUrls: [],
-      message: msg || 'Gagal membuka galeri Android.',
+      message: msg || 'Gagal membuka Android Photo Picker.',
     };
   }
 }

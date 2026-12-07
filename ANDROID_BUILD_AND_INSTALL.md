@@ -1,14 +1,14 @@
 # VISCANER Android — Build & Installation Guide
 
-Dokumen ini menjelaskan cara membangun dan menginstal aplikasi Android **VISCANER** (`com.aidocumentscanner.app`) dari source code Capacitor yang sudah dikonfigurasi.
+Dokumen ini menjelaskan cara membangun dan menginstal aplikasi Android **VISCANER** (`com.viciramadhan.viscaner`) dari source code Capacitor yang sudah dikonfigurasi.
 
 ## 1. Identitas & Konfigurasi Android
 
 - **App Name**: `VISCANER`
-- **Application ID**: `com.aidocumentscanner.app`
+- **Application ID**: `com.viciramadhan.viscaner`
 - **Version**: `1.0` (`versionCode: 1`)
 - **Capacitor**: `v7.4.x` (`@capacitor/core`, `@capacitor/android`, `@capacitor/app`, `@capacitor/camera`, `@capacitor/filesystem`, `@capacitor/keyboard`, `@capacitor/share`, `@capacitor/splash-screen`, `@capacitor/status-bar`)
-- **Android SDK**: `minSdkVersion 23` (Android 6.0+), `compileSdkVersion 35`, `targetSdkVersion 35` (Android 15)
+- **Android SDK**: `minSdkVersion 23` (Android 6.0+), `compileSdkVersion 36`, `targetSdkVersion 36` (Android 16)
 - **Web Dir**: `dist` (`androidScheme: 'https'`)
 
 ## 2. Arsitektur Keamanan Gemini AI OCR di APK

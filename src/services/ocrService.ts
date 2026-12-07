@@ -1,5 +1,6 @@
 import type { DocumentAiSummary, PageOcrResult } from '../types/document';
 import { resolveApiUrl } from './apiConfig';
+import { buildApiSecurityHeaders } from './integrityBridge';
 
 const REQUEST_TIMEOUT_MS = 35_000;
 const OCR_MAX_SIDE_PX = 2200;
@@ -103,25 +104,29 @@ async function fetchJsonWithRetry<T>(
   }
 
   const url = resolveApiUrl(path);
+  const serializedBody = JSON.stringify(body);
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
+      const securityHeaders = await buildApiSecurityHeaders('POST', path, serializedBody);
       const response = await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          ...securityHeaders,
         },
-        body: JSON.stringify(body),
+        body: serializedBody,
         signal: controller.signal,
       });
 
       const contentType = response.headers?.get?.('content-type') || '';
       const payload = (await response.json().catch(() => ({}))) as {
         error?: string;
+        code?: string;
       } & T;
 
       if (!response.ok) {
@@ -134,8 +139,15 @@ async function fetchJsonWithRetry<T>(
           payload.error ||
           (response.status === 503
             ? 'Layanan AI OCR sedang tidak tersedia pada server saat ini.'
-            : `Permintaan AI gagal dengan kode status ${response.status}.`);
+            : response.status === 429
+              ? 'Batas permintaan AI OCR tercapai. Tunggu sebentar lalu coba lagi.'
+              : `Permintaan AI gagal dengan kode status ${response.status}.`);
+        const isQuotaOrRateBlocked =
+          response.status === 429 &&
+          typeof payload.code === 'string' &&
+          /(QUOTA|RATE_LIMITED|DUPLICATE_REQUEST)/i.test(payload.code);
         if (
+          isQuotaOrRateBlocked ||
           (response.status >= 400 && response.status < 500 && response.status !== 429) ||
           response.status === 503
         ) {

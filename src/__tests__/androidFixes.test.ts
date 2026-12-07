@@ -174,8 +174,8 @@ describe('VISCANER Language, Crop Validation & Complete Rebranding Verification'
     expect(en.nav.settings).toBe('Settings');
     expect(id.aboutTitle).toContain('VISCANER');
     expect(en.aboutTitle).toContain('VISCANER');
-    expect(APP_VERSION).toBe('2.0.0');
-    expect(ANDROID_PACKAGE_ID).toBe('com.aidocumentscanner.app');
+    expect(APP_VERSION).toBe('2.2.0');
+    expect(ANDROID_PACKAGE_ID).toBe('com.viciramadhan.viscaner');
   });
 
   it('validates quadrilateral crop corners to reject collapsed or inverted polygons', () => {
@@ -209,11 +209,11 @@ describe('VISCANER Language, Crop Validation & Complete Rebranding Verification'
     const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 
     expect(stringsXml).toContain('<string name="app_name">VISCANER</string>');
-    expect(stringsXml).toContain('<string name="package_name">com.aidocumentscanner.app</string>');
+    expect(stringsXml).toContain('<string name="package_name">com.viciramadhan.viscaner</string>');
     expect(stringsXml).not.toMatch(/AI Document Scanner/i);
 
     expect(capConfig).toContain("appName: 'VISCANER'");
-    expect(capConfig).toContain("appId: 'com.aidocumentscanner.app'");
+    expect(capConfig).toContain("appId: 'com.viciramadhan.viscaner'");
     expect(capConfig).toContain('captureInput: false');
 
     expect(indexHtml).toContain('<title>VISCANER');

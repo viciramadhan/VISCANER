@@ -14,11 +14,11 @@ def releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: keystoreProper
 def hasReleaseSigning = releaseStoreFilePath && releaseStorePassword && releaseKeyAlias && releaseKeyPassword && file(releaseStoreFilePath).exists()
 
 android {
-    namespace "com.aidocumentscanner.app"
+    namespace "com.viciramadhan.viscaner"
     compileSdk rootProject.ext.compileSdkVersion
 
     defaultConfig {
-        applicationId "com.aidocumentscanner.app"
+        applicationId "com.viciramadhan.viscaner"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
@@ -61,9 +61,9 @@ android {
     applicationVariants.all { variant ->
         variant.outputs.all {
             if (variant.buildType.name == "debug") {
-                outputFileName = "AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk"
+                outputFileName = "VISCANER_V1.0_DEBUG.apk"
             } else if (variant.buildType.name == "release") {
-                outputFileName = "AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk"
+                outputFileName = "VISCANER_V1.0_RELEASE.apk"
             }
         }
     }
@@ -101,6 +101,7 @@ dependencies {
     implementation "androidx.exifinterface:exifinterface:$androidxExifInterfaceVersion"
     implementation "androidx.concurrent:concurrent-futures:$androidxConcurrentFuturesVersion"
     implementation "com.microsoft.onnxruntime:onnxruntime-android:$onnxRuntimeVersion"
+    implementation "com.google.android.play:integrity:$playIntegrityVersion"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

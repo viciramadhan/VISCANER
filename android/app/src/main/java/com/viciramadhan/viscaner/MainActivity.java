@@ -1,0 +1,27 @@
+package com.viciramadhan.viscaner;
+
+import android.os.Bundle;
+import android.webkit.WebSettings;
+import com.getcapacitor.BridgeActivity;
+import com.viciramadhan.viscaner.camerax.CameraXScannerPlugin;
+import com.viciramadhan.viscaner.integrity.PlayIntegrityPlugin;
+import com.viciramadhan.viscaner.picker.PhotoPickerPlugin;
+import com.viciramadhan.viscaner.restoration.OnnxDocumentRestorationPlugin;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        registerPlugin(CameraXScannerPlugin.class);
+        registerPlugin(OnnxDocumentRestorationPlugin.class);
+        registerPlugin(PhotoPickerPlugin.class);
+        registerPlugin(PlayIntegrityPlugin.class);
+        super.onCreate(savedInstanceState);
+
+        if (this.bridge != null && this.bridge.getWebView() != null) {
+            WebSettings settings = this.bridge.getWebView().getSettings();
+            settings.setDomStorageEnabled(true);
+            settings.setMediaPlaybackRequiresUserGesture(false);
+            settings.setAllowFileAccess(false);
+        }
+    }
+}

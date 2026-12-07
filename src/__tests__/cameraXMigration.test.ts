@@ -55,20 +55,20 @@ describe('VISCANER CameraX Native Migration & Engine Selection', () => {
 
   it('registers CameraXScannerPlugin in MainActivity and enforces safe CameraX background frame lifecycle', () => {
     const mainActivity = fs.readFileSync(
-      path.join(root, 'android/app/src/main/java/com/aidocumentscanner/app/MainActivity.java'),
+      path.join(root, 'android/app/src/main/java/com/viciramadhan/viscaner/MainActivity.java'),
       'utf8'
     );
     const pluginSrc = fs.readFileSync(
       path.join(
         root,
-        'android/app/src/main/java/com/aidocumentscanner/app/camerax/CameraXScannerPlugin.kt'
+        'android/app/src/main/java/com/viciramadhan/viscaner/camerax/CameraXScannerPlugin.kt'
       ),
       'utf8'
     );
     const analyzerSrc = fs.readFileSync(
       path.join(
         root,
-        'android/app/src/main/java/com/aidocumentscanner/app/camerax/CameraXFrameAnalyzer.kt'
+        'android/app/src/main/java/com/viciramadhan/viscaner/camerax/CameraXFrameAnalyzer.kt'
       ),
       'utf8'
     );

@@ -1,17 +1,66 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { createStrictCorsMiddleware, type CorsConfigOptions } from './src/server/cors';
+import { PersistentQuotaStore, type QuotaLimitsConfig } from './src/server/quotaStore';
+import { createRateLimiter, extractClientIp, hashIdentifier } from './src/server/rateLimit';
+import {
+  createPlayIntegrityMiddleware,
+  isPlayIntegrityServerConfigured,
+  type PlayIntegrityDecoderFn,
+  type PlayIntegrityPolicy,
+} from './src/server/playIntegrity';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.NODE_ENV === 'production'
+    ? Number(process.env.PORT) || 3000
+    : Number(process.env.DEFAULT_APP_PORT) || 3000;
 const OCR_MODEL = 'gemini-4-hydrogen';
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 24 * 1024 * 1024;
 const MAX_TEXT_LENGTH = 150_000;
+const API_REQUEST_TIMEOUT_MS = 45_000;
+
+export interface CreateAppOptions {
+  cors?: CorsConfigOptions;
+  quotaStorePath?: string;
+  quotaLimits?: Partial<QuotaLimitsConfig>;
+  rateLimit?: {
+    windowMs?: number;
+    maxGeneral?: number;
+    maxOcr?: number;
+    duplicateBurstWindowMs?: number;
+    maxDuplicateBurst?: number;
+  };
+  playIntegrity?: {
+    policy?: PlayIntegrityPolicy;
+    expectedPackageName?: string;
+    projectNumber?: string;
+    serviceAccountJson?: string;
+    allowedCertDigests?: string[];
+    maxTokenAgeMs?: number;
+    decoderFn?: PlayIntegrityDecoderFn;
+  };
+  /** Optional stub handler used in automated server security tests so tests never bill Gemini. */
+  testAiHandlers?: {
+    ocr?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    summarize?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    cleanup?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    restore?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+}
+
+function parsePositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 function isGeminiConfigured(): boolean {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -27,7 +76,7 @@ function getGeminiClient(): GoogleGenAI {
     apiKey,
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': 'viscaner-backend',
       },
     },
   });
@@ -89,57 +138,176 @@ function parseModelJson<T>(rawText: string): T {
   }
 }
 
-async function createServer() {
+export function createVisCanerApp(options: CreateAppOptions = {}): {
+  app: Express;
+  quotaStore: PersistentQuotaStore;
+} {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Strict payload size cap on JSON API bodies
   app.use(express.json({ limit: '25mb' }));
 
-  const extraOrigins = (process.env.ALLOWED_CORS_ORIGINS || '')
-    .split(',')
-    .map((raw) => {
-      const trimmed = raw.trim();
-      if (!trimmed) return '';
-      try {
-        return new URL(trimmed).origin;
-      } catch {
-        return '';
-      }
-    })
-    .filter(Boolean);
-  const allowedOrigins = new Set<string>([
-    'https://localhost',
-    'capacitor://localhost',
-    'http://localhost',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
-    ...extraOrigins,
-  ]);
-  if (process.env.APP_URL) {
-    try {
-      allowedOrigins.add(new URL(process.env.APP_URL).origin);
-    } catch {
-      // Ignore invalid APP_URL placeholder
+  // Handle oversized JSON payloads cleanly with HTTP 413 JSON
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (
+      err &&
+      typeof err === 'object' &&
+      'type' in err &&
+      (err as { type?: string }).type === 'entity.too.large'
+    ) {
+      return res.status(413).json({
+        error: 'Ukuran payload melebihi batas maksimum server (25 MB).',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
     }
-  }
+    return next(err);
+  });
 
-  const isAllowedOrigin = (origin: string): boolean => {
-    if (allowedOrigins.has(origin)) return true;
-    return /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin);
+  // Strict explicit-origin CORS (no *.run.app wildcard)
+  app.use('/api', createStrictCorsMiddleware(options.cors));
+
+  // Request timeout protection for API routes
+  app.use('/api', (_req, res, next) => {
+    const timer = setTimeout(() => {
+      if (!res.headersSent) {
+        res.status(504).json({
+          error: 'Permintaan ke layanan AI melebihi batas waktu server.',
+          code: 'GATEWAY_TIMEOUT',
+        });
+      }
+    }, API_REQUEST_TIMEOUT_MS);
+    res.on('finish', () => clearTimeout(timer));
+    res.on('close', () => clearTimeout(timer));
+    next();
+  });
+
+  // Persistent daily quota + Play Integrity replay nonce store (survives server restart)
+  const quotaStorePath =
+    options.quotaStorePath ||
+    process.env.QUOTA_STORE_PATH?.trim() ||
+    path.resolve(__dirname, '.viscaner-data', 'viscaner-quota.json');
+
+  const quotaLimits: QuotaLimitsConfig = {
+    dailyPerInstall:
+      options.quotaLimits?.dailyPerInstall ?? parsePositiveIntEnv('DAILY_QUOTA_PER_INSTALL', 40),
+    dailyPerIp: options.quotaLimits?.dailyPerIp ?? parsePositiveIntEnv('DAILY_QUOTA_PER_IP', 80),
+    dailyUnverifiedIp:
+      options.quotaLimits?.dailyUnverifiedIp ??
+      parsePositiveIntEnv('DAILY_QUOTA_UNVERIFIED_IP', 25),
+    dailyGlobal:
+      options.quotaLimits?.dailyGlobal ?? parsePositiveIntEnv('DAILY_QUOTA_GLOBAL', 2000),
   };
 
-  app.use('/api', (req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && isAllowedOrigin(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
-    }
-    if (req.method === 'OPTIONS') {
-      return res.status(204).end();
-    }
-    return next();
+  const quotaStore = new PersistentQuotaStore(quotaStorePath, quotaLimits);
+
+  // General API rate limiter
+  const generalRateLimiter = createRateLimiter({
+    windowMs: options.rateLimit?.windowMs ?? parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 60_000),
+    maxRequests:
+      options.rateLimit?.maxGeneral ?? parsePositiveIntEnv('RATE_LIMIT_MAX_GENERAL', 60),
+    duplicateBurstWindowMs: 0,
+    keyPrefix: 'api-general',
   });
+  app.use('/api', generalRateLimiter);
+
+  // Stricter rate limiter specifically for expensive Gemini OCR & AI endpoints
+  const aiRateLimiter = createRateLimiter({
+    windowMs: options.rateLimit?.windowMs ?? parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 60_000),
+    maxRequests: options.rateLimit?.maxOcr ?? parsePositiveIntEnv('RATE_LIMIT_MAX_OCR', 12),
+    duplicateBurstWindowMs: options.rateLimit?.duplicateBurstWindowMs ?? 15_000,
+    maxDuplicateBurst: options.rateLimit?.maxDuplicateBurst ?? 4,
+    keyPrefix: 'api-ai-ocr',
+    message:
+      'Terlalu banyak permintaan AI OCR dari jaringan ini. Tunggu sebentar lalu coba lagi.',
+  });
+
+  // Google Play Integrity verification middleware (with controlled sideload/web fallback)
+  const rawPolicy = (
+    options.playIntegrity?.policy ||
+    process.env.PLAY_INTEGRITY_POLICY ||
+    'optional'
+  )
+    .trim()
+    .toLowerCase();
+  const playIntegrityPolicy: PlayIntegrityPolicy = rawPolicy === 'strict' ? 'strict' : 'optional';
+
+  const expectedPackageName =
+    options.playIntegrity?.expectedPackageName ||
+    process.env.EXPECTED_ANDROID_PACKAGE_ID?.trim() ||
+    'com.viciramadhan.viscaner';
+
+  const projectNumber =
+    options.playIntegrity?.projectNumber ?? process.env.GOOGLE_CLOUD_PROJECT_NUMBER?.trim();
+  const serviceAccountJson =
+    options.playIntegrity?.serviceAccountJson ??
+    process.env.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON?.trim();
+  const allowedCertDigests =
+    options.playIntegrity?.allowedCertDigests ??
+    (process.env.PLAY_INTEGRITY_CERT_SHA256_DIGESTS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const playIntegrityConfigured = isPlayIntegrityServerConfigured({
+    projectNumber,
+    serviceAccountJson,
+    decoderFn: options.playIntegrity?.decoderFn,
+  });
+
+  const playIntegrityGuard = createPlayIntegrityMiddleware({
+    expectedPackageName,
+    policy: playIntegrityPolicy,
+    projectNumber,
+    serviceAccountJson,
+    allowedCertDigests,
+    maxTokenAgeMs: options.playIntegrity?.maxTokenAgeMs,
+    quotaStore,
+    decoderFn: options.playIntegrity?.decoderFn,
+  });
+
+  // Persistent daily quota enforcement middleware for AI endpoints
+  const dailyQuotaGuard = (req: Request, res: Response, next: NextFunction) => {
+    const ipHash = hashIdentifier(extractClientIp(req));
+    const auth = req.viscanerAuth ?? {
+      installId:
+        typeof req.headers['x-viscaner-install-id'] === 'string' &&
+        req.headers['x-viscaner-install-id'].trim()
+          ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
+          : `anon:${ipHash}`,
+      integrityVerified: false,
+      integrityMode: 'unverified_fallback' as const,
+    };
+
+    const quotaRes = quotaStore.consumeQuota({
+      installId: auth.installId,
+      ipKey: ipHash,
+      endpoint: req.path,
+      integrityVerified: auth.integrityVerified,
+    });
+
+    res.setHeader('X-Quota-Day', quotaRes.dayKey);
+    res.setHeader('X-Quota-Remaining-Install', String(quotaRes.remaining.install));
+    res.setHeader('X-Quota-Remaining-Global', String(quotaRes.remaining.global));
+
+    if (!quotaRes.allowed) {
+      if (quotaRes.retryAfterSec) {
+        res.setHeader('Retry-After', String(quotaRes.retryAfterSec));
+      }
+      return res.status(429).json({
+        error:
+          quotaRes.message ||
+          'Kuota harian layanan AI OCR telah tercapai. Silakan coba lagi besok.',
+        code: quotaRes.reason || 'DAILY_QUOTA_EXCEEDED',
+        retryAfterSec: quotaRes.retryAfterSec,
+      });
+    }
+
+    return next();
+  };
+
+  const aiProtectionChain = [aiRateLimiter, playIntegrityGuard, dailyQuotaGuard];
 
   const getValidatedRestorationModelUrl = (): string | null => {
     const raw = process.env.RESTORATION_MODEL_URL?.trim();
@@ -160,18 +328,28 @@ async function createServer() {
   };
 
   app.get('/api/health', (_req, res) => {
+    const today = quotaStore.getTodaySummary();
     res.json({
       ok: true,
       service: 'VISCANER',
-      version: '2.1.0',
-      aiConfigured: isGeminiConfigured(),
+      version: '2.2.0',
+      packageId: expectedPackageName,
+      aiConfigured: isGeminiConfigured() || Boolean(options.testAiHandlers),
       restorationEndpoint: true,
       externalRestorationModelConfigured: Boolean(getValidatedRestorationModelUrl()),
+      security: {
+        corsWildcardRemoved: true,
+        rateLimitEnabled: true,
+        quotaPersistent: true,
+        playIntegrityConfigured,
+        playIntegrityPolicy,
+        dailyQuotaGlobalRemaining: Math.max(0, today.globalLimit - today.globalUsed),
+      },
     });
   });
 
   // ENGINE 04: Real Multimodal OCR (RAW OCR + STRUCTURED OCR + Smart Extraction)
-  app.post('/api/ocr', async (req, res) => {
+  app.post('/api/ocr', ...aiProtectionChain, async (req, res) => {
     try {
       const { imageBase64, mimeType, pageNumber } = req.body as {
         imageBase64?: unknown;
@@ -191,6 +369,15 @@ async function createServer() {
       }
       const safePageNum =
         typeof pageNumber === 'number' && pageNumber > 0 ? Math.floor(pageNumber) : 1;
+
+      if (options.testAiHandlers?.ocr) {
+        const result = await options.testAiHandlers.ocr({
+          imageBase64,
+          mimeType: cleanMime,
+          pageNumber: safePageNum,
+        });
+        return res.json(result);
+      }
 
       const ai = getGeminiClient();
 
@@ -350,7 +537,6 @@ async function createServer() {
         ocrStatus = 'Partially Readable';
       }
 
-      // Filter smartFields so only genuinely populated values are returned
       const cleanedSmartFields: Record<string, string> = {};
       if (parsed.structuredContent?.smartFields) {
         for (const [k, v] of Object.entries(parsed.structuredContent.smartFields)) {
@@ -390,7 +576,7 @@ async function createServer() {
   });
 
   // ENGINE 04: AI Document Summary, Action Items & Detected Dates
-  app.post('/api/ai/summarize', async (req, res) => {
+  app.post('/api/ai/summarize', ...aiProtectionChain, async (req, res) => {
     try {
       const { text, documentName, documentType } = req.body as {
         text?: unknown;
@@ -403,6 +589,11 @@ async function createServer() {
       }
       if (text.length > MAX_TEXT_LENGTH) {
         return res.status(413).json({ error: 'Teks dokumen terlalu panjang untuk dirangkum.' });
+      }
+
+      if (options.testAiHandlers?.summarize) {
+        const result = await options.testAiHandlers.summarize({ text, documentName, documentType });
+        return res.json(result);
       }
 
       const ai = getGeminiClient();
@@ -486,7 +677,7 @@ async function createServer() {
   });
 
   // ENGINE 04: AI OCR Cleanup (preserve exact meaning, numbers & [TIDAK TERBACA])
-  app.post('/api/ai/cleanup', async (req, res) => {
+  app.post('/api/ai/cleanup', ...aiProtectionChain, async (req, res) => {
     try {
       const { text } = req.body as { text?: unknown };
       if (typeof text !== 'string' || !text.trim()) {
@@ -494,6 +685,11 @@ async function createServer() {
       }
       if (text.length > MAX_TEXT_LENGTH) {
         return res.status(413).json({ error: 'Teks terlalu panjang untuk dirapikan.' });
+      }
+
+      if (options.testAiHandlers?.cleanup) {
+        const result = await options.testAiHandlers.cleanup({ text });
+        return res.json(result);
       }
 
       const ai = getGeminiClient();
@@ -527,7 +723,7 @@ async function createServer() {
   });
 
   // ENGINE 05 (WP-AI-01): Hybrid AI Document Restoration Diagnosis & Optional Neural Model Proxy
-  app.post('/api/ai/restore', async (req, res) => {
+  app.post('/api/ai/restore', ...aiProtectionChain, async (req, res) => {
     const clampNum = (value: unknown, minVal: number, maxVal: number, fallback: number): number => {
       if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
       return Math.max(minVal, Math.min(maxVal, value));
@@ -551,7 +747,16 @@ async function createServer() {
         return res.status(400).json({ error: 'Format gambar tidak didukung untuk restorasi AI.' });
       }
 
-      // Optional Tier 1: External self-hosted neural restoration microservice (e.g. NAFNet / DocRes ONNX)
+      if (options.testAiHandlers?.restore) {
+        const result = await options.testAiHandlers.restore({
+          imageBase64,
+          mimeType: cleanMime,
+          localMetrics,
+        });
+        return res.json(result);
+      }
+
+      // Optional Tier 1: External self-hosted neural restoration microservice
       const externalModelUrl = getValidatedRestorationModelUrl();
       if (externalModelUrl) {
         const controller = new AbortController();
@@ -600,7 +805,6 @@ async function createServer() {
       }
 
       // Built-in Tier 2: Vision-Guided AI Document Diagnosis & Deterministic Restoration Recipe
-      // Uses gemini-4-hydrogen (zero text/digit pixel hallucination — outputs bounded CV parameters).
       const ai = getGeminiClient();
 
       const safeSummaryMetrics =
@@ -772,6 +976,12 @@ async function createServer() {
     }
   });
 
+  return { app, quotaStore };
+}
+
+async function startServer() {
+  const { app } = createVisCanerApp();
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -792,7 +1002,16 @@ async function createServer() {
   });
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start VISCANER server:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  !process.env.VITEST &&
+  Boolean(process.argv[1]) &&
+  (path.resolve(process.argv[1]) === path.resolve(__filename) ||
+    path.basename(process.argv[1]) === 'server.ts' ||
+    path.basename(process.argv[1]) === 'server.js');
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('Failed to start VISCANER server:', err);
+    process.exit(1);
+  });
+}

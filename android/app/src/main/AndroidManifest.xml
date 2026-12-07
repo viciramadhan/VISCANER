@@ -6,26 +6,19 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
 
-    <!-- Selective Android Permissions (Scoped Storage compliant) -->
+    <!-- Minimal Android Permissions (SDK 36 + System Photo Picker compliant: zero broad gallery permissions) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
+    <!-- Legacy Android <= 10 (API 29) only: needed solely for exporting PDF/JPG to Documents/VISCANER -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
-    <!-- Android 11+ (API 30-35) package visibility required by @capacitor/camera intents -->
+    <!-- Android 11+ (API 30-36) package visibility for native camera capture & document picker fallback -->
     <queries>
         <intent>
             <action android:name="android.media.action.IMAGE_CAPTURE" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.PICK" />
-            <data android:mimeType="image/*" />
         </intent>
         <intent>
             <action android:name="android.intent.action.GET_CONTENT" />

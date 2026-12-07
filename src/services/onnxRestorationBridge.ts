@@ -1,8 +1,11 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
+export const MIN_VALID_ONNX_MODEL_BYTES = 1024;
+
 export interface OnnxRestorationCapabilities {
   supported: boolean;
   modelAvailable: boolean;
+  modelSizeBytes?: number;
   modelAsset: string;
   sessionLoaded: boolean;
   nnapiSupported: boolean;
@@ -48,6 +51,23 @@ export function isNativeOnnxPluginPlatform(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 }
 
+/**
+ * Strict readiness gate (WP-01.6):
+ * Returns true ONLY when the native ONNX plugin is supported AND a real, non-empty
+ * .onnx model file (>= 1024 bytes) is genuinely bundled in APK assets.
+ * UI components and orchestrators must hide/skip ONNX completely whenever this is false.
+ */
+export function isOnDeviceOnnxModelReady(
+  capabilities: OnnxRestorationCapabilities | null | undefined
+): boolean {
+  if (!capabilities) return false;
+  if (!capabilities.supported || !capabilities.modelAvailable) return false;
+  if (typeof capabilities.modelSizeBytes === 'number') {
+    return capabilities.modelSizeBytes >= MIN_VALID_ONNX_MODEL_BYTES;
+  }
+  return Boolean(capabilities.modelAsset && capabilities.modelAsset.toLowerCase().endsWith('.onnx'));
+}
+
 export async function checkOnDeviceOnnxCapabilities(
   modelAsset = 'models/nafnet_doc_int8.onnx'
 ): Promise<OnnxRestorationCapabilities> {
@@ -55,24 +75,32 @@ export async function checkOnDeviceOnnxCapabilities(
     return {
       supported: false,
       modelAvailable: false,
+      modelSizeBytes: 0,
       modelAsset,
       sessionLoaded: false,
       nnapiSupported: false,
-      activeExecutionProvider: 'WebWorker-CV',
+      activeExecutionProvider: 'Unavailable',
       cpuCores: typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4,
       sdkInt: 0,
     };
   }
   try {
-    return await OnnxDocumentRestoration.checkCapabilities({ modelAsset });
+    const cap = await OnnxDocumentRestoration.checkCapabilities({ modelAsset });
+    const ready = isOnDeviceOnnxModelReady(cap);
+    return {
+      ...cap,
+      modelAvailable: ready,
+      modelSizeBytes: typeof cap.modelSizeBytes === 'number' ? cap.modelSizeBytes : 0,
+    };
   } catch {
     return {
       supported: false,
       modelAvailable: false,
+      modelSizeBytes: 0,
       modelAsset,
       sessionLoaded: false,
       nnapiSupported: false,
-      activeExecutionProvider: 'WebWorker-CV',
+      activeExecutionProvider: 'Unavailable',
       cpuCores: 4,
       sdkInt: 0,
     };
@@ -87,6 +115,14 @@ export async function runOnDeviceOnnxRestoration(
       ok: false,
       modelAvailable: false,
       reason: 'Native ONNX Runtime Mobile hanya berjalan pada build Android.',
+    };
+  }
+  const caps = await checkOnDeviceOnnxCapabilities(request.modelAsset);
+  if (!isOnDeviceOnnxModelReady(caps)) {
+    return {
+      ok: false,
+      modelAvailable: false,
+      reason: 'File model ONNX belum tersedia pada build aplikasi ini.',
     };
   }
   try {

@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 import { KeyboardResize } from '@capacitor/keyboard';
 
 const config: CapacitorConfig = {
-  appId: 'com.aidocumentscanner.app',
+  appId: 'com.viciramadhan.viscaner',
   appName: 'VISCANER',
   webDir: 'dist',
   server: {

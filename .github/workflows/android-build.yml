@@ -50,7 +50,7 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Set up Android SDK 35 (platforms & build-tools)
+      - name: Set up Android SDK 36 (platforms & build-tools)
         id: android_sdk
         run: |
           set -euo pipefail
@@ -76,10 +76,10 @@ jobs:
 
           echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
-          echo "${SDK_ROOT}/build-tools/35.0.0" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/build-tools/36.0.0" >> "$GITHUB_PATH"
 
           (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.0.0" "platform-tools"
           ls -la "${SDK_ROOT}/platforms" "${SDK_ROOT}/build-tools"
 
       - name: Cache Gradle packages
@@ -194,8 +194,8 @@ jobs:
           ls -la "$APK_DIR"
 
           SOURCE_APK=""
-          if [ -f "$APK_DIR/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk" ]; then
-            SOURCE_APK="$APK_DIR/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk"
+          if [ -f "$APK_DIR/VISCANER_V1.0_DEBUG.apk" ]; then
+            SOURCE_APK="$APK_DIR/VISCANER_V1.0_DEBUG.apk"
           else
             SOURCE_APK=$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1 || true)
           fi
@@ -208,30 +208,39 @@ jobs:
           # 1. Verify valid ZIP/APK archive
           unzip -t "$SOURCE_APK" > /dev/null
 
-          # 2. Verify required Android & Capacitor web assets exist inside APK
+          # 2. Verify required Android & Capacitor web assets exist inside APK and NO AI Studio assets leaked
           unzip -l "$SOURCE_APK" | grep -q "AndroidManifest.xml"
           unzip -l "$SOURCE_APK" | grep -q "assets/public/index.html"
           unzip -l "$SOURCE_APK" | grep -q "assets/capacitor.config.json"
-
-          # 3. Verify Package ID using Android SDK aapt2
-          AAPT2="${ANDROID_HOME}/build-tools/35.0.0/aapt2"
-          if [ -x "$AAPT2" ]; then
-            BADGING=$("$AAPT2" dump badging "$SOURCE_APK")
-            echo "$BADGING" | head -n 5
-            echo "$BADGING" | grep -q "package: name='com.aidocumentscanner.app'"
+          if unzip -l "$SOURCE_APK" | grep -qi "assets/aistudio"; then
+            echo "::error::Temporary AI Studio assets were found inside APK!"
+            exit 1
           fi
 
-          cp "$SOURCE_APK" release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
-          APK_SIZE=$(du -h release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk | cut -f1)
+          # 3. Verify Package ID, SDK 36 target, and absence of READ_MEDIA_IMAGES using Android SDK aapt2
+          AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$SOURCE_APK")
+            echo "$BADGING" | head -n 10
+            echo "$BADGING" | grep -q "package: name='com.viciramadhan.viscaner'"
+            echo "$BADGING" | grep -q "targetSdkVersion:'36'"
+            if echo "$BADGING" | grep -q "android.permission.READ_MEDIA_IMAGES"; then
+              echo "::error::READ_MEDIA_IMAGES permission must not be present in APK!"
+              exit 1
+            fi
+          fi
+
+          cp "$SOURCE_APK" release-artifacts/VISCANER_V1.0_DEBUG.apk
+          APK_SIZE=$(du -h release-artifacts/VISCANER_V1.0_DEBUG.apk | cut -f1)
           echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
-          ls -lh release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          ls -lh release-artifacts/VISCANER_V1.0_DEBUG.apk
 
       - name: Upload Debug APK Artifact
         id: upload_debug
         uses: actions/upload-artifact@v4
         with:
-          name: AI_DOCUMENT_SCANNER_V1.0_DEBUG
-          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk
+          name: VISCANER_V1.0_DEBUG
+          path: release-artifacts/VISCANER_V1.0_DEBUG.apk
           if-no-files-found: error
 
       - name: Decode Release Keystore (if signing secrets are configured)
@@ -280,8 +289,8 @@ jobs:
           fi
 
           unzip -t "$SOURCE_REL_APK" > /dev/null
-          cp "$SOURCE_REL_APK" release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
-          cp "$SOURCE_REL_AAB" release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
+          cp "$SOURCE_REL_APK" release-artifacts/VISCANER_V1.0_RELEASE.apk
+          cp "$SOURCE_REL_AAB" release-artifacts/VISCANER_V1.0.aab
           rm -f "${RUNNER_TEMP}/release.keystore"
           ls -lh release-artifacts/
 
@@ -290,16 +299,16 @@ jobs:
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: AI_DOCUMENT_SCANNER_V1.0_RELEASE
-          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk
+          name: VISCANER_V1.0_RELEASE
+          path: release-artifacts/VISCANER_V1.0_RELEASE.apk
           if-no-files-found: error
 
       - name: Upload Play Store AAB Artifact
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: AI_DOCUMENT_SCANNER_V1.0_AAB
-          path: release-artifacts/AI_DOCUMENT_SCANNER_V1.0.aab
+          name: VISCANER_V1.0_AAB
+          path: release-artifacts/VISCANER_V1.0.aab
           if-no-files-found: error
 
       - name: Generate PASS / FAIL Build Report
@@ -334,7 +343,7 @@ jobs:
             echo ""
             echo "| Stage | Status |"
             echo "| :--- | :---: |"
-            echo "| 0. Android SDK 35 Setup | **$(fmt "$ST_SDK")** |"
+            echo "| 0. Android SDK 36 Setup | **$(fmt "$ST_SDK")** |"
             echo "| 1. Dependency Installation (\`bun install --frozen-lockfile\`) | **$(fmt "$ST_INSTALL")** |"
             echo "| 2. TypeScript Lint (\`bun run lint\`) | **$(fmt "$ST_LINT")** |"
             echo "| 3. Unit Tests (\`bun run test\`) | **$(fmt "$ST_TEST")** |"
@@ -342,8 +351,8 @@ jobs:
             echo "| 5. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
             echo "| 6. Android Unit Tests (\`./gradlew testDebugUnitTest\`) | **$(fmt "$ST_GRADLE_UNIT")** |"
             echo "| 7. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
-            echo "| 8. APK Integrity & Package ID Check (\`com.aidocumentscanner.app\`) | **$(fmt "$ST_VERIFY_APK")** |"
-            echo "| 9. Debug APK Artifact Upload (\`AI_DOCUMENT_SCANNER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
+            echo "| 8. APK Integrity, SDK 36 & Package ID Check (\`com.viciramadhan.viscaner\`) | **$(fmt "$ST_VERIFY_APK")** |"
+            echo "| 9. Debug APK Artifact Upload (\`VISCANER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
             echo "| 10. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
             echo ""
             echo "- **Debug APK Size**: \`${APK_SIZE}\`"

@@ -18,4 +18,8 @@ android/app/build/
 release-artifacts/
 public/vendor/opencv.js
 
-
+# AI Studio temporary artifacts & runtime backend quota data
+.aistudio/
+public/assets/aistudio/
+android/app/src/main/assets/public/assets/aistudio/
+.viscaner-data/

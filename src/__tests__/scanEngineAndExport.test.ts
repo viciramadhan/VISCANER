@@ -374,11 +374,12 @@ describe('JPG Validation & Long Image Vertical Stitching Planner', () => {
     const shareSpy = vi.fn().mockResolvedValue({});
     const writeFileSpy = vi.fn().mockResolvedValue({ uri: 'file:///cache/share/img.jpg' });
     const getUriSpy = vi.fn().mockImplementation(async ({ path: p }: { path: string }) => ({
-      uri: `content://com.aidocumentscanner.app.fileprovider/cache/${p}`,
+      uri: `content://com.viciramadhan.viscaner.fileprovider/cache/${p}`,
     }));
 
     vi.doMock('@capacitor/core', () => ({
       Capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      registerPlugin: () => ({}),
     }));
     vi.doMock('@capacitor/share', () => ({
       Share: { share: shareSpy },
