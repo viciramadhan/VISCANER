@@ -11,17 +11,16 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- Explicitly strip broad legacy/gallery read permissions from merged manifest (Play policy compliance) -->
+    <!-- Explicitly strip all broad/legacy storage permissions from merged manifest (Play policy compliance + prevents AGP/aapt2 from auto-injecting READ_EXTERNAL_STORAGE via WRITE_EXTERNAL_STORAGE) -->
     <uses-permission
         android:name="android.permission.READ_MEDIA_IMAGES"
         tools:node="remove" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         tools:node="remove" />
-    <!-- Legacy Android <= 10 (API 29) only: needed solely for exporting PDF/JPG to Documents/VISCANER -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+        tools:node="remove" />
 
     <!-- Android 11+ (API 30-36) package visibility for native camera capture & document picker fallback -->
     <queries>
