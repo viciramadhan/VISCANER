@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -13,10 +14,13 @@ import {
   FileText,
   FileType2,
   Image as ImageIcon,
+  Images,
+  Layers,
   Loader2,
   MoreHorizontal,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCw,
   ScanText,
   Search,
@@ -32,12 +36,22 @@ import {
 import { createThumbnailDataUrl } from '../services/cameraService';
 import { generateId, mapDocTypeToCategory } from '../services/dbService';
 import { renderProcessedDocument } from '../services/imageProcessor';
+import {
+  EXPORT_RESOLUTION_PRESETS,
+  JPG_QUALITY_PRESETS,
+  saveMultiPageJpgs,
+  saveSinglePageJpg,
+  shareMultiPageJpgs,
+  shareSinglePageJpg,
+  type ExportResolutionPreset,
+  type JpgQualityPreset,
+} from '../services/longImageService';
+import { exportTextAsDocx } from '../services/docxService';
 import { ocrService } from '../services/ocrService';
 import {
   exportPageAsImage,
   exportPagesAsPdf,
   exportTextAsTxt,
-  exportTextAsWordDoc,
   generateMultiPagePdfBlob,
   PDF_QUALITY_PRESETS,
   shareDocumentFile,
@@ -59,6 +73,7 @@ import {
   type ScannedDocument,
 } from '../types/document';
 import { formatBytes, formatDocumentDate } from '../utils/formatters';
+import { LongImageModal } from './LongImageModal';
 import { BottomSheet, PrimaryButton, SecondaryButton } from './ui/DesignPrimitives';
 import { PageThumbnail } from './ui/EditorAndCameraParts';
 
@@ -100,6 +115,11 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [tagInput, setTagInput] = useState('');
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [addPageSheetOpen, setAddPageSheetOpen] = useState(false);
+  const [shareSheetOpen, setShareSheetOpen] = useState(false);
+  const [longImageOpen, setLongImageOpen] = useState(false);
+  const [shareJpgQuality, setShareJpgQuality] = useState<JpgQualityPreset>('high');
+  const [shareResolution, setShareResolution] = useState<ExportResolutionPreset>('original');
+  const [shareBusyAction, setShareBusyAction] = useState<string | null>(null);
   const [rotatingPageId, setRotatingPageId] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
 
@@ -109,6 +129,8 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [ocrSavePending, setOcrSavePending] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrProgressLabel, setOcrProgressLabel] = useState('');
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [ocrEmptyNotice, setOcrEmptyNotice] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [ocrSearchQuery, setOcrSearchQuery] = useState('');
@@ -323,6 +345,8 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan AI OCR.', 'info');
       return;
     }
+    setOcrError(null);
+    setOcrEmptyNotice(false);
     setOcrLoading(true);
     setActiveTab('text');
 
@@ -366,11 +390,13 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         .filter(Boolean)
         .join('\n\n');
 
-      const overallOcrStatus = anyPartial
+      const overallOcrStatus = !combinedStructured && !combinedRaw
         ? 'Partially Readable'
-        : anyCompleted
-          ? 'Completed'
-          : 'Failed';
+        : anyPartial
+          ? 'Partially Readable'
+          : anyCompleted
+            ? 'Completed'
+            : 'Failed';
 
       await onUpdateDocument({
         ...latestDocRef.current,
@@ -387,13 +413,20 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
       if (!mountedRef.current) return;
       if (!combinedStructured && !combinedRaw) {
+        setOcrEmptyNotice(true);
         onToast('Tidak ada teks terbaca pada halaman ini.', 'info');
       } else {
+        setOcrEmptyNotice(false);
         onToast('Ekstraksi AI OCR selesai dan tersimpan.', 'success');
       }
     } catch (err) {
       if (mountedRef.current) {
-        onToast(err instanceof Error ? err.message : 'Gagal menjalankan AI OCR.', 'error');
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Layanan AI OCR sedang tidak dapat dihubungi. Dokumen Anda tetap aman tersimpan.';
+        setOcrError(message);
+        onToast(message, 'error');
       }
     } finally {
       if (mountedRef.current) {
@@ -459,8 +492,9 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     }
   };
 
-  const handleShare = async () => {
+  const handleSharePdfDirect = async () => {
     setSharing(true);
+    setShareBusyAction('pdf');
     try {
       if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
         const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
@@ -468,23 +502,95 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         const res = await sharePdfBlob(blob, doc.name, doc.pageCount);
         onToast(
           res === 'shared'
-            ? 'Dokumen siap dibagikan.'
+            ? 'Dokumen PDF siap dibagikan.'
             : 'File PDF disimpan agar mudah dibagikan.',
           'success'
         );
+        setShareSheetOpen(false);
         return;
       }
       const res = await shareDocumentFile(doc.pages, doc.name);
       onToast(
         res === 'shared'
-          ? 'Dokumen siap dibagikan.'
+          ? 'Dokumen PDF siap dibagikan.'
           : 'Browser mengunduh PDF agar mudah dibagikan.',
         'success'
       );
+      setShareSheetOpen(false);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Gagal membagikan dokumen.', 'error');
+      onToast(err instanceof Error ? err.message : 'Gagal membagikan dokumen PDF.', 'error');
     } finally {
       setSharing(false);
+      setShareBusyAction(null);
+    }
+  };
+
+  const handleOpenShareMenu = () => {
+    if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
+      void handleSharePdfDirect();
+      return;
+    }
+    setShareSheetOpen(true);
+  };
+
+  const handleShareOrSaveSingleJpg = async (mode: 'share' | 'save') => {
+    if (!currentPage) return;
+    setShareBusyAction(`single-${mode}`);
+    try {
+      const opts = {
+        quality: JPG_QUALITY_PRESETS[shareJpgQuality].quality,
+        maxWidth: EXPORT_RESOLUTION_PRESETS[shareResolution].maxWidth,
+      };
+      if (mode === 'share') {
+        const { mode: resMode } = await shareSinglePageJpg(
+          currentPage,
+          doc.name,
+          safeIdx + 1,
+          opts
+        );
+        onToast(
+          resMode === 'shared'
+            ? `Halaman ${safeIdx + 1} (JPG) siap dibagikan.`
+            : `Halaman ${safeIdx + 1} (JPG) diunduh.`,
+          'success'
+        );
+      } else {
+        const { artifact } = await saveSinglePageJpg(currentPage, doc.name, safeIdx + 1, opts);
+        onToast(`Gambar "${artifact.fileName}" berhasil disimpan.`, 'success');
+      }
+      setShareSheetOpen(false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal mengekspor halaman JPG.', 'error');
+    } finally {
+      setShareBusyAction(null);
+    }
+  };
+
+  const handleShareOrSaveMultiJpg = async (mode: 'share' | 'save') => {
+    if (!doc.pages.length) return;
+    setShareBusyAction(`multi-${mode}`);
+    try {
+      const opts = {
+        quality: JPG_QUALITY_PRESETS[shareJpgQuality].quality,
+        maxWidth: EXPORT_RESOLUTION_PRESETS[shareResolution].maxWidth,
+      };
+      if (mode === 'share') {
+        const { mode: resMode, artifacts } = await shareMultiPageJpgs(doc.pages, doc.name, opts);
+        onToast(
+          resMode === 'shared'
+            ? `${artifacts.length} halaman JPG siap dibagikan.`
+            : `${artifacts.length} file JPG diunduh.`,
+          'success'
+        );
+      } else {
+        const { savedCount } = await saveMultiPageJpgs(doc.pages, doc.name, opts);
+        onToast(`${savedCount} halaman JPG berhasil disimpan.`, 'success');
+      }
+      setShareSheetOpen(false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal mengekspor kumpulan JPG.', 'error');
+    } finally {
+      setShareBusyAction(null);
     }
   };
 
@@ -741,7 +847,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <PrimaryButton size="sm" loading={sharing} onClick={() => void handleShare()}>
+                    <PrimaryButton size="sm" loading={sharing} onClick={() => void handleSharePdfDirect()}>
                       <Share2 className="w-3.5 h-3.5" />
                       Buka / Bagikan PDF
                     </PrimaryButton>
@@ -950,6 +1056,45 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                 </div>
               )}
 
+              {ocrError && !ocrLoading && (
+                <div
+                  role="alert"
+                  className="rounded-2xl bg-[#FDEFEF] border border-[#F5C2C2] px-4 py-3.5 space-y-2.5 text-xs text-[#9E2A2B]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#EB6464]" />
+                    <div className="space-y-1 flex-1">
+                      <p className="font-semibold text-[#7F1D1D]">
+                        AI OCR tidak dapat diproses saat ini
+                      </p>
+                      <p className="leading-relaxed">{ocrError}</p>
+                      <p className="text-[11px] text-[#7F1D1D]/80">
+                        Dokumen dan hasil pindaian Anda tetap tersimpan aman di perangkat (PDF &amp; JPG tetap dapat diekspor).
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 pl-6">
+                    <SecondaryButton
+                      size="sm"
+                      onClick={() => void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Coba Lagi
+                    </SecondaryButton>
+                  </div>
+                </div>
+              )}
+
+              {ocrEmptyNotice && !activeDisplayedText && !ocrLoading && !ocrError && (
+                <div className="rounded-2xl bg-[#FFF8EB] border border-[#F5D08A] px-4 py-3 text-xs text-[#9A630A] space-y-1">
+                  <p className="font-semibold">Tidak ada teks yang terdeteksi pada halaman ini.</p>
+                  <p>
+                    Pastikan pencahayaan cukup atau coba proses ulang dengan mode{' '}
+                    <strong>Clean Document</strong> / <strong>Receipt</strong> di Editor lalu jalankan OCR kembali.
+                  </p>
+                </div>
+              )}
+
               {/* RAW vs Structured Switch + Search + Copy/Export Actions */}
               {activeDisplayedText && (
                 <>
@@ -1038,18 +1183,18 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     <SecondaryButton
                       size="sm"
                       onClick={() => {
-                        void exportTextAsWordDoc(activeDisplayedText, doc.name, `${doc.name}_OCR`)
-                          .then(() => onToast('Dokumen Word (.doc) berhasil disimpan.', 'success'))
+                        void exportTextAsDocx(activeDisplayedText, doc.name, `${doc.name}_OCR`)
+                          .then(() => onToast('Dokumen Word (.docx) berhasil disimpan.', 'success'))
                           .catch((err) =>
                             onToast(
-                              err instanceof Error ? err.message : 'Gagal menyimpan file Word.',
+                              err instanceof Error ? err.message : 'Gagal menyimpan file Word (.docx).',
                               'error'
                             )
                           );
                       }}
                     >
                       <FileType2 className="w-3.5 h-3.5 text-[#287FF5]" />
-                      Export Word (.doc)
+                      Export Word (.docx)
                     </SecondaryButton>
                     <SecondaryButton
                       size="sm"
@@ -1220,8 +1365,8 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
           <button
             type="button"
-            disabled={sharing}
-            onClick={() => void handleShare()}
+            disabled={sharing || shareBusyAction !== null}
+            onClick={handleOpenShareMenu}
             className="btn-press flex flex-col items-center justify-center gap-1 text-[#172033] hover:text-[#287FF5] disabled:opacity-40 min-h-[44px]"
           >
             <Share2 className="w-[18px] h-[18px]" />
@@ -1566,6 +1711,176 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           </div>
         </div>
       )}
+      {/* Share & Export BottomSheet (Single JPG, Multi-JPG, PDF, Long Image) */}
+      <BottomSheet
+        open={shareSheetOpen}
+        onClose={() => setShareSheetOpen(false)}
+        title="Bagikan & Ekspor Dokumen"
+      >
+        <div className="space-y-4">
+          {/* JPG Quality & Resolution Controls */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <label className="space-y-1">
+              <span className="text-[11px] font-medium text-[#7A8495]">Kualitas JPG</span>
+              <select
+                value={shareJpgQuality}
+                onChange={(e) => setShareJpgQuality(e.target.value as JpgQualityPreset)}
+                className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
+              >
+                {(Object.keys(JPG_QUALITY_PRESETS) as JpgQualityPreset[]).map((k) => (
+                  <option key={k} value={k}>
+                    {JPG_QUALITY_PRESETS[k].label} ({Math.round(JPG_QUALITY_PRESETS[k].quality * 100)}%)
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] font-medium text-[#7A8495]">Resolusi JPG</span>
+              <select
+                value={shareResolution}
+                onChange={(e) => setShareResolution(e.target.value as ExportResolutionPreset)}
+                className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
+              >
+                {(Object.keys(EXPORT_RESOLUTION_PRESETS) as ExportResolutionPreset[]).map((k) => (
+                  <option key={k} value={k}>
+                    {EXPORT_RESOLUTION_PRESETS[k].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            {/* 1. Single Page JPG */}
+            <div className="rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] p-3 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={!currentPage || shareBusyAction !== null}
+                onClick={() => void handleShareOrSaveSingleJpg('share')}
+                className="flex items-center gap-3 flex-1 min-w-0 text-left disabled:opacity-45"
+              >
+                <div className="w-10 h-10 rounded-xl bg-[#EAF3FF] text-[#287FF5] flex items-center justify-center shrink-0">
+                  {shareBusyAction === 'single-share' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ImageIcon className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#172033]">
+                    Bagikan Halaman Ini sebagai JPG
+                  </p>
+                  <p className="text-[11px] text-[#7A8495] truncate">
+                    Halaman {safeIdx + 1} · format image/jpeg valid
+                  </p>
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={!currentPage || shareBusyAction !== null}
+                onClick={() => void handleShareOrSaveSingleJpg('save')}
+                aria-label="Simpan halaman ini sebagai JPG"
+                className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#EAF3FF] hover:text-[#287FF5] px-2.5 py-2 text-[11px] font-semibold text-[#172033] shrink-0"
+              >
+                {shareBusyAction === 'single-save' ? '...' : 'Simpan'}
+              </button>
+            </div>
+
+            {/* 2. Multiple Pages as JPG Collection */}
+            {doc.pages.length > 1 && (
+              <div className="rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] p-3 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={shareBusyAction !== null}
+                  onClick={() => void handleShareOrSaveMultiJpg('share')}
+                  className="flex items-center gap-3 flex-1 min-w-0 text-left disabled:opacity-45"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#EAF8F1] text-[#2DA16A] flex items-center justify-center shrink-0">
+                    {shareBusyAction === 'multi-share' ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Images className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#172033]">
+                      Bagikan Semua Halaman ({doc.pages.length} JPG)
+                    </p>
+                    <p className="text-[11px] text-[#7A8495] truncate">
+                      Kirim kumpulan file JPG melalui Share Sheet
+                    </p>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  disabled={shareBusyAction !== null}
+                  onClick={() => void handleShareOrSaveMultiJpg('save')}
+                  aria-label="Simpan semua halaman sebagai JPG"
+                  className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#EAF3FF] hover:text-[#287FF5] px-2.5 py-2 text-[11px] font-semibold text-[#172033] shrink-0"
+                >
+                  {shareBusyAction === 'multi-save' ? '...' : 'Simpan'}
+                </button>
+              </div>
+            )}
+
+            {/* 3. Full Document as PDF */}
+            <button
+              type="button"
+              disabled={shareBusyAction !== null}
+              onClick={() => void handleSharePdfDirect()}
+              className="btn-press w-full rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:border-[#287FF5] p-3 flex items-center gap-3 text-left disabled:opacity-45"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#FFF3E8] text-[#E67E22] flex items-center justify-center shrink-0">
+                {shareBusyAction === 'pdf' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <FileText className="w-4 h-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#172033]">
+                  Bagikan Seluruh Dokumen sebagai PDF
+                </p>
+                <p className="text-[11px] text-[#7A8495] truncate">
+                  {doc.pages.length} halaman tergabung dalam 1 dokumen PDF
+                </p>
+              </div>
+            </button>
+
+            {/* 4. Long Image Vertical Stitching */}
+            <button
+              type="button"
+              disabled={doc.pages.length === 0 || shareBusyAction !== null}
+              onClick={() => {
+                setShareSheetOpen(false);
+                setLongImageOpen(true);
+              }}
+              className="btn-press w-full rounded-2xl border border-[#287FF5]/35 bg-[#F2F7FF] hover:border-[#287FF5] p-3 flex items-center gap-3 text-left disabled:opacity-45"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#287FF5] text-white flex items-center justify-center shrink-0">
+                <Layers className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#172033]">
+                  Gabungkan Menjadi Long Image (JPG Vertikal)
+                </p>
+                <p className="text-[11px] text-[#7A8495] truncate">
+                  Pilih &amp; urutkan halaman, atur jarak, pratinjau, lalu simpan/bagikan
+                </p>
+              </div>
+            </button>
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* Long Image Vertical Stitching Studio Modal */}
+      <LongImageModal
+        open={longImageOpen}
+        docName={doc.name}
+        pages={doc.pages}
+        onClose={() => setLongImageOpen(false)}
+        onToast={onToast}
+      />
     </div>
   );
 };

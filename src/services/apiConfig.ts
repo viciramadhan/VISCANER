@@ -11,6 +11,20 @@ export interface AiServiceStatusResult {
   message: string;
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '10.0.2.2', '::1', '[::1]']);
+
+export interface ProductionApiConfigValidation {
+  valid: boolean;
+  normalized?: string;
+  reason?: 'empty' | 'localhost_forbidden' | 'insecure_http' | 'invalid_url';
+  message?: string;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return LOOPBACK_HOSTS.has(lower) || lower.endsWith('.localhost');
+}
+
 export function normalizeBaseUrl(
   raw: string,
   allowLocalDevHttp = IS_DEV_BUILD,
@@ -35,19 +49,85 @@ export function normalizeBaseUrl(
       return '';
     }
 
+    const loopback = isLoopbackHostname(parsed.hostname);
+    if (loopback && !allowLocalDevHttp) {
+      return '';
+    }
+
     const isHttps = parsed.protocol === 'https:';
-    const isLocalDev =
-      allowLocalDevHttp &&
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === 'localhost' ||
-        parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === '10.0.2.2');
+    const isLocalDev = allowLocalDevHttp && parsed.protocol === 'http:' && loopback;
     if (!isHttps && !isLocalDev) {
       return '';
     }
     return parsed.origin + parsed.pathname.replace(/\/+$/, '');
   } catch {
     return '';
+  }
+}
+
+/**
+ * Validates a production Android backend URL strictly (HTTPS only, never localhost/emulator loopback).
+ */
+export function validateProductionApiBaseUrl(raw: string): ProductionApiConfigValidation {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    return {
+      valid: false,
+      reason: 'empty',
+      message:
+        'VITE_API_BASE_URL belum diisi. Set variabel repositori VITE_API_BASE_URL ke URL backend HTTPS aktif sebelum build APK.',
+    };
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
+      parsed.pathname === '/url'
+    ) {
+      const unwrapped = parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
+      return unwrapped
+        ? validateProductionApiBaseUrl(unwrapped)
+        : {
+            valid: false,
+            reason: 'invalid_url',
+            message: 'URL backend tidak valid (tautan pengalihan Google kosong).',
+          };
+    }
+
+    if (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') {
+      return {
+        valid: false,
+        reason: 'invalid_url',
+        message: 'Domain google.com bukan alamat backend VISCANER yang valid.',
+      };
+    }
+
+    if (isLoopbackHostname(parsed.hostname)) {
+      return {
+        valid: false,
+        reason: 'localhost_forbidden',
+        message:
+          'Build APK produksi tidak boleh menggunakan localhost/127.0.0.1/10.0.2.2 sebagai backend AI OCR.',
+      };
+    }
+
+    if (parsed.protocol !== 'https:') {
+      return {
+        valid: false,
+        reason: 'insecure_http',
+        message: 'Backend AI OCR untuk Android produksi wajib menggunakan protokol HTTPS.',
+      };
+    }
+
+    const normalized = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    return { valid: true, normalized };
+  } catch {
+    return {
+      valid: false,
+      reason: 'invalid_url',
+      message: 'Format URL VITE_API_BASE_URL tidak valid.',
+    };
   }
 }
 
@@ -108,7 +188,8 @@ export function getApiBaseUrl(): string {
     return '';
   }
 
-  const envUrl = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL || '', IS_DEV_BUILD);
+  const rawEnv = typeof import.meta.env.VITE_API_BASE_URL === 'string' ? import.meta.env.VITE_API_BASE_URL : '';
+  const envUrl = normalizeBaseUrl(rawEnv, IS_DEV_BUILD);
   if (envUrl) return envUrl;
 
   return '';
@@ -134,8 +215,20 @@ export function resolveApiUrl(path: string): string {
   }
 
   if (Capacitor.isNativePlatform()) {
+    const rawEnv =
+      typeof import.meta.env.VITE_API_BASE_URL === 'string'
+        ? import.meta.env.VITE_API_BASE_URL.trim()
+        : '';
+    if (rawEnv) {
+      const check = validateProductionApiBaseUrl(rawEnv);
+      if (!check.valid && check.message) {
+        throw new Error(
+          `${check.message} Fitur pemindaian, crop, filter, dan ekspor PDF tetap dapat digunakan secara offline.`
+        );
+      }
+    }
     throw new Error(
-      'Layanan AI OCR belum dikonfigurasi pada build aplikasi ini. Fitur pemindaian, crop, filter, dan ekspor PDF tetap dapat digunakan secara offline.'
+      'Layanan AI OCR belum dikonfigurasi pada build aplikasi ini (VITE_API_BASE_URL kosong saat build APK). Fitur pemindaian, crop, filter, dan ekspor PDF tetap dapat digunakan secara offline.'
     );
   }
 

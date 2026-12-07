@@ -120,10 +120,51 @@ jobs:
             echo "::warning::Failed to download OpenCV.js; APK will use built-in offline Canvas-CV fallback."
           fi
 
+      - name: Validate Production OCR Backend URL (VITE_API_BASE_URL)
+        id: ocr_config
+        env:
+          INPUT_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
+          VAR_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          RAW_URL="${INPUT_API_BASE_URL:-${VAR_API_BASE_URL:-${SECRET_API_BASE_URL:-}}}"
+          CLEAN_URL=$(printf '%s' "$RAW_URL" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::')
+
+          if [ -z "$CLEAN_URL" ]; then
+            echo "url=" >> "$GITHUB_OUTPUT"
+            echo "status=not_configured" >> "$GITHUB_OUTPUT"
+            echo "::warning::VITE_API_BASE_URL is empty. Configure GitHub Actions Variable VITE_API_BASE_URL (https://...) so production APK can reach /api/ocr."
+            exit 0
+          fi
+
+          if ! printf '%s' "$CLEAN_URL" | grep -Eq '^https://'; then
+            echo "::error::VITE_API_BASE_URL must use HTTPS for production Android APK builds (got non-HTTPS URL)."
+            exit 1
+          fi
+
+          if printf '%s' "$CLEAN_URL" | grep -Eiq '^https://(localhost|127\.0\.0\.1|0\.0\.0\.0|10\.0\.2\.2|\[::1\])(:|/|$)'; then
+            echo "::error::VITE_API_BASE_URL must NOT point to localhost/loopback in production Android APK builds."
+            exit 1
+          fi
+
+          echo "url=${CLEAN_URL}" >> "$GITHUB_OUTPUT"
+          HEALTH_BODY=$(curl -fsSL --max-time 10 "${CLEAN_URL}/api/health" 2>/dev/null || true)
+          if printf '%s' "$HEALTH_BODY" | grep -q '"aiConfigured":true'; then
+            echo "status=online_ai_ready" >> "$GITHUB_OUTPUT"
+            echo "Production OCR backend verified online and AI-ready."
+          elif printf '%s' "$HEALTH_BODY" | grep -q '"ok":true'; then
+            echo "status=online_ai_unconfigured" >> "$GITHUB_OUTPUT"
+            echo "::warning::Backend /api/health is reachable, but aiConfigured is false (check GEMINI_API_KEY on backend server)."
+          else
+            echo "status=configured_unreachable" >> "$GITHUB_OUTPUT"
+            echo "::warning::Configured VITE_API_BASE_URL did not return 200 JSON from /api/health during CI check."
+          fi
+
       - name: Build production web assets
         id: build
         env:
-          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || '' }}
+          VITE_API_BASE_URL: ${{ steps.ocr_config.outputs.url }}
         run: bun run build
 
       - name: Sync Capacitor Android project
@@ -269,6 +310,7 @@ jobs:
           ST_LINT: ${{ steps.lint.outcome }}
           ST_TEST: ${{ steps.test.outcome }}
           ST_OPENCV: ${{ steps.opencv.outputs.bundled || 'false' }}
+          ST_OCR_CONFIG: ${{ steps.ocr_config.outputs.status || 'not_configured' }}
           ST_BUILD: ${{ steps.build.outcome }}
           ST_SYNC: ${{ steps.sync.outcome }}
           ST_GRADLE_UNIT: ${{ steps.gradle_unit_tests.outcome }}
@@ -300,10 +342,11 @@ jobs:
             echo "| 5. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
             echo "| 6. Android Unit Tests (\`./gradlew testDebugUnitTest\`) | **$(fmt "$ST_GRADLE_UNIT")** |"
             echo "| 7. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
-            echo "| 7. APK Integrity & Package ID Check (\`com.aidocumentscanner.app\`) | **$(fmt "$ST_VERIFY_APK")** |"
-            echo "| 8. Debug APK Artifact Upload (\`AI_DOCUMENT_SCANNER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
-            echo "| 9. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
+            echo "| 8. APK Integrity & Package ID Check (\`com.aidocumentscanner.app\`) | **$(fmt "$ST_VERIFY_APK")** |"
+            echo "| 9. Debug APK Artifact Upload (\`AI_DOCUMENT_SCANNER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
+            echo "| 10. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
             echo ""
             echo "- **Debug APK Size**: \`${APK_SIZE}\`"
+            echo "- **Production AI OCR Backend**: \`${ST_OCR_CONFIG}\` (set GitHub Actions Variable \`VITE_API_BASE_URL\` to your deployed HTTPS backend)"
             echo "- **Offline OpenCV.js Bundled in APK**: \`${ST_OPENCV}\` (Canvas-CV fallback always active offline)"
           } >> "$GITHUB_STEP_SUMMARY"

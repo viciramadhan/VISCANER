@@ -3,15 +3,20 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  Columns2,
   Crop,
   FlipHorizontal2,
   Loader2,
+  PenTool,
+  Plus,
   Redo2,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   Scan,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Undo2,
   Wand2,
   ZoomIn,
@@ -23,6 +28,10 @@ import {
   loadImageElement,
 } from '../services/cameraService';
 import { generateDefaultDocName, generateId } from '../services/dbService';
+import {
+  runHybridDocumentScan,
+  type HybridProgressUpdate,
+} from '../services/hybridScanOrchestrator';
 import { renderProcessedDocument } from '../services/imageProcessor';
 import { detectDocumentCorners, validateQuadCorners } from '../services/visionService';
 import {
@@ -33,9 +42,13 @@ import {
   type DocumentPage,
   type DraftCapturePage,
   type FilterMode,
+  type HybridScanResult,
   type ImageQualityReport,
   type PageEditSettings,
+  type PlacedSignature,
+  type SmartEnhancePreset,
 } from '../types/document';
+import { SignaturePadModal } from './SignaturePadModal';
 import { CropCanvas, FilterSelector } from './ui/EditorAndCameraParts';
 
 interface DocumentEditorViewProps {
@@ -50,7 +63,7 @@ interface DocumentEditorViewProps {
 }
 
 type CornerKey = keyof CornerPoints;
-type EditorToolTab = 'crop' | 'rotate' | 'filters' | 'adjust' | 'enhance';
+type EditorToolTab = 'crop' | 'rotate' | 'filters' | 'adjust' | 'enhance' | 'sign';
 
 function cloneSettings(s: PageEditSettings): PageEditSettings {
   return {
@@ -62,6 +75,8 @@ function cloneSettings(s: PageEditSettings): PageEditSettings {
       bottomLeft: { ...s.corners.bottomLeft },
     },
     adjustments: { ...s.adjustments },
+    adaptiveParams: s.adaptiveParams ? { ...s.adaptiveParams } : undefined,
+    signatures: s.signatures ? s.signatures.map((sig) => ({ ...sig })) : undefined,
   };
 }
 
@@ -109,14 +124,35 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const [isPanning, setIsPanning] = useState(false);
   const panStartRef = useRef({ x: 0, y: 0, origX: 0, origY: 0 });
 
-  // Preview, Detection & Image Quality Control state
+  // Preview, Before/After Comparison, Detection & Image Quality Control state
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [beforePreviewUrl, setBeforePreviewUrl] = useState<string | null>(null);
+  const [compareMode, setCompareMode] = useState<'processed' | 'split' | 'original'>('processed');
+  const [compareSplitPct, setCompareSplitPct] = useState(50);
+  const [reprocessTick, setReprocessTick] = useState(0);
   const [renderingPreview, setRenderingPreview] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [detectionNote, setDetectionNote] = useState<string>('');
   const [qualityReports, setQualityReports] = useState<Record<string, ImageQualityReport>>({});
+  const [hybridResults, setHybridResults] = useState<Record<string, HybridScanResult>>({});
+  const [hybridRunning, setHybridRunning] = useState(false);
+  const [hybridProgress, setHybridProgress] = useState<HybridProgressUpdate | null>(null);
+  const [activeSmartPreset, setActiveSmartPreset] = useState<SmartEnhancePreset | null>(null);
   const [saving, setSaving] = useState(false);
   const [draggingCorner, setDraggingCorner] = useState<CornerKey | null>(null);
+
+  // Digital signature (TTD) overlay state
+  const [signatureModalOpen, setSignatureModalOpen] = useState(false);
+  const [selectedSigId, setSelectedSigId] = useState<string | null>(null);
+  const [draggingSigId, setDraggingSigId] = useState<string | null>(null);
+  const signStageRef = useRef<HTMLDivElement | null>(null);
+  const sigDragStartRef = useRef<{
+    sigId: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
 
   const cropStageRef = useRef<HTMLDivElement | null>(null);
   const detectedOnceRef = useRef<Set<string>>(new Set());
@@ -124,6 +160,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const currentDraft = draftPages[activeIndex];
   const currentSettings = settingsList[activeIndex];
   const currentQuality = currentDraft ? qualityReports[currentDraft.id] : undefined;
+  const currentHybrid = currentDraft ? hybridResults[currentDraft.id] : undefined;
   const quadValidation = currentSettings
     ? validateQuadCorners(currentSettings.corners)
     : { valid: true };
@@ -241,7 +278,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     }
   }, [activeIndex, currentDraft, runAutoCornerDetection]);
 
-  // Debounced preview rendering when not on Crop tab
+  // Debounced preview rendering when not on Crop tab (also builds aligned Original baseline for Before/After comparison)
   useEffect(() => {
     if (!currentDraft || !currentSettings || editorTab === 'crop') return;
     let cancelled = false;
@@ -249,16 +286,33 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
 
     const timer = window.setTimeout(async () => {
       try {
-        const safeSettings =
+        const baseSafeSettings =
           currentSettings.applyPerspective && !validateQuadCorners(currentSettings.corners).valid
             ? { ...currentSettings, applyPerspective: false }
             : currentSettings;
+        // On the 'sign' tab, render the base document without baked signatures so interactive
+        // HTML overlays do not double-render on top of baked pixels.
+        const safeSettings =
+          editorTab === 'sign' ? { ...baseSafeSettings, signatures: [] } : baseSafeSettings;
         const rendered = await renderProcessedDocument(
           currentDraft.originalImage,
           safeSettings,
           { maxSide: 1200, quality: 0.86 }
         );
         if (!cancelled) setPreviewUrl(rendered.dataUrl);
+
+        if (compareMode !== 'processed') {
+          const baseline = await renderProcessedDocument(
+            currentDraft.originalImage,
+            {
+              ...safeSettings,
+              filter: 'original',
+              adjustments: { ...DEFAULT_ADJUSTMENTS },
+            },
+            { maxSide: 1200, quality: 0.84 }
+          );
+          if (!cancelled) setBeforePreviewUrl(baseline.dataUrl);
+        }
       } catch (err) {
         if (!cancelled) {
           onToast(
@@ -275,7 +329,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentDraft, currentSettings, editorTab, onToast]);
+  }, [currentDraft, currentSettings, editorTab, compareMode, reprocessTick, onToast]);
 
   const updateCornerFromPointer = useCallback(
     (clientX: number, clientY: number, key: CornerKey) => {
@@ -415,16 +469,194 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
         flipHorizontal: false,
       }));
     } else if (editorTab === 'filters') {
-      updateCurrentSettings((prev) => ({ ...prev, filter: 'original' }));
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        filter: 'original',
+        adaptiveParams: undefined,
+      }));
+    } else if (editorTab === 'sign') {
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        signatures: [],
+      }));
+      setSelectedSigId(null);
     } else {
       updateCurrentSettings((prev) => ({
         ...prev,
         filter: defaultFilter,
         adjustments: { ...DEFAULT_ADJUSTMENTS },
+        adaptiveParams: undefined,
       }));
+      if (currentDraft) {
+        setHybridResults((prev) => {
+          const next = { ...prev };
+          delete next[currentDraft.id];
+          return next;
+        });
+      }
+      setActiveSmartPreset(null);
     }
     onToast('Pengaturan alat direset.', 'info');
   };
+
+  // Interactive signature drag/update handlers
+  const handleAddSignatureOverlay = useCallback(
+    (signatureDataUrl: string) => {
+      const newSig: PlacedSignature = {
+        id: generateId('sig'),
+        signatureDataUrl,
+        x: 0.72,
+        y: 0.8,
+        width: 0.28,
+        rotation: 0,
+        opacity: 1,
+      };
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        signatures: [...(prev.signatures ?? []), newSig],
+      }));
+      setSelectedSigId(newSig.id);
+      onToast('TTD ditambahkan — geser langsung di atas dokumen untuk mengatur posisi.', 'success');
+    },
+    [onToast, updateCurrentSettings]
+  );
+
+  const handleUpdateSignature = useCallback(
+    (sigId: string, patch: Partial<PlacedSignature>, recordHistory = false) => {
+      updateCurrentSettings(
+        (prev) => ({
+          ...prev,
+          signatures: (prev.signatures ?? []).map((s) =>
+            s.id === sigId ? { ...s, ...patch } : s
+          ),
+        }),
+        recordHistory
+      );
+    },
+    [updateCurrentSettings]
+  );
+
+  const handleRemoveSignature = useCallback(
+    (sigId: string) => {
+      updateCurrentSettings((prev) => ({
+        ...prev,
+        signatures: (prev.signatures ?? []).filter((s) => s.id !== sigId),
+      }));
+      setSelectedSigId((curr) => (curr === sigId ? null : curr));
+    },
+    [updateCurrentSettings]
+  );
+
+  const handleSigPointerDown = (sig: PlacedSignature) => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore unsupported capture
+    }
+    if (currentSettings) {
+      dragSnapshotRef.current = cloneSettings(currentSettings);
+    }
+    setSelectedSigId(sig.id);
+    setDraggingSigId(sig.id);
+    sigDragStartRef.current = {
+      sigId: sig.id,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      origX: sig.x,
+      origY: sig.y,
+    };
+  };
+
+  useEffect(() => {
+    if (!draggingSigId) return;
+    const onMove = (ev: PointerEvent) => {
+      const start = sigDragStartRef.current;
+      const box = signStageRef.current?.getBoundingClientRect();
+      if (!start || !box || box.width === 0 || box.height === 0) return;
+      ev.preventDefault();
+      const dx = (ev.clientX - start.startClientX) / box.width;
+      const dy = (ev.clientY - start.startClientY) / box.height;
+      const nextX = Math.max(0.06, Math.min(0.94, start.origX + dx));
+      const nextY = Math.max(0.06, Math.min(0.94, start.origY + dy));
+      handleUpdateSignature(start.sigId, { x: nextX, y: nextY }, false);
+    };
+    const onUp = () => {
+      if (dragSnapshotRef.current) {
+        pushHistorySnapshot(dragSnapshotRef.current);
+        dragSnapshotRef.current = null;
+      }
+      sigDragStartRef.current = null;
+      setDraggingSigId(null);
+    };
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [draggingSigId, handleUpdateSignature, pushHistorySnapshot]);
+
+  const handleRunSmartEnhance = useCallback(
+    async (preset: SmartEnhancePreset) => {
+      if (!currentDraft || !currentSettings || hybridRunning) return;
+      const safeSettings =
+        currentSettings.applyPerspective && !validateQuadCorners(currentSettings.corners).valid
+          ? { ...currentSettings, applyPerspective: false }
+          : currentSettings;
+
+      setHybridRunning(true);
+      setActiveSmartPreset(preset);
+      setHybridProgress({
+        stage: 'analyzing',
+        label: 'Menganalisis kualitas dokumen...',
+        progressPct: 10,
+      });
+
+      try {
+        const result = await runHybridDocumentScan(currentDraft.originalImage, safeSettings, {
+          preset,
+          allowAi: true,
+          workingMaxSide: 1150,
+          onProgress: (update) => {
+            setHybridProgress(update);
+            if (update.previewDataUrl) {
+              setPreviewUrl(update.previewDataUrl);
+            }
+          },
+        });
+
+        setHybridResults((prev) => ({ ...prev, [currentDraft.id]: result }));
+        setPreviewUrl(result.winnerDataUrl);
+        updateCurrentSettings((prev) => ({
+          ...prev,
+          filter: result.recommendedFilter,
+          adjustments: { ...result.recommendedAdjustments },
+          adaptiveParams: result.recommendedAdaptiveParams
+            ? { ...result.recommendedAdaptiveParams }
+            : undefined,
+        }));
+
+        const winner = result.candidates.find((c) => c.id === result.selectedCandidateId);
+        onToast(
+          `Restorasi selesai (${winner?.label ?? 'Optimal'} — Skor ${winner?.overallScore ?? 0}/100).`,
+          'success'
+        );
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : 'Gagal menjalankan Hybrid AI Enhance.',
+          'error'
+        );
+      } finally {
+        setHybridRunning(false);
+        setHybridProgress(null);
+      }
+    },
+    [currentDraft, currentSettings, hybridRunning, onToast, updateCurrentSettings]
+  );
 
   const handleSaveAll = async () => {
     for (let i = 0; i < settingsList.length; i++) {
@@ -634,17 +866,168 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="relative flex items-center justify-center w-full h-full">
-              <img
-                src={previewUrl || currentDraft.originalImage}
-                alt="Pratinjau hasil edit"
-                referrerPolicy="no-referrer"
-                className="max-w-full max-h-[58vh] sm:max-h-[65vh] object-contain rounded-2xl bg-white border border-[#E8EDF4] shadow-soft transition-opacity duration-150"
-              />
+            <div className="relative flex flex-col items-center justify-center w-full h-full gap-2.5">
+              {/* Before / After Comparison & Reprocess Toolbar */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-white border border-[#E8EDF4] shadow-soft px-2 py-1.5 text-xs z-20">
+                <button
+                  type="button"
+                  onClick={() => setCompareMode('processed')}
+                  className={`rounded-xl px-2.5 py-1.5 font-semibold min-h-[32px] transition-colors ${
+                    compareMode === 'processed'
+                      ? 'bg-[#287FF5] text-white'
+                      : 'text-[#7A8495] hover:text-[#172033]'
+                  }`}
+                >
+                  Hasil Scan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompareMode('split')}
+                  className={`inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 font-semibold min-h-[32px] transition-colors ${
+                    compareMode === 'split'
+                      ? 'bg-[#287FF5] text-white'
+                      : 'text-[#7A8495] hover:text-[#172033]'
+                  }`}
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  Bandingkan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCompareMode('original')}
+                  className={`rounded-xl px-2.5 py-1.5 font-semibold min-h-[32px] transition-colors ${
+                    compareMode === 'original'
+                      ? 'bg-[#287FF5] text-white'
+                      : 'text-[#7A8495] hover:text-[#172033]'
+                  }`}
+                >
+                  Original
+                </button>
+                <span className="w-px h-4 bg-[#E8EDF4] mx-0.5" aria-hidden="true" />
+                <button
+                  type="button"
+                  disabled={renderingPreview}
+                  onClick={() => {
+                    setReprocessTick((t) => t + 1);
+                    onToast('Memproses ulang gambar dokumen...', 'info');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] disabled:opacity-50 px-2.5 py-1.5 font-semibold text-[#287FF5] min-h-[32px]"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${renderingPreview ? 'animate-spin' : ''}`} />
+                  Proses Ulang
+                </button>
+              </div>
+
+              {compareMode === 'split' ? (
+                <div className="w-full flex flex-col items-center gap-2">
+                  <div className="relative inline-block max-w-full overflow-hidden rounded-2xl bg-white border border-[#E8EDF4] shadow-soft select-none">
+                    <img
+                      src={previewUrl || currentDraft.originalImage}
+                      alt="Hasil pemrosesan dokumen"
+                      referrerPolicy="no-referrer"
+                      className="block max-w-full max-h-[52vh] sm:max-h-[58vh] object-contain"
+                    />
+                    <img
+                      src={beforePreviewUrl || currentDraft.originalImage}
+                      alt="Dokumen sebelum diproses"
+                      referrerPolicy="no-referrer"
+                      style={{ clipPath: `inset(0 ${100 - compareSplitPct}% 0 0)` }}
+                      className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                    />
+                    <div
+                      aria-hidden="true"
+                      style={{ left: `${compareSplitPct}%` }}
+                      className="absolute inset-y-0 w-0.5 bg-[#287FF5] shadow-md pointer-events-none"
+                    >
+                      <span className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-7 h-7 rounded-full bg-[#287FF5] text-white shadow-md flex items-center justify-center text-[10px] font-bold">
+                        ↔
+                      </span>
+                    </div>
+                    <span className="absolute top-2.5 left-2.5 rounded-lg bg-[#172033]/75 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      Original
+                    </span>
+                    <span className="absolute top-2.5 right-2.5 rounded-lg bg-[#287FF5]/90 px-2 py-0.5 text-[10px] font-semibold text-white">
+                      Hasil Scan
+                    </span>
+                  </div>
+                  <div className="w-full max-w-xs flex items-center gap-2 px-2">
+                    <span className="text-[10px] font-semibold text-[#7A8495]">Before</span>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      value={compareSplitPct}
+                      onChange={(e) => setCompareSplitPct(Number(e.target.value))}
+                      aria-label="Geser perbandingan sebelum dan sesudah"
+                      className="flex-1 accent-[#287FF5]"
+                    />
+                    <span className="text-[10px] font-semibold text-[#287FF5]">After</span>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  ref={signStageRef}
+                  className="relative inline-flex items-center justify-center select-none"
+                >
+                  <img
+                    src={
+                      compareMode === 'original'
+                        ? beforePreviewUrl || currentDraft.originalImage
+                        : previewUrl || currentDraft.originalImage
+                    }
+                    alt={compareMode === 'original' ? 'Pratinjau gambar asli' : 'Pratinjau hasil edit'}
+                    referrerPolicy="no-referrer"
+                    draggable={false}
+                    className="max-w-full max-h-[54vh] sm:max-h-[60vh] object-contain rounded-2xl bg-white border border-[#E8EDF4] shadow-soft transition-opacity duration-150"
+                  />
+                  {compareMode === 'original' && (
+                    <span className="absolute top-2.5 left-2.5 rounded-lg bg-[#172033]/80 px-2.5 py-1 text-[10px] font-semibold text-white">
+                      Original (Tanpa Filter)
+                    </span>
+                  )}
+
+                  {/* Interactive Draggable Signature Overlays when TTD tab is active */}
+                  {editorTab === 'sign' &&
+                    compareMode !== 'original' &&
+                    (currentSettings.signatures ?? []).map((sig) => {
+                      const isSelected = sig.id === selectedSigId;
+                      return (
+                        <div
+                          key={sig.id}
+                          onPointerDown={handleSigPointerDown(sig)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSigId(sig.id);
+                          }}
+                          style={{
+                            left: `${sig.x * 100}%`,
+                            top: `${sig.y * 100}%`,
+                            width: `${sig.width * 100}%`,
+                            transform: `translate(-50%, -50%) rotate(${sig.rotation}deg)`,
+                            opacity: sig.opacity ?? 1,
+                          }}
+                          className={`absolute touch-none cursor-grab active:cursor-grabbing rounded-lg p-1 transition-shadow ${
+                            isSelected
+                              ? 'ring-2 ring-[#287FF5] bg-[#287FF5]/5 shadow-md'
+                              : 'ring-1 ring-dashed ring-[#287FF5]/50 hover:ring-[#287FF5]'
+                          }`}
+                        >
+                          <img
+                            src={sig.signatureDataUrl}
+                            alt="Tanda tangan"
+                            draggable={false}
+                            className="w-full h-auto block pointer-events-none select-none"
+                          />
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+
               {renderingPreview && (
                 <div className="absolute bottom-3 right-3 rounded-xl bg-white/95 border border-[#E8EDF4] shadow-soft px-3 py-1.5 flex items-center gap-2 text-xs text-[#172033]">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#287FF5]" />
-                  Memproses...
+                  Memproses di latar belakang...
                 </div>
               )}
             </div>
@@ -786,7 +1169,13 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 <FilterSelector
                   activeFilter={currentSettings.filter}
                   previewImage={currentDraft.originalImage}
-                  onSelect={(filter) => updateCurrentSettings((prev) => ({ ...prev, filter }))}
+                  onSelect={(filter) =>
+                    updateCurrentSettings((prev) => ({
+                      ...prev,
+                      filter,
+                      adaptiveParams: undefined,
+                    }))
+                  }
                 />
               </div>
             )}
@@ -836,7 +1225,138 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
 
             {editorTab === 'enhance' && (
               <div className="space-y-3.5">
-                {currentQuality && (
+                {/* Primary Default Mode: AI Auto Enhance */}
+                <button
+                  type="button"
+                  disabled={hybridRunning}
+                  onClick={() => void handleRunSmartEnhance('ai_auto')}
+                  className="btn-press w-full flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] disabled:opacity-60 px-4 py-3 text-xs font-semibold text-white shadow-soft min-h-[46px]"
+                >
+                  {hybridRunning && activeSmartPreset === 'ai_auto' ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Memilih Pipeline Terbaik...
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4" />
+                      AI Auto Enhance (Otomatis)
+                    </>
+                  )}
+                </button>
+
+                {/* Live Progressive Processing Indicator */}
+                {hybridRunning && hybridProgress && (
+                  <div className="rounded-2xl bg-[#EAF3FF] border border-[#CFE3FF] p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-[#1C6FE0]">
+                      <span className="truncate pr-2">{hybridProgress.label}</span>
+                      <span className="font-mono tabular-nums">{hybridProgress.progressPct}%</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-white overflow-hidden">
+                      <div
+                        className="h-full bg-[#287FF5] transition-all duration-200"
+                        style={{ width: `${hybridProgress.progressPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Document-Specific Smart Presets */}
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['smart_restoration', 'Smart Restore'],
+                      ['text_clarity', 'Text Clarity'],
+                      ['shadow_recovery', 'Shadow Recovery'],
+                    ] as const
+                  ).map(([presetId, label]) => {
+                    const isSelected = activeSmartPreset === presetId && Boolean(currentHybrid);
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        disabled={hybridRunning}
+                        onClick={() => void handleRunSmartEnhance(presetId)}
+                        className={`btn-press rounded-xl border px-2 py-2.5 text-[11px] font-semibold min-h-[42px] transition-colors ${
+                          isSelected
+                            ? 'border-[#287FF5] bg-[#EAF3FF] text-[#287FF5]'
+                            : 'border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] text-[#172033]'
+                        } disabled:opacity-50`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Adaptive Diagnosis & Candidate Comparison Card */}
+                {currentHybrid && (
+                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3 space-y-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-[#172033]">
+                          {currentHybrid.metrics.documentClassLabel}
+                        </p>
+                        <p className="text-[11px] text-[#7A8495] mt-0.5 leading-snug">
+                          {currentHybrid.diagnosisSummary}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCompareMode((m) => (m === 'split' ? 'processed' : 'split'))}
+                        className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-white border border-[#E8EDF4] px-2 py-1 text-[10px] font-semibold text-[#287FF5] hover:bg-[#EAF3FF]"
+                      >
+                        <Columns2 className="w-3 h-3" />
+                        {compareMode === 'split' ? 'Tutup Split' : 'Original vs Restored'}
+                      </button>
+                    </div>
+
+                    {/* Compact Candidate Score Comparison */}
+                    <div className="space-y-1.5 pt-1 border-t border-[#E8EDF4]">
+                      {currentHybrid.candidates.map((cand) => {
+                        const isWinner = cand.id === currentHybrid.selectedCandidateId;
+                        return (
+                          <div
+                            key={cand.id}
+                            className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] ${
+                              isWinner
+                                ? 'bg-[#EAF3FF] text-[#172033] font-semibold'
+                                : 'bg-white text-[#7A8495]'
+                            }`}
+                          >
+                            <span className="flex items-center gap-1.5 truncate">
+                              {isWinner && <Check className="w-3 h-3 text-[#287FF5] shrink-0" />}
+                              <span className="truncate">{cand.label}</span>
+                              {!cand.valid && (
+                                <span className="text-[10px] text-[#EB6464]">(Ditolak)</span>
+                              )}
+                            </span>
+                            <span className="font-mono tabular-nums shrink-0 ml-2">
+                              {cand.overallScore}/100
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {currentHybrid.metrics.warnings.length > 0 && (
+                      <div className="rounded-xl bg-[#FFF8EB] border border-[#F5DFA8] px-2.5 py-2 text-[11px] text-[#8F600D] space-y-1">
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          Peringatan Kualitas
+                        </div>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {currentHybrid.metrics.warnings.map((w, idx) => (
+                            <li key={idx}>{w}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Initial Local Quality Report (before Smart Enhance runs) */}
+                {!currentHybrid && currentQuality && (
                   <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3.5 space-y-1.5 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-[#172033]">Kualitas Pindaian</span>
@@ -866,71 +1386,171 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   </div>
                 )}
 
+                {/* Reprocess & Reset Row */}
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() =>
-                      updateCurrentSettings((prev) => ({
-                        ...prev,
-                        filter: 'enhance',
-                        adjustments: {
-                          ...DEFAULT_ADJUSTMENTS,
-                          contrast: 18,
-                          sharpness: 38,
-                          shadowReduction: 45,
-                        },
-                      }))
-                    }
-                    className="btn-press rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
+                    disabled={hybridRunning || renderingPreview}
+                    onClick={() => {
+                      if (activeSmartPreset) {
+                        void handleRunSmartEnhance(activeSmartPreset);
+                      } else {
+                        setReprocessTick((t) => t + 1);
+                        onToast('Memproses ulang gambar dokumen...', 'info');
+                      }
+                    }}
+                    className="btn-press inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#172033] min-h-[38px]"
                   >
-                    Auto Enhance
+                    <RefreshCw className="w-3.5 h-3.5 text-[#287FF5]" />
+                    Reprocess
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      updateCurrentSettings((prev) => ({
-                        ...prev,
-                        filter: 'magic',
-                        adjustments: {
-                          ...DEFAULT_ADJUSTMENTS,
-                          shadowReduction: 70,
-                          brightness: 10,
-                          contrast: 15,
-                        },
-                      }))
-                    }
-                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
-                  >
-                    Hapus Bayangan
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateCurrentSettings((prev) => ({
-                        ...prev,
-                        filter: 'bw',
-                        adjustments: { ...DEFAULT_ADJUSTMENTS, contrast: 25, sharpness: 45 },
-                      }))
-                    }
-                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
-                  >
-                    Teks Tajam B&W
-                  </button>
-                  <button
-                    type="button"
+                    disabled={hybridRunning}
                     onClick={handleResetActiveTool}
-                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#7A8495] min-h-[42px]"
+                    className="btn-press rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#7A8495] min-h-[38px]"
                   >
-                    Reset Semua
+                    Reset
                   </button>
                 </div>
               </div>
             )}
+            {editorTab === 'sign' && (() => {
+              const placedList = currentSettings.signatures ?? [];
+              const activeSig =
+                placedList.find((s) => s.id === selectedSigId) ?? placedList[placedList.length - 1];
+              return (
+                <div className="space-y-3.5">
+                  <button
+                    type="button"
+                    onClick={() => setSignatureModalOpen(true)}
+                    className="btn-press w-full flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] px-4 py-3 text-xs font-semibold text-white shadow-soft min-h-[44px]"
+                  >
+                    <Plus className="w-4 h-4" />
+                    Tambah / Pilih Tanda Tangan (TTD)
+                  </button>
+
+                  {placedList.length === 0 ? (
+                    <p className="text-xs text-[#7A8495] leading-relaxed rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3">
+                      Ketuk tombol di atas untuk menggambar tanda tangan atau mengunggah foto TTD. Setelah ditambahkan, geser TTD langsung di atas dokumen.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-[#172033]">
+                          TTD Terpasang ({placedList.length})
+                        </span>
+                        {activeSig && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSignature(activeSig.id)}
+                            className="inline-flex items-center gap-1 text-[#EB6464] hover:underline font-medium"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Hapus TTD
+                          </button>
+                        )}
+                      </div>
+
+                      {placedList.length > 1 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {placedList.map((sig, idx) => (
+                            <button
+                              key={sig.id}
+                              type="button"
+                              onClick={() => setSelectedSigId(sig.id)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                                activeSig?.id === sig.id
+                                  ? 'border-[#287FF5] bg-[#EAF3FF] text-[#287FF5]'
+                                  : 'border-[#E8EDF4] bg-white text-[#7A8495]'
+                              }`}
+                            >
+                              TTD #{idx + 1}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {activeSig && (
+                        <div className="space-y-2.5 rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3">
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="text-[#7A8495] font-medium">Ukuran TTD</span>
+                              <span className="font-mono tabular-nums font-semibold text-[#172033]">
+                                {Math.round(activeSig.width * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.1}
+                              max={0.75}
+                              step={0.01}
+                              value={activeSig.width}
+                              onChange={(e) =>
+                                handleUpdateSignature(activeSig.id, {
+                                  width: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-[#287FF5]"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="text-[#7A8495] font-medium">Kemiringan</span>
+                              <span className="font-mono tabular-nums font-semibold text-[#172033]">
+                                {activeSig.rotation > 0 ? '+' : ''}
+                                {activeSig.rotation}°
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-30}
+                              max={30}
+                              step={1}
+                              value={activeSig.rotation}
+                              onChange={(e) =>
+                                handleUpdateSignature(activeSig.id, {
+                                  rotation: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-[#287FF5]"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="text-[#7A8495] font-medium">Ketebalan Tinta</span>
+                              <span className="font-mono tabular-nums font-semibold text-[#172033]">
+                                {Math.round((activeSig.opacity ?? 1) * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.5}
+                              max={1}
+                              step={0.05}
+                              value={activeSig.opacity ?? 1}
+                              onChange={(e) =>
+                                handleUpdateSignature(activeSig.id, {
+                                  opacity: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-[#287FF5]"
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
-          {/* 5-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance) */}
-          <div className="border-t border-[#E8EDF4] bg-white px-2 py-2">
-            <div className="grid grid-cols-5 gap-1">
+          {/* 6-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance / TTD) */}
+          <div className="border-t border-[#E8EDF4] bg-white px-1.5 py-2">
+            <div className="grid grid-cols-6 gap-1">
               {(
                 [
                   ['crop', 'Crop', Crop],
@@ -938,6 +1558,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   ['filters', 'Filters', Wand2],
                   ['adjust', 'Adjust', SlidersHorizontal],
                   ['enhance', 'Enhance', Sparkles],
+                  ['sign', 'TTD', PenTool],
                 ] as const
               ).map(([id, label, Icon]) => {
                 const isActive = editorTab === id;
@@ -961,6 +1582,13 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           </div>
         </aside>
       </div>
+
+      <SignaturePadModal
+        open={signatureModalOpen}
+        onClose={() => setSignatureModalOpen(false)}
+        onSelectSignature={(dataUrl) => handleAddSignatureOverlay(dataUrl)}
+        onToast={onToast}
+      />
     </div>
   );
 };

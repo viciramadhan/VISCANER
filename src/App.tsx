@@ -9,7 +9,8 @@ import { HomeView } from './components/HomeView';
 import { Layout } from './components/Layout';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { SettingsView } from './components/SettingsView';
-import { ToolsView, type ActiveToolPanel } from './components/ToolsView';
+import { ToolsView } from './components/ToolsView';
+import { ToolWorkspaceView } from './components/ToolWorkspaceView';
 import { ConfirmationDialog } from './components/ui/DesignPrimitives';
 import { OnboardingScreen } from './components/ui/OnboardingScreen';
 import { decodeDataUrlImage, processUploadedImageFile } from './services/cameraService';
@@ -36,6 +37,7 @@ import type {
   NavTab,
   SaveStatus,
   ScannedDocument,
+  ToolWorkspaceId,
 } from './types/document';
 
 interface ToastState {
@@ -61,7 +63,6 @@ export default function App() {
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [view, setView] = useState<AppView>({ kind: 'tab', tab: 'home' });
-  const [toolsInitialTab, setToolsInitialTab] = useState<ActiveToolPanel>('merge');
   const [showOnboarding, setShowOnboarding] = useState<boolean>(shouldShowInitialOnboarding);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [pendingPermanentDeleteDoc, setPendingPermanentDeleteDoc] =
@@ -85,10 +86,12 @@ export default function App() {
     setShowOnboarding(false);
   }, []);
 
-  const handleOpenTools = useCallback((initialTool?: ActiveToolPanel) => {
-    setToolsInitialTab(initialTool ?? 'merge');
-    setView({ kind: 'tab', tab: 'tools' });
-  }, []);
+  const handleOpenToolWorkspace = useCallback(
+    (toolId: ToolWorkspaceId, returnTab: NavTab = 'tools') => {
+      setView({ kind: 'tool', toolId, returnTab });
+    },
+    []
+  );
 
   const handleTriggerSearch = useCallback(() => {
     setView((curr) => {
@@ -231,6 +234,10 @@ export default function App() {
         } else {
           setView({ kind: 'tab', tab: 'home' });
         }
+        return;
+      }
+      if (state.view.kind === 'tool') {
+        setView({ kind: 'tab', tab: state.view.returnTab ?? 'tools' });
         return;
       }
       if (state.view.kind === 'preview') {
@@ -913,6 +920,18 @@ export default function App() {
       );
     }
 
+    if (view.kind === 'tool') {
+      return (
+        <ToolWorkspaceView
+          toolId={view.toolId}
+          documents={documents}
+          onBack={() => setView({ kind: 'tab', tab: view.returnTab ?? 'tools' })}
+          onUpdateDocument={handleUpdateDocument}
+          onToast={showToast}
+        />
+      );
+    }
+
     const activeTab: NavTab = view.tab;
 
     return (
@@ -937,7 +956,7 @@ export default function App() {
             onUploadFiles={(files) => void handleUploadFiles(files)}
             onImportDataUrls={(urls) => void handleImportDataUrls(urls)}
             onImportPdf={(file) => void handleImportPdf(file)}
-            onOpenTools={handleOpenTools}
+            onOpenToolWorkspace={(toolId) => handleOpenToolWorkspace(toolId, 'home')}
             onNavigateTab={(tab) => setView({ kind: 'tab', tab })}
             onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
             onOpenDocumentOcr={(doc) => handleOpenDocument(doc, 'text')}
@@ -977,13 +996,7 @@ export default function App() {
         {activeTab === 'tools' && (
           <ToolsView
             documents={documents}
-            initialTool={toolsInitialTab}
-            onStartCamera={() => setView({ kind: 'camera', mode: 'new' })}
-            onUploadFiles={(files) => void handleUploadFiles(files)}
-            onImportDataUrls={(urls) => void handleImportDataUrls(urls)}
-            onImportPdf={(file) => void handleImportPdf(file)}
-            onOpenForOcr={(doc) => handleOpenDocument(doc, 'text')}
-            onOpenDocument={(doc) => handleOpenDocument(doc, 'scan')}
+            onOpenToolWorkspace={(toolId) => handleOpenToolWorkspace(toolId, 'tools')}
             onReloadDocuments={loadInitialData}
             onToast={showToast}
           />

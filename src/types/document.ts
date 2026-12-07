@@ -16,7 +16,23 @@ export type FilterMode =
   | 'enhance'
   | 'grayscale'
   | 'bw'
+  | 'receipt'
   | 'photo';
+
+export interface ScanModeMeta {
+  id: FilterMode;
+  label: string;
+  shortDescription: string;
+}
+
+export const SCAN_MODE_OPTIONS: ScanModeMeta[] = [
+  { id: 'original', label: 'Original', shortDescription: 'Foto asli tanpa pemrosesan warna' },
+  { id: 'magic', label: 'Document Color', shortDescription: 'Warna & stempel tajam, cahaya merata' },
+  { id: 'enhance', label: 'Clean Document', shortDescription: 'Kertas putih bersih, bebas bayangan' },
+  { id: 'bw', label: 'Black & White', shortDescription: 'Hitam-putih adaptif Sauvola untuk teks' },
+  { id: 'grayscale', label: 'Grayscale', shortDescription: 'Abu-abu kontras tinggi & jernih' },
+  { id: 'receipt', label: 'Receipt', shortDescription: 'Struk thermal & angka kecil kontras tinggi' },
+];
 
 export interface ImageAdjustments {
   brightness: number; // -60 to 60, default 0
@@ -27,6 +43,130 @@ export interface ImageAdjustments {
   shadowReduction: number; // 0 to 100, default 0
 }
 
+export type DocumentClass =
+  | 'official_letter'
+  | 'receipt'
+  | 'invoice'
+  | 'photocopy'
+  | 'book_page'
+  | 'colored_document'
+  | 'handwritten'
+  | 'stamped_signed';
+
+export type SmartEnhancePreset =
+  | 'ai_auto'
+  | 'smart_restoration'
+  | 'text_clarity'
+  | 'shadow_recovery';
+
+export type DegradationLevel = 'none' | 'mild' | 'moderate' | 'severe';
+
+export interface AdaptiveCvParams {
+  targetMode: FilterMode;
+  denoiseStrength: number; // 0..0.85
+  denoiseRangeSigma: number; // 10..32 (lower preserves thin strokes & decimals)
+  glareSuppressionStrength: number; // 0..1
+  shadowLiftStrength: number; // 0..1
+  morphRadiusPx: number; // 10..64
+  targetPaper: number; // 236..254
+  maxGain: number; // 1.4..3.2
+  whiteFloor: number; // 188..234
+  chromaProtectLimit: number; // 14..40 (lower protects pale colored ink/stamps)
+  inkGamma: number; // 1.0..1.5
+  inkDarkenOffset: number; // 0..28
+  saturationBoost: number; // 0..1.25
+  deblurIterations: number; // 0..2
+  deblurAmount: number; // 0..75
+  sauvolaBlend: number; // 0..1 (0 = preserve color/tone, >0 blends adaptive local text separation)
+  sauvolaK: number; // 0.10..0.30
+  preserveColorStamps: boolean;
+}
+
+export interface DegradationMetrics {
+  width: number;
+  height: number;
+  blurScore: number; // Laplacian variance (higher = sharper)
+  blurSeverity: DegradationLevel;
+  noiseScore: number; // 0..100 smooth-region residual MAD
+  noiseSeverity: DegradationLevel;
+  shadowSeverity: number; // 0..100 illumination drop severity
+  shadowLevel: DegradationLevel;
+  glareRatio: number; // 0..1 clipped specular hotspot ratio
+  glareSeverity: DegradationLevel;
+  unevenLightingScore: number; // 0..100 spatial paper brightness spread
+  exposureQuality: 'good' | 'underexposed' | 'overexposed' | 'uneven';
+  meanLuminance: number; // 0..255
+  textRegionContrast: number; // 0..255 local ink-paper contrast
+  chromaRatio: number; // 0..1 saturated ink/stamp/logo pixel ratio
+  textEdgeDensity: number; // 0..1 strong stroke edge ratio
+  documentClass: DocumentClass;
+  documentClassLabel: string;
+  needsAiRestoration: boolean;
+  aiJustificationReasons: string[];
+  warnings: string[];
+}
+
+export interface ProcessingPlan {
+  preset: SmartEnhancePreset;
+  documentClass: DocumentClass;
+  selectedMode: FilterMode;
+  operations: string[];
+  shouldInvokeAi: boolean;
+  aiJustification: string;
+  cvParams: AdaptiveCvParams;
+}
+
+export interface CandidateEvaluation {
+  id: 'original' | 'fast_cv' | 'ai_restored';
+  label: string;
+  overallScore: number; // 0..100
+  readabilityScore: number; // 0..100
+  sharpnessScore: number; // 0..100
+  uniformityScore: number; // 0..100
+  glareControlScore: number; // 0..100
+  contentPreservationScore: number; // 0..100
+  valid: boolean;
+  rejectionReason?: string;
+  elapsedMs: number;
+  estimatedMemoryMB: number;
+}
+
+export interface HybridScanResult {
+  selectedCandidateId: 'original' | 'fast_cv' | 'ai_restored';
+  winnerDataUrl: string;
+  width: number;
+  height: number;
+  metrics: DegradationMetrics;
+  plan: ProcessingPlan;
+  candidates: CandidateEvaluation[];
+  usedAiRestoration: boolean;
+  aiProviderLabel: string;
+  diagnosisSummary: string;
+  totalElapsedMs: number;
+  estimatedPeakMemoryMB: number;
+  recommendedFilter: FilterMode;
+  recommendedAdjustments: ImageAdjustments;
+  recommendedAdaptiveParams?: AdaptiveCvParams;
+}
+
+export interface SavedSignature {
+  id: string;
+  label: string;
+  dataUrl: string; // Transparent PNG data URL
+  createdAt: number;
+}
+
+export interface PlacedSignature {
+  id: string;
+  signatureDataUrl: string;
+  x: number; // Normalized center X (0..1)
+  y: number; // Normalized center Y (0..1)
+  width: number; // Normalized width relative to page width (0.08..0.85)
+  height?: number; // Optional normalized height (derived from signature PNG aspect ratio)
+  rotation: number; // Degrees (-45..45)
+  opacity: number; // 0.3..1.0
+}
+
 export interface PageEditSettings {
   corners: CornerPoints;
   applyPerspective: boolean;
@@ -35,6 +175,8 @@ export interface PageEditSettings {
   flipHorizontal?: boolean;
   filter: FilterMode;
   adjustments: ImageAdjustments;
+  adaptiveParams?: AdaptiveCvParams;
+  signatures?: PlacedSignature[];
 }
 
 export interface ImageQualityReport {
@@ -225,8 +367,22 @@ export type SaveStatus = 'idle' | 'saving' | 'saved' | 'failed';
 
 export type NavTab = 'home' | 'documents' | 'tools' | 'favorites' | 'settings';
 
+export type ToolWorkspaceId =
+  | 'merge-pdf'
+  | 'split-pdf'
+  | 'compress-pdf'
+  | 'extract-pages'
+  | 'rotate-pdf'
+  | 'reorder-pages'
+  | 'image-to-pdf'
+  | 'ocr-to-text'
+  | 'ocr-to-word'
+  | 'compress-image'
+  | 'sign-document';
+
 export type AppView =
   | { kind: 'tab'; tab: NavTab }
+  | { kind: 'tool'; toolId: ToolWorkspaceId; returnTab?: NavTab }
   | { kind: 'camera'; mode: 'new' | 'append'; targetDocumentId?: string }
   | {
       kind: 'editor';

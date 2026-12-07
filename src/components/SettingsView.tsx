@@ -500,12 +500,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setDefaultFilter(e.target.value as FilterMode)}
                 className="w-full rounded-xl border border-[#E8EDF4] bg-white px-3.5 py-2.5 text-sm text-[#172033] min-h-[44px]"
               >
-                <option value="magic">Magic Color</option>
-                <option value="enhance">Document Enhance</option>
-                <option value="original">Original</option>
+                <option value="magic">Document Color</option>
+                <option value="enhance">Clean Document</option>
+                <option value="bw">Black &amp; White</option>
                 <option value="grayscale">Grayscale</option>
-                <option value="bw">Black & White</option>
-                <option value="photo">Photo Mode</option>
+                <option value="receipt">Receipt (Struk)</option>
+                <option value="original">Original</option>
               </select>
             </label>
           </div>

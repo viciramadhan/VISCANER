@@ -246,14 +246,17 @@ describe('VISCANER Full Audit — Camera, Crop Editor & Error Handling Guards', 
     expect(partsSrc).toContain('max-h-[44vh]');
   });
 
-  it('guards ToolsView against >50MB PDFs and avoids broken PDF preview iframe on Native Android', () => {
-    const toolsSrc = fs.readFileSync(path.join(root, 'src/components/ToolsView.tsx'), 'utf8');
+  it('guards ToolWorkspaceView against >50MB PDFs and avoids broken PDF preview iframe on Native Android', () => {
+    const workspaceSrc = fs.readFileSync(
+      path.join(root, 'src/components/ToolWorkspaceView.tsx'),
+      'utf8'
+    );
     const previewSrc = fs.readFileSync(
       path.join(root, 'src/components/DocumentPreviewView.tsx'),
       'utf8'
     );
-    expect(toolsSrc).toContain('MAX_PDF_TOOL_BYTES');
-    expect(toolsSrc).toContain('await triggerBlobDownload(');
+    expect(workspaceSrc).toContain('MAX_PDF_TOOL_BYTES');
+    expect(workspaceSrc).toContain('await triggerBlobDownload(');
     expect(previewSrc).toContain('mountedRef');
     expect(previewSrc).toContain('Android WebView tidak menampilkan pratinjau PDF inline');
   });

@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { degrees, PDFDocument } from 'pdf-lib';
+import { degrees, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream } from 'pdf-lib';
 import type {
   DocumentPage,
   PdfMarginMode,
@@ -420,6 +420,300 @@ export async function optimizePdfBytes(
     pageCount: doc.getPageCount(),
     originalSize: input.byteLength,
   };
+}
+
+export type PdfCompressionLevel = 'low' | 'medium' | 'high';
+
+export interface PdfCompressionResult {
+  bytes: Uint8Array;
+  pageCount: number;
+  originalSize: number;
+  compressedSize: number;
+  reencodedImagesCount: number;
+  savedPercent: number;
+}
+
+async function recompressJpegBytesInBrowser(
+  jpegBytes: Uint8Array,
+  maxSide: number,
+  quality: number
+): Promise<Uint8Array | null> {
+  if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+    return null;
+  }
+  const blob = new Blob([jpegBytes.buffer as ArrayBuffer], { type: 'image/jpeg' });
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const img = await loadImageElement(objUrl);
+    const scale = Math.min(1, maxSide / Math.max(1, img.naturalWidth, img.naturalHeight));
+    const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
+    const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const outBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', quality)
+      );
+      if (!outBlob) return null;
+      const outBytes = new Uint8Array(await outBlob.arrayBuffer());
+      return outBytes.byteLength < jpegBytes.byteLength ? outBytes : null;
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+/**
+ * Compresses a PDF at selectable levels ('low' | 'medium' | 'high'):
+ * - Re-encodes embedded JPEG image streams (DCTDecode) inside the PDF while keeping text legible
+ * - Strips redundant info metadata and enables PDF Object Streams
+ * - Honestly reports actual before/after byte sizes
+ */
+export async function compressPdfBytes(
+  input: Uint8Array,
+  level: PdfCompressionLevel = 'medium',
+  onProgress?: (pct: number) => void
+): Promise<PdfCompressionResult> {
+  onProgress?.(12);
+  const doc = await PDFDocument.load(input, { ignoreEncryption: true });
+
+  const configMap: Record<PdfCompressionLevel, { maxSide: number; quality: number }> = {
+    low: { maxSide: 2000, quality: 0.84 },
+    medium: { maxSide: 1550, quality: 0.68 },
+    high: { maxSide: 1180, quality: 0.52 },
+  };
+  const cfg = configMap[level];
+
+  const indirectObjects = doc.context.enumerateIndirectObjects();
+  const jpegCandidates: Array<{
+    ref: (typeof indirectObjects)[number][0];
+    dict: PDFDict;
+    contents: Uint8Array;
+  }> = [];
+
+  for (const [ref, obj] of indirectObjects) {
+    if (obj instanceof PDFRawStream) {
+      const subtype = obj.dict.get(PDFName.of('Subtype'));
+      const filter = obj.dict.get(PDFName.of('Filter'));
+      const isImage = subtype === PDFName.of('Image');
+      const isJpeg = filter === PDFName.of('DCTDecode');
+      if (isImage && isJpeg && obj.contents.byteLength > 18_000) {
+        jpegCandidates.push({ ref, dict: obj.dict, contents: obj.contents });
+      }
+    }
+  }
+
+  let reencodedImagesCount = 0;
+  for (let i = 0; i < jpegCandidates.length; i++) {
+    const { ref, dict, contents } = jpegCandidates[i];
+    const smaller = await recompressJpegBytesInBrowser(contents, cfg.maxSide, cfg.quality);
+    if (smaller && smaller.byteLength < contents.byteLength) {
+      const newDict = dict.clone(doc.context);
+      // Update pixel dimensions if image was resized
+      const blob = new Blob([smaller.buffer as ArrayBuffer], { type: 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+      try {
+        const metaImg = await loadImageElement(url);
+        newDict.set(PDFName.of('Width'), PDFNumber.of(metaImg.naturalWidth));
+        newDict.set(PDFName.of('Height'), PDFNumber.of(metaImg.naturalHeight));
+        newDict.set(PDFName.of('Length'), PDFNumber.of(smaller.byteLength));
+        doc.context.assign(ref, PDFRawStream.of(newDict, smaller));
+        reencodedImagesCount++;
+      } catch {
+        // Keep original stream if metadata read fails
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    onProgress?.(20 + Math.round(((i + 1) / Math.max(1, jpegCandidates.length)) * 65));
+  }
+
+  // Strip verbose metadata fields cleanly
+  doc.setTitle('');
+  doc.setSubject('');
+  doc.setKeywords([]);
+  doc.setProducer('VISCANER');
+
+  onProgress?.(90);
+  const bytes = await doc.save({ useObjectStreams: true });
+  onProgress?.(100);
+
+  const originalSize = input.byteLength;
+  const compressedSize = bytes.byteLength;
+  const savedPercent =
+    originalSize > 0
+      ? Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100))
+      : 0;
+
+  return {
+    bytes,
+    pageCount: doc.getPageCount(),
+    originalSize,
+    compressedSize,
+    reencodedImagesCount,
+    savedPercent,
+  };
+}
+
+export interface SplitPdfOutputItem {
+  label: string;
+  rangeExpr: string;
+  bytes: Uint8Array;
+  pageCount: number;
+  byteLength: number;
+}
+
+/**
+ * Splits one PDF into multiple valid PDF files based on semicolon/newline-separated range specs
+ * (e.g. ["1-2", "3-5"]) or chunking mode.
+ */
+export async function splitPdfByRanges(
+  input: Uint8Array,
+  rangeSpecs: string[]
+): Promise<SplitPdfOutputItem[]> {
+  const src = await PDFDocument.load(input, { ignoreEncryption: true });
+  const total = src.getPageCount();
+  const outputs: SplitPdfOutputItem[] = [];
+
+  for (let i = 0; i < rangeSpecs.length; i++) {
+    const expr = rangeSpecs[i].trim();
+    if (!expr) continue;
+    const indices = parsePageRangeExpression(expr, total);
+    if (indices.length === 0) {
+      throw new Error(`Rentang "${expr}" tidak valid untuk dokumen ${total} halaman.`);
+    }
+    const outDoc = await PDFDocument.create();
+    const copied = await outDoc.copyPages(src, indices);
+    copied.forEach((p) => outDoc.addPage(p));
+    const bytes = await outDoc.save({ useObjectStreams: true });
+    outputs.push({
+      label: `Bagian ${outputs.length + 1} (Hal. ${expr})`,
+      rangeExpr: expr,
+      bytes,
+      pageCount: outDoc.getPageCount(),
+      byteLength: bytes.byteLength,
+    });
+  }
+
+  if (outputs.length === 0) {
+    throw new Error('Tidak ada rentang halaman valid untuk dipisahkan.');
+  }
+  return outputs;
+}
+
+/**
+ * Reorders pages of a PDF according to a 0-based index permutation (supports deleting/reordering).
+ */
+export async function reorderPdfPages(
+  input: Uint8Array,
+  newOrderZeroBased: number[]
+): Promise<{ bytes: Uint8Array; pageCount: number }> {
+  if (!newOrderZeroBased.length) {
+    throw new Error('Urutan halaman tidak boleh kosong.');
+  }
+  const src = await PDFDocument.load(input, { ignoreEncryption: true });
+  const total = src.getPageCount();
+  const safeOrder = newOrderZeroBased.filter((idx) => idx >= 0 && idx < total);
+  if (!safeOrder.length) {
+    throw new Error('Indeks urutan halaman di luar jangkauan.');
+  }
+  const out = await PDFDocument.create();
+  const copied = await out.copyPages(src, safeOrder);
+  copied.forEach((p) => out.addPage(p));
+  const bytes = await out.save({ useObjectStreams: true });
+  return { bytes, pageCount: out.getPageCount() };
+}
+
+export interface PdfPageSummary {
+  index: number; // 0-based
+  pageNumber: number; // 1-based
+  widthPt: number;
+  heightPt: number;
+  rotation: number;
+  orientation: 'portrait' | 'landscape';
+}
+
+export async function inspectPdfPageDetails(
+  input: Uint8Array
+): Promise<{ pageCount: number; byteLength: number; pages: PdfPageSummary[] }> {
+  const doc = await PDFDocument.load(input, { ignoreEncryption: true });
+  const pages = doc.getPages().map((page, idx) => {
+    const { width, height } = page.getSize();
+    const rot = page.getRotation().angle;
+    const swapped = rot === 90 || rot === 270;
+    const effW = swapped ? height : width;
+    const effH = swapped ? width : height;
+    return {
+      index: idx,
+      pageNumber: idx + 1,
+      widthPt: Math.round(effW),
+      heightPt: Math.round(effH),
+      rotation: rot,
+      orientation: (effW > effH ? 'landscape' : 'portrait') as 'portrait' | 'landscape',
+    };
+  });
+  return {
+    pageCount: pages.length,
+    byteLength: input.byteLength,
+    pages,
+  };
+}
+
+/**
+ * Converts an ordered array of raw image data URLs directly into a validated multi-page PDF Blob.
+ */
+export async function imagesToPdfBlob(
+  images: Array<{ id: string; dataUrl: string; width: number; height: number }>,
+  config: PdfExportConfig
+): Promise<{ blob: Blob; fileName: string; validation: PdfValidationReport }> {
+  if (!images.length) {
+    throw new Error('Pilih minimal 1 gambar untuk dikonversi ke PDF.');
+  }
+  const syntheticPages: DocumentPage[] = images.map((img, idx) => ({
+    id: img.id,
+    order: idx,
+    originalImage: img.dataUrl,
+    processedImage: img.dataUrl,
+    thumbnailImage: img.dataUrl,
+    width: img.width,
+    height: img.height,
+    settings: {
+      corners: {
+        topLeft: { x: 0, y: 0 },
+        topRight: { x: 1, y: 0 },
+        bottomRight: { x: 1, y: 1 },
+        bottomLeft: { x: 0, y: 1 },
+      },
+      applyPerspective: false,
+      rotation: 0,
+      fineRotation: 0,
+      filter: 'original',
+      adjustments: {
+        brightness: 0,
+        contrast: 0,
+        saturation: 0,
+        sharpness: 0,
+        exposure: 0,
+        shadowReduction: 0,
+      },
+    },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  }));
+  return generateMultiPagePdfBlob(syntheticPages, config);
 }
 
 export async function inspectUploadedPdfFile(

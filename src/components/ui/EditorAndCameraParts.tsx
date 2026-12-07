@@ -10,11 +10,11 @@ import type { CornerPoints, DocumentPage, FilterMode } from '../../types/documen
 
 export const FILTER_PRESETS: Array<{ id: FilterMode; label: string; cssFilter: string }> = [
   { id: 'original', label: 'Original', cssFilter: 'none' },
-  { id: 'magic', label: 'Magic Color', cssFilter: 'contrast(1.22) saturate(1.18) brightness(1.06)' },
-  { id: 'enhance', label: 'Enhance', cssFilter: 'contrast(1.32) brightness(1.08)' },
-  { id: 'grayscale', label: 'Grayscale', cssFilter: 'grayscale(1) contrast(1.12)' },
-  { id: 'bw', label: 'B&W', cssFilter: 'grayscale(1) contrast(1.9) brightness(1.12)' },
-  { id: 'photo', label: 'Photo', cssFilter: 'saturate(1.1) contrast(1.05)' },
+  { id: 'magic', label: 'Document Color', cssFilter: 'contrast(1.22) saturate(1.18) brightness(1.06)' },
+  { id: 'enhance', label: 'Clean Document', cssFilter: 'contrast(1.36) brightness(1.1)' },
+  { id: 'bw', label: 'Black & White', cssFilter: 'grayscale(1) contrast(1.95) brightness(1.12)' },
+  { id: 'grayscale', label: 'Grayscale', cssFilter: 'grayscale(1) contrast(1.18)' },
+  { id: 'receipt', label: 'Receipt', cssFilter: 'grayscale(1) contrast(1.65) brightness(1.08)' },
 ];
 
 interface FilterSelectorProps {

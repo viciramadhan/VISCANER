@@ -509,3 +509,105 @@ export async function shareBlobViaNativeSheet(
   await saveBlobToDevice(blob, safeName);
   return 'downloaded';
 }
+
+export interface ShareableBlobItem {
+  blob: Blob;
+  fileName: string;
+}
+
+/**
+ * Shares one or multiple files natively on Android via Capacitor Share Sheet (`files: string[]`
+ * backed by FileProvider cache URIs), or via Web Share API / sequential downloads on Web/PWA.
+ */
+export async function shareMultipleBlobsViaNativeSheet(
+  items: ShareableBlobItem[],
+  title: string,
+  text: string
+): Promise<'shared' | 'downloaded'> {
+  if (!items.length) {
+    throw new Error('Tidak ada file untuk dibagikan.');
+  }
+
+  if (items.length === 1) {
+    return shareBlobViaNativeSheet(items[0].blob, items[0].fileName, title, text);
+  }
+
+  if (Capacitor.isNativePlatform()) {
+    const batchId = Date.now();
+    const uris: string[] = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const safeName = sanitizeNativeRelativeFileName(items[i].fileName);
+      const base64Data = await blobToBase64(items[i].blob);
+      const cachePath = `share/batch_${batchId}_${String(i + 1).padStart(2, '0')}_${safeName}`;
+      await Filesystem.writeFile({
+        path: cachePath,
+        data: base64Data,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      const uriRes = await Filesystem.getUri({
+        path: cachePath,
+        directory: Directory.Cache,
+      });
+      uris.push(uriRes.uri);
+    }
+
+    await Share.share({
+      title,
+      text,
+      files: uris,
+      dialogTitle: 'Bagikan Gambar VISCANER',
+    });
+    return 'shared';
+  }
+
+  const files = items.map(
+    (item) =>
+      new File([item.blob], sanitizeNativeRelativeFileName(item.fileName), {
+        type: item.blob.type || 'image/jpeg',
+      })
+  );
+
+  if (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    (!navigator.canShare || navigator.canShare({ files }))
+  ) {
+    try {
+      await navigator.share({ title, text, files });
+      return 'shared';
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return 'shared';
+      }
+    }
+  }
+
+  for (const item of items) {
+    await saveBlobToDevice(item.blob, item.fileName);
+    await new Promise((r) => globalThis.setTimeout(r, 140));
+  }
+  return 'downloaded';
+}
+
+/**
+ * Saves multiple Blobs sequentially to Android Documents/VISCANER or browser downloads.
+ */
+export async function saveMultipleBlobsToDevice(
+  items: ShareableBlobItem[]
+): Promise<{ savedCount: number; mode: 'native-documents' | 'native-share' | 'web-download' }> {
+  if (!items.length) {
+    throw new Error('Tidak ada file untuk disimpan.');
+  }
+  let lastMode: 'native-documents' | 'native-share' | 'web-download' = 'web-download';
+  for (const item of items) {
+    const res = await saveBlobToDevice(item.blob, item.fileName);
+    lastMode = res.mode;
+    if (!Capacitor.isNativePlatform() && items.length > 1) {
+      await new Promise((r) => globalThis.setTimeout(r, 140));
+    }
+  }
+  return { savedCount: items.length, mode: lastMode };
+}
+

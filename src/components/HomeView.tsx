@@ -1,7 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Camera,
-  FileInput,
   FileOutput,
   FileText,
   FileType2,
@@ -9,18 +8,19 @@ import {
   LayoutGrid,
   List,
   Minimize2,
+  PenTool,
   ScanLine,
   ScanText,
   Upload,
   Wrench,
 } from 'lucide-react';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
-import { exportTextAsWordDoc } from '../services/pdfService';
 import type {
   DocumentFolder,
   LocalUserProfile,
   NavTab,
   ScannedDocument,
+  ToolWorkspaceId,
 } from '../types/document';
 import { groupDocumentsByDate } from '../utils/formatters';
 import { getTranslations } from '../utils/i18n';
@@ -44,7 +44,7 @@ interface HomeViewProps {
   onUploadFiles: (files: FileList) => void;
   onImportDataUrls: (dataUrls: string[]) => void;
   onImportPdf: (file: File) => void;
-  onOpenTools: (initialTool?: 'merge' | 'split' | 'rotate' | 'optimize') => void;
+  onOpenToolWorkspace: (toolId: ToolWorkspaceId) => void;
   onNavigateTab: (tab: NavTab) => void;
   onOpenDocument: (doc: ScannedDocument) => void;
   onOpenDocumentOcr: (doc: ScannedDocument) => void;
@@ -66,10 +66,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onUploadFiles,
   onImportDataUrls,
   onImportPdf,
-  onOpenTools,
+  onOpenToolWorkspace,
   onNavigateTab,
   onOpenDocument,
-  onOpenDocumentOcr,
   onRenameDocument,
   onDuplicateDocument,
   onToggleFavorite,
@@ -126,41 +125,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
     imageInputRef.current?.click();
   };
 
-  const handleOcrToTextShortcut = () => {
-    const firstImageDoc = activeDocuments.find((d) => d.pages.length > 0);
-    if (firstImageDoc) {
-      onOpenDocumentOcr(firstImageDoc);
-    } else {
-      onToast('Pilih gambar atau pindai dokumen terlebih dahulu untuk menjalankan AI OCR.', 'info');
-      void handleOpenImagePicker();
-    }
-  };
-
-  const handleOcrToWordShortcut = () => {
-    const docWithOcr = activeDocuments.find((d) => d.ocrText.trim().length > 0);
-    if (docWithOcr) {
-      void exportTextAsWordDoc(docWithOcr.ocrText, docWithOcr.name, `${docWithOcr.name}_OCR`)
-        .then(() =>
-          onToast(`File Word (.doc) dari "${docWithOcr.name}" berhasil diekspor.`, 'success')
-        )
-        .catch((err) =>
-          onToast(
-            err instanceof Error ? err.message : 'Gagal mengekspor dokumen Word (.doc).',
-            'error'
-          )
-        );
-      return;
-    }
-    const firstImageDoc = activeDocuments.find((d) => d.pages.length > 0);
-    if (firstImageDoc) {
-      onOpenDocumentOcr(firstImageDoc);
-      onToast('Jalankan AI OCR pada tab Teks lalu ketuk Export Word (.doc).', 'info');
-    } else {
-      onToast('Pilih gambar dokumen terlebih dahulu untuk OCR ke Word.', 'info');
-      void handleOpenImagePicker();
-    }
-  };
-
   const quickFeatures: FeatureGridItem[] = [
     {
       id: 'smart-scan',
@@ -174,7 +138,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
       label: 'PDF Tools',
       tone: 'rose',
       icon: <Wrench className="w-5 h-5" />,
-      onClick: () => onOpenTools('merge'),
+      onClick: () => onNavigateTab('tools'),
+    },
+    {
+      id: 'sign-document',
+      label: 'TTD Dokumen',
+      tone: 'indigo',
+      icon: <PenTool className="w-5 h-5" />,
+      onClick: () => onOpenToolWorkspace('sign-document'),
     },
     {
       id: 'image-import',
@@ -184,39 +155,32 @@ export const HomeView: React.FC<HomeViewProps> = ({
       onClick: () => void handleOpenImagePicker(),
     },
     {
-      id: 'import-pdf',
-      label: 'Import PDF',
-      tone: 'amber',
-      icon: <FileInput className="w-5 h-5" />,
-      onClick: () => pdfInputRef.current?.click(),
-    },
-    {
       id: 'compress-pdf',
       label: 'Compress PDF',
       tone: 'coral',
       icon: <Minimize2 className="w-5 h-5" />,
-      onClick: () => onOpenTools('optimize'),
+      onClick: () => onOpenToolWorkspace('compress-pdf'),
     },
     {
       id: 'image-to-pdf',
       label: 'Image to PDF',
       tone: 'yellow',
       icon: <FileOutput className="w-5 h-5" />,
-      onClick: () => void handleOpenImagePicker(),
+      onClick: () => onOpenToolWorkspace('image-to-pdf'),
     },
     {
       id: 'ocr-word',
       label: 'OCR to Word',
       tone: 'sky',
       icon: <FileType2 className="w-5 h-5" />,
-      onClick: handleOcrToWordShortcut,
+      onClick: () => onOpenToolWorkspace('ocr-to-word'),
     },
     {
       id: 'ocr-text',
       label: 'OCR to Text',
       tone: 'mint',
       icon: <ScanText className="w-5 h-5" />,
-      onClick: handleOcrToTextShortcut,
+      onClick: () => onOpenToolWorkspace('ocr-to-text'),
     },
   ];
 
