@@ -399,6 +399,8 @@ export interface DraftCapturePage {
   width: number;
   height: number;
   settings?: Partial<PageEditSettings>;
+  captureSource?: 'mlkit' | 'camerax' | 'web-camera' | 'native-camera' | 'gallery';
+  perspectiveAlreadyCorrected?: boolean;
 }
 
 export const DEFAULT_CORNERS: CornerPoints = {

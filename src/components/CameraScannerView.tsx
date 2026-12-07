@@ -39,17 +39,23 @@ import {
 } from '../services/cameraXBridge';
 import { generateId } from '../services/dbService';
 import {
+  checkMlKitDocumentScannerAvailability,
+  isMlKitScannerPluginPresent,
+  launchMlKitDocumentScanner,
+} from '../services/mlKitScannerBridge';
+import {
   captureNativeAndroidPhoto,
   isNativeAndroid,
   pickNativeAndroidGalleryImages,
   subscribeAppVisibility,
 } from '../services/nativeBridge';
 import { detectDocumentCorners } from '../services/visionService';
-import type {
-  CameraGuidanceStatus,
-  CaptureResolutionPreset,
-  CornerPoints,
-  DraftCapturePage,
+import {
+  FULL_FRAME_CORNERS,
+  type CameraGuidanceStatus,
+  type CaptureResolutionPreset,
+  type CornerPoints,
+  type DraftCapturePage,
 } from '../types/document';
 import { CameraControls } from './ui/EditorAndCameraParts';
 
@@ -61,7 +67,7 @@ interface CameraScannerViewProps {
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-type CameraEngineMode = 'camerax' | 'live' | 'native';
+type CameraEngineMode = 'mlkit' | 'camerax' | 'live' | 'native';
 
 function cornersDistance(a: CornerPoints, b: CornerPoints): number {
   const d1 = Math.hypot(a.topLeft.x - b.topLeft.x, a.topLeft.y - b.topLeft.y);
@@ -118,6 +124,9 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const [engineMode, setEngineMode] = useState<CameraEngineMode>(
     cameraXAvailable ? 'camerax' : nativeAndroid ? 'native' : 'live'
   );
+  const [mlKitAvailable, setMlKitAvailable] = useState<boolean>(() => isMlKitScannerPluginPresent());
+  const [mlKitBusy, setMlKitBusy] = useState(false);
+  const [mlKitError, setMlKitError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [resolution, setResolution] = useState<CaptureResolutionPreset>(defaultResolution);
   const [capabilities, setCapabilities] = useState<CameraCapabilitiesInfo | null>(null);
@@ -474,11 +483,25 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     }).catch(() => {});
   }, [autoCapture, cameraError, cameraXAvailable, captureMode, engineMode, initializing]);
 
+  // Probe real Google Play Services / ML Kit Document Scanner availability on Android
+  useEffect(() => {
+    if (!nativeAndroid) return;
+    let cancelled = false;
+    void checkMlKitDocumentScannerAvailability().then((status) => {
+      if (!cancelled) {
+        setMlKitAvailable(status.available);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [nativeAndroid]);
+
   // Run WebView getUserMedia live stream ONLY when engineMode === 'live'
   useEffect(() => {
     if (engineMode !== 'live') {
       stopActiveStream();
-      if (engineMode === 'native') {
+      if (engineMode === 'native' || engineMode === 'mlkit') {
         setInitializing(false);
         setCameraError(null);
       }
@@ -674,6 +697,113 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       }
     }
   }, [appendCapturedDraft, nativeBusy, onToast, resolution, stopAllCameraEngines]);
+
+  /**
+   * WP-02.1: Launches official Google ML Kit Document Scanner (single or multi-page).
+   * Releases CameraX before launch to avoid camera contention, passes clean perspective-rectified
+   * pages directly into VISCANER's CamScanner RGB Cleanup & DocumentEditor pipeline,
+   * and automatically falls back to CameraX if Google Play Services / ML Kit module is unavailable.
+   */
+  const handleMlKitDocumentScan = useCallback(async () => {
+    if (mlKitBusy || nativeBusy) return;
+
+    setEngineMode('mlkit');
+    setInitializing(false);
+    setCameraError(null);
+    setMlKitError(null);
+    setMlKitBusy(true);
+    nativeActionActiveRef.current = true;
+    stopAllCameraEngines();
+
+    try {
+      const pageLimit = captureMode === 'single' ? 1 : 20;
+      const result = await launchMlKitDocumentScanner({
+        pageLimit,
+        allowGalleryImport: true,
+        scannerMode: 'base',
+      });
+      if (!mountedRef.current) return;
+
+      if (result.status === 'ok' && result.pages.length > 0) {
+        const drafts: DraftCapturePage[] = [];
+        for (const pg of result.pages) {
+          const decoded = await decodeDataUrlImage(pg.dataUrl, resolution);
+          if (!mountedRef.current) return;
+          drafts.push({
+            id: generateId('page'),
+            originalImage: decoded.dataUrl,
+            width: decoded.width || pg.width,
+            height: decoded.height || pg.height,
+            captureSource: 'mlkit',
+            perspectiveAlreadyCorrected: pg.perspectiveCorrected,
+            settings: {
+              corners: {
+                topLeft: { ...FULL_FRAME_CORNERS.topLeft },
+                topRight: { ...FULL_FRAME_CORNERS.topRight },
+                bottomRight: { ...FULL_FRAME_CORNERS.bottomRight },
+                bottomLeft: { ...FULL_FRAME_CORNERS.bottomLeft },
+              },
+              applyPerspective: false,
+            },
+          });
+        }
+
+        if (drafts.length > 0) {
+          if (captureMode === 'single') {
+            stopAllCameraEngines();
+            onCompleteCapture([...capturedPages, ...drafts]);
+          } else {
+            setCapturedPages((prev) => {
+              const next = [...prev, ...drafts];
+              onToast(
+                `${drafts.length} halaman ML Kit siap diproses (total ${next.length} halaman).`,
+                'success'
+              );
+              return next;
+            });
+          }
+        }
+      } else if (result.status === 'cancelled') {
+        onToast('Pemindaian ML Kit dibatalkan. Anda dapat mencoba lagi atau pakai CameraX.', 'info');
+      } else {
+        const msg =
+          result.message ||
+          'ML Kit Document Scanner tidak tersedia pada perangkat ini. Beralih ke CameraX.';
+        setMlKitError(msg);
+        if (result.fallbackRecommended) {
+          setMlKitAvailable(false);
+          onToast(msg, 'info');
+          setEngineMode(cameraXAvailable ? 'camerax' : 'native');
+        } else {
+          onToast(msg, 'error');
+        }
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal menjalankan ML Kit Document Scanner. Beralih ke CameraX.';
+      setMlKitError(errMsg);
+      onToast(errMsg, 'info');
+      setEngineMode(cameraXAvailable ? 'camerax' : 'native');
+    } finally {
+      nativeActionActiveRef.current = false;
+      if (mountedRef.current) {
+        setMlKitBusy(false);
+      }
+    }
+  }, [
+    cameraXAvailable,
+    captureMode,
+    capturedPages,
+    mlKitBusy,
+    nativeBusy,
+    onCompleteCapture,
+    onToast,
+    resolution,
+    stopAllCameraEngines,
+  ]);
 
   // Browser Canvas-CV live document edge detection loop:
   // Runs STRICTLY when engineMode === 'live' (never runs simultaneously with CameraX on Android).
@@ -1073,10 +1203,11 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const handleSwitchEngine = (nextMode: CameraEngineMode) => {
     if (nextMode === engineMode) return;
     setNativeError(null);
+    setMlKitError(null);
     setCameraError(null);
     setDetectedCorners(null);
     detectedCornersRef.current = null;
-    if (nextMode === 'native') {
+    if (nextMode === 'native' || nextMode === 'mlkit') {
       stopAllCameraEngines();
       setInitializing(false);
     }
@@ -1102,21 +1233,23 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   const isTransparentCameraXStage =
     engineMode === 'camerax' && !cameraError && !initializing;
 
-  const shutterReady = !capturing && !nativeBusy;
+  const shutterReady = !capturing && !nativeBusy && !mlKitBusy;
   const handleShutterPress =
-    engineMode === 'native'
-      ? () => void handleNativeAndroidCapture()
-      : engineMode === 'camerax'
-        ? cameraError || initializing
-          ? handleOpenDeviceCamera
-          : () => void handleCameraXCapture()
-        : cameraError || initializing
-          ? handleOpenDeviceCamera
-          : handleLiveCapture;
+    engineMode === 'mlkit'
+      ? () => void handleMlKitDocumentScan()
+      : engineMode === 'native'
+        ? () => void handleNativeAndroidCapture()
+        : engineMode === 'camerax'
+          ? cameraError || initializing
+            ? handleOpenDeviceCamera
+            : () => void handleCameraXCapture()
+          : cameraError || initializing
+            ? handleOpenDeviceCamera
+            : handleLiveCapture;
 
   return (
     <div
-      data-vision-engine={activeVisionEngine}
+      data-vision-engine={engineMode === 'mlkit' ? 'mlkit-document-scanner' : activeVisionEngine}
       className={`fixed inset-0 z-40 flex flex-col ${
         isTransparentCameraXStage ? 'bg-transparent' : 'bg-[#172033]'
       }`}
@@ -1153,13 +1286,28 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         </button>
 
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {/* Android Engine Switcher: Embedded CameraX Live Preview vs System Camera fallback */}
+          {/* Android Engine Switcher: ML Kit Smart Scanner | CameraX Live Preview | System Camera fallback */}
           {nativeAndroid && (
             <div className="inline-flex items-center gap-0.5 p-0.5 rounded-xl bg-[#F2F5FA] border border-[#E8EDF4]">
+              {mlKitAvailable && (
+                <button
+                  type="button"
+                  disabled={nativeBusy || mlKitBusy}
+                  onClick={() => handleSwitchEngine('mlkit')}
+                  className={`btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[34px] whitespace-nowrap transition-colors ${
+                    engineMode === 'mlkit'
+                      ? 'bg-[#287FF5] text-white shadow-xs'
+                      : 'text-[#7A8495] hover:text-[#172033]'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  ML Kit
+                </button>
+              )}
               {cameraXAvailable && (
                 <button
                   type="button"
-                  disabled={nativeBusy}
+                  disabled={nativeBusy || mlKitBusy}
                   onClick={() => handleSwitchEngine('camerax')}
                   className={`btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[34px] whitespace-nowrap transition-colors ${
                     engineMode === 'camerax'
@@ -1173,7 +1321,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
               )}
               <button
                 type="button"
-                disabled={nativeBusy}
+                disabled={nativeBusy || mlKitBusy}
                 onClick={() => handleSwitchEngine('native')}
                 className={`btn-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold min-h-[34px] whitespace-nowrap transition-colors ${
                   engineMode === 'native'
@@ -1275,7 +1423,88 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
               : 'bg-[#0E1624] overflow-y-auto p-4'
         }`}
       >
-        {engineMode === 'native' ? (
+        {engineMode === 'mlkit' ? (
+          <div className="max-w-md w-full rounded-3xl bg-white border border-[#E8EDF4] p-6 sm:p-7 text-center space-y-4 shadow-xl">
+            <div
+              className={`w-14 h-14 mx-auto rounded-2xl flex items-center justify-center ${
+                mlKitError
+                  ? 'bg-[#FDEFEF] text-[#EB6464]'
+                  : 'bg-[#EAF3FF] text-[#287FF5]'
+              }`}
+            >
+              {mlKitBusy ? (
+                <Loader2 className="w-7 h-7 animate-spin" />
+              ) : mlKitError ? (
+                <AlertCircle className="w-7 h-7" />
+              ) : (
+                <Sparkles className="w-7 h-7" />
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <h2 className="font-display text-lg font-bold text-[#172033]">
+                {mlKitBusy
+                  ? 'Membuka Google ML Kit Scanner...'
+                  : mlKitError
+                    ? 'ML Kit Scanner Tidak Tersedia'
+                    : 'ML Kit Document Scanner Siap'}
+              </h2>
+              <p className="text-sm text-[#7A8495] leading-relaxed">
+                {mlKitBusy
+                  ? 'Deteksi otomatis 4 sudut kertas & koreksi perspektif presisi sedang berjalan.'
+                  : mlKitError
+                    ? mlKitError
+                    : capturedPages.length > 0
+                      ? `${capturedPages.length} halaman sudah dipindai. Pindai halaman tambahan atau tekan centang untuk masuk ke editor VISCANER.`
+                      : 'Deteksi kertas otomatis, koreksi perspektif akurat untuk foto miring, lalu langsung masuk ke pembersihan RGB CamScanner & 6 mode VISCANER.'}
+              </p>
+            </div>
+
+            <div className="pt-2 flex flex-col gap-2.5">
+              <button
+                type="button"
+                disabled={mlKitBusy}
+                onClick={() => void handleMlKitDocumentScan()}
+                className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl bg-[#287FF5] hover:bg-[#1C6FE0] disabled:opacity-55 px-5 py-3.5 text-sm font-semibold text-white min-h-[48px]"
+              >
+                {mlKitBusy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Memindai dengan ML Kit...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    {captureMode === 'single'
+                      ? 'Mulai Scan ML Kit (1 Halaman)'
+                      : 'Mulai Scan ML Kit (Multi-Halaman)'}
+                  </>
+                )}
+              </button>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={mlKitBusy}
+                  onClick={() => void handleOpenGallery()}
+                  className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:bg-[#EAF3FF] px-4 py-3 text-xs font-semibold text-[#172033] min-h-[46px]"
+                >
+                  <Upload className="w-4 h-4 text-[#287FF5]" />
+                  Pilih Galeri
+                </button>
+                <button
+                  type="button"
+                  disabled={mlKitBusy}
+                  onClick={() => handleSwitchEngine(cameraXAvailable ? 'camerax' : 'native')}
+                  className="btn-press inline-flex items-center justify-center gap-2 rounded-2xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-4 py-3 text-xs font-semibold text-[#172033] min-h-[46px]"
+                >
+                  <Video className="w-4 h-4 text-[#287FF5]" />
+                  CameraX Live
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : engineMode === 'native' ? (
           <div className="max-w-md w-full rounded-3xl bg-white border border-[#E8EDF4] p-6 sm:p-7 text-center space-y-4 shadow-xl">
             <div
               className={`w-14 h-14 mx-auto rounded-2xl flex items-center justify-center ${
@@ -1682,7 +1911,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         }}
         capturedCount={capturedPages.length}
         lastThumbnail={capturedPages[capturedPages.length - 1]?.originalImage}
-        capturing={capturing || nativeBusy}
+        capturing={capturing || nativeBusy || mlKitBusy}
         cameraReady={shutterReady}
         onShutter={handleShutterPress}
         onOpenGallery={() => void handleOpenGallery()}

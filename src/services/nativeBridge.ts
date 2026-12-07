@@ -9,6 +9,7 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 
 interface NativePhotoPickerImage {
   dataUrl?: string;
+  fileUri?: string;
   mimeType?: string;
   width?: number;
   height?: number;
@@ -367,9 +368,25 @@ export async function pickNativeAndroidGalleryImages(
     }
 
     if (pickerResult.status === 'ok') {
-      const dataUrls = (pickerResult.images ?? [])
-        .map((img) => img.dataUrl)
-        .filter((d): d is string => typeof d === 'string' && d.startsWith('data:image/'));
+      const dataUrls: string[] = [];
+      for (const img of pickerResult.images ?? []) {
+        if (typeof img.dataUrl === 'string' && img.dataUrl.startsWith('data:image/')) {
+          dataUrls.push(img.dataUrl);
+          continue;
+        }
+        const sourcePath = img.fileUri || img.filePath;
+        if (typeof sourcePath === 'string' && sourcePath.trim()) {
+          try {
+            const webPath = Capacitor.convertFileSrc(sourcePath);
+            const loaded = await webPathToDataUrl(webPath);
+            if (loaded.startsWith('data:image/')) {
+              dataUrls.push(loaded);
+            }
+          } catch {
+            // Skip unreadable item while allowing remaining picked images through
+          }
+        }
+      }
       if (dataUrls.length > 0) {
         return { status: 'ok', dataUrls };
       }

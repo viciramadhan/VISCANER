@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
-import android.util.Base64
 import android.util.Log
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.PickVisualMediaRequest
@@ -16,7 +15,6 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
@@ -217,7 +215,7 @@ class PhotoPickerPlugin : Plugin() {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        var bitmap: Bitmap? = resolver.openInputStream(uri)?.use { stream ->
+        var bitmap: Bitmap = resolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, decodeOpts)
         } ?: return null
 
@@ -241,31 +239,27 @@ class PhotoPickerPlugin : Plugin() {
                 }
             }
 
-            val finalBitmap = bitmap!!
+            val finalBitmap = bitmap
             val outMime = if (isPng) "image/png" else "image/jpeg"
             val ext = if (isPng) "png" else "jpg"
             val format = if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
 
-            val baos = ByteArrayOutputStream()
-            finalBitmap.compress(format, JPEG_QUALITY, baos)
-            val encodedBytes = baos.toByteArray()
-
-            // Persist a copy in private cache so URI survives backgrounding
+            // Persist directly to private cache file and return fileUri/filePath (avoids giant Base64 IPC OOM)
             val cachedFile = File(cacheDir, "pick_${System.currentTimeMillis()}_${index}.$ext")
             FileOutputStream(cachedFile).use { fos ->
-                fos.write(encodedBytes)
+                finalBitmap.compress(format, JPEG_QUALITY, fos)
+                fos.flush()
             }
 
-            val base64 = Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
             return JSObject().apply {
-                put("dataUrl", "data:$outMime;base64,$base64")
+                put("fileUri", Uri.fromFile(cachedFile).toString())
+                put("filePath", cachedFile.absolutePath)
                 put("mimeType", outMime)
                 put("width", finalBitmap.width)
                 put("height", finalBitmap.height)
-                put("filePath", cachedFile.absolutePath)
             }
         } finally {
-            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 

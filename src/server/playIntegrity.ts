@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { computeBodyDigest } from './rateLimit';
+import { computeBodyDigest, extractClientIp, hashIdentifier } from './rateLimit';
 import type { PersistentQuotaStore } from './quotaStore';
 
 export type PlayIntegrityPolicy = 'optional' | 'strict';
@@ -58,8 +58,21 @@ declare global {
   namespace Express {
     interface Request {
       viscanerAuth?: VerifiedRequestMeta;
+      rawBody?: Buffer;
     }
   }
+}
+
+const VALID_INSTALL_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+
+export function sanitizeInstallId(rawHeader: unknown, fallbackIp: string): string {
+  if (typeof rawHeader === 'string') {
+    const trimmed = rawHeader.trim();
+    if (VALID_INSTALL_ID_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return `anon-${hashIdentifier(fallbackIp)}`;
 }
 
 interface ServiceAccountKey {
@@ -252,11 +265,8 @@ export function createPlayIntegrityMiddleware(config: PlayIntegrityVerifierConfi
     res: Response,
     next: NextFunction
   ) {
-    const rawInstallId =
-      typeof req.headers['x-viscaner-install-id'] === 'string'
-        ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
-        : '';
-    const installId = rawInstallId || 'anonymous-client';
+    const clientIp = extractClientIp(req);
+    const installId = sanitizeInstallId(req.headers['x-viscaner-install-id'], clientIp);
 
     const integrityToken =
       typeof req.headers['x-viscaner-integrity-token'] === 'string'
@@ -327,8 +337,8 @@ export function createPlayIntegrityMiddleware(config: PlayIntegrityVerifierConfi
         });
       }
 
-      // Bind token hash strictly to exact HTTP method, path, installId, body digest, and nonce
-      const bodyDigest = computeBodyDigest(req.body);
+      // Bind token hash strictly to exact HTTP method, path, installId, raw body digest, and nonce
+      const bodyDigest = computeBodyDigest(req.body, req.rawBody);
       const expectedHash = computeCanonicalRequestHash({
         method: req.method,
         path: req.originalUrl.split('?')[0] || req.path,

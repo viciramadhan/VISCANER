@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -103,6 +104,7 @@ export class PersistentQuotaStore {
   private readonly filePath: string;
   private readonly limits: QuotaLimitsConfig;
   private state: PersistedQuotaFile;
+  private writeSeq = 0;
 
   constructor(filePath: string, limits: QuotaLimitsConfig) {
     this.filePath = path.resolve(filePath);
@@ -182,9 +184,20 @@ export class PersistentQuotaStore {
 
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
-    const tmpPath = `${this.filePath}.${process.pid}.${nowMs}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmpPath, this.filePath);
+    this.writeSeq = (this.writeSeq + 1) % 1_000_000;
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const tmpPath = `${this.filePath}.${process.pid}.${nowMs}.${this.writeSeq}.${suffix}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), 'utf8');
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup of temp file
+      }
+      throw err;
+    }
   }
 
   private getOrCreateBucket(dayKey: string): DailyBucketState {
@@ -203,8 +216,11 @@ export class PersistentQuotaStore {
     const dayKey = getUtcDayKey(nowMs);
     const bucket = this.getOrCreateBucket(dayKey);
 
-    const safeInstall = input.installId.trim().slice(0, 96) || `anon:${input.ipKey}`;
+    const rawInstall = input.installId.trim().slice(0, 96);
     const safeIp = input.ipKey.trim().slice(0, 96) || 'unknown';
+    const safeInstall = input.integrityVerified
+      ? rawInstall || `verified:${safeIp}`
+      : `unverified:${safeIp}:${rawInstall || 'anon'}`;
 
     const usedGlobal = bucket.globalCount || 0;
     const usedInstall = bucket.byInstall[safeInstall] || 0;

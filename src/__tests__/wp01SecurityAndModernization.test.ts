@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createVisCanerApp, type CreateAppOptions } from '../../server';
 import { computeBodyDigest } from '../server/rateLimit';
 import { computeCanonicalRequestHash } from '../server/playIntegrity';
+import { PersistentQuotaStore } from '../server/quotaStore';
 import {
   isOnDeviceOnnxModelReady,
   MIN_VALID_ONNX_MODEL_BYTES,
@@ -378,6 +379,113 @@ describe('WP-01.2: Backend Security (CORS, Rate Limit, Persistent Quota, Play In
     });
     expect(sideloadAllowed.status).toBe(200);
   });
+
+  it('WP-01 Gate: prevents X-Forwarded-For spoofing, isolates unverified installs, returns 400/504 cleanly, and writes quota atomically without orphan temp files', async () => {
+    const quotaStorePath = createTempQuotaPath();
+    const { baseUrl } = await startTestServer({
+      quotaStorePath,
+      rateLimit: { windowMs: 60_000, maxGeneral: 50, maxOcr: 2, duplicateBurstWindowMs: 0 },
+      quotaLimits: {
+        dailyPerInstall: 10,
+        dailyPerIp: 10,
+        dailyUnverifiedIp: 10,
+        dailyGlobal: 100,
+      },
+      testAiHandlers: { ocr: stubOcrHandler },
+    });
+
+    // 1. Spoofing leftmost X-Forwarded-For IPs behind a 1-hop reverse proxy must NOT bypass per-IP rate limit
+    const spoofedReq = (fakeIp: string, n: number) =>
+      fetch(`${baseUrl}/api/ocr`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': `${fakeIp}, 198.51.100.99`,
+          'X-VISCANER-Install-Id': `install-spoof-${n}0000`,
+        },
+        body: JSON.stringify({ imageBase64: `IMG_${n}`, mimeType: 'image/jpeg', pageNumber: n }),
+      });
+
+    expect((await spoofedReq('203.0.113.10', 1)).status).toBe(200);
+    expect((await spoofedReq('198.51.100.20', 2)).status).toBe(200);
+    const spoofedThird = await spoofedReq('192.0.2.30', 3);
+    expect(spoofedThird.status).toBe(429);
+
+    // 2. Malformed JSON returns structured HTTP 400 INVALID_JSON
+    const badJson = await fetch(`${baseUrl}/api/ocr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"broken": ',
+    });
+    expect(badJson.status).toBe(400);
+    expect(((await badJson.json()) as { code?: string }).code).toBe('INVALID_JSON');
+
+    // 3. Slow upstream AI handler returns HTTP 504 GATEWAY_TIMEOUT cleanly
+    const timeoutQuotaPath = createTempQuotaPath();
+    const srvTimeout = await startTestServer({
+      quotaStorePath: timeoutQuotaPath,
+      requestTimeoutMs: 80,
+      testAiHandlers: {
+        ocr: async () => {
+          await new Promise((r) => setTimeout(r, 200));
+          return stubOcrHandler();
+        },
+      },
+    });
+    const timeoutRes = await fetch(`${srvTimeout.baseUrl}/api/ocr`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-VISCANER-Install-Id': 'install-timeout-01',
+      },
+      body: JSON.stringify({ imageBase64: 'SLOW', mimeType: 'image/jpeg', pageNumber: 1 }),
+    });
+    expect(timeoutRes.status).toBe(504);
+    expect(((await timeoutRes.json()) as { code?: string }).code).toBe('GATEWAY_TIMEOUT');
+
+    // 4. Atomic quota writes under rapid same-ms calls leave zero orphan .tmp files and isolate unverified installs
+    const atomicPath = createTempQuotaPath();
+    const store = new PersistentQuotaStore(atomicPath, {
+      dailyPerInstall: 2,
+      dailyPerIp: 20,
+      dailyUnverifiedIp: 20,
+      dailyGlobal: 100,
+    });
+    const fixedNow = Date.now();
+    // Unverified client spoofing a verified installId cannot consume the verified installId's quota!
+    expect(
+      store.consumeQuota({
+        installId: 'victim-install-001',
+        ipKey: 'attacker-ip',
+        endpoint: '/api/ocr',
+        integrityVerified: false,
+        nowMs: fixedNow,
+      }).allowed
+    ).toBe(true);
+    expect(
+      store.consumeQuota({
+        installId: 'victim-install-001',
+        ipKey: 'attacker-ip',
+        endpoint: '/api/ocr',
+        integrityVerified: false,
+        nowMs: fixedNow,
+      }).allowed
+    ).toBe(true);
+
+    // Verified victim still has full 2/2 daily quota intact
+    const victim1 = store.consumeQuota({
+      installId: 'victim-install-001',
+      ipKey: 'victim-ip',
+      endpoint: '/api/ocr',
+      integrityVerified: true,
+      nowMs: fixedNow,
+    });
+    expect(victim1.allowed).toBe(true);
+    expect(victim1.remaining.install).toBe(1);
+
+    const dirFiles = fs.readdirSync(path.dirname(atomicPath));
+    expect(dirFiles.filter((f) => f.endsWith('.tmp'))).toHaveLength(0);
+  });
 });
 
 describe('WP-01.1, WP-01.3, WP-01.4, WP-01.5, WP-01.6: Android Modernization & Cleanliness', () => {
@@ -441,7 +549,7 @@ describe('WP-01.1, WP-01.3, WP-01.4, WP-01.5, WP-01.6: Android Modernization & C
     ).toBe(true);
   });
 
-  it('WP-01.5: implements native Android System Photo Picker and removes READ_MEDIA_IMAGES from AndroidManifest.xml', () => {
+  it('WP-01.5: implements native Android System Photo Picker and strips READ_MEDIA_IMAGES/READ_EXTERNAL_STORAGE via tools:node=remove', () => {
     const manifest = fs.readFileSync(
       path.join(root, 'android/app/src/main/AndroidManifest.xml'),
       'utf8'
@@ -455,15 +563,22 @@ describe('WP-01.1, WP-01.3, WP-01.4, WP-01.5, WP-01.6: Android Modernization & C
     );
     const bridgeTs = fs.readFileSync(path.join(root, 'src/services/nativeBridge.ts'), 'utf8');
 
-    expect(manifest).not.toContain('READ_MEDIA_IMAGES');
-    expect(manifest).not.toContain('READ_EXTERNAL_STORAGE');
+    // Explicitly removed in merged manifest via tools:node="remove" (never granted)
+    expect(manifest).toContain('xmlns:tools="http://schemas.android.com/tools"');
+    expect(manifest).toMatch(/android\.permission\.READ_MEDIA_IMAGES"[\s\S]{0,80}tools:node="remove"/);
+    expect(manifest).toMatch(
+      /android\.permission\.READ_EXTERNAL_STORAGE"[\s\S]{0,80}tools:node="remove"/
+    );
     expect(manifest).toContain('android.permission.CAMERA');
     expect(manifest).toContain('android.permission.INTERNET');
 
     expect(pickerKt).toContain('ActivityResultContracts.PickVisualMedia');
     expect(pickerKt).toContain('ActivityResultContracts.PickMultipleVisualMedia');
     expect(pickerKt).toContain('@CapacitorPlugin(name = "PhotoPicker")');
+    expect(pickerKt).toContain('put("fileUri"');
+    expect(pickerKt).not.toContain('Base64.encodeToString');
     expect(bridgeTs).toContain("registerPlugin<PhotoPickerPluginInterface>('PhotoPicker')");
+    expect(bridgeTs).toContain('Capacitor.convertFileSrc');
   });
 
   it('WP-01.5 runtime: handles single/multi image selection and cancellation via PhotoPicker plugin', async () => {

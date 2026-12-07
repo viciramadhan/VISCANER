@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Hardware features marked optional so tablets/devices without flash can still install -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -10,6 +11,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Explicitly strip broad legacy/gallery read permissions from merged manifest (Play policy compliance) -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_IMAGES"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        tools:node="remove" />
     <!-- Legacy Android <= 10 (API 29) only: needed solely for exporting PDF/JPG to Documents/VISCANER -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"

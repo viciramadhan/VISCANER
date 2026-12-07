@@ -217,7 +217,7 @@ jobs:
             exit 1
           fi
 
-          # 3. Verify Package ID, SDK 36 target, and absence of READ_MEDIA_IMAGES using Android SDK aapt2
+          # 3. Verify Package ID, SDK 36 target, and absence of broad gallery permissions using Android SDK aapt2
           AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
           if [ -x "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$SOURCE_APK")
@@ -225,7 +225,11 @@ jobs:
             echo "$BADGING" | grep -q "package: name='com.viciramadhan.viscaner'"
             echo "$BADGING" | grep -q "targetSdkVersion:'36'"
             if echo "$BADGING" | grep -q "android.permission.READ_MEDIA_IMAGES"; then
-              echo "::error::READ_MEDIA_IMAGES permission must not be present in APK!"
+              echo "::error::READ_MEDIA_IMAGES permission must not be present in Debug APK!"
+              exit 1
+            fi
+            if echo "$BADGING" | grep -q "android.permission.READ_EXTERNAL_STORAGE"; then
+              echo "::error::READ_EXTERNAL_STORAGE permission must not be present in Debug APK!"
               exit 1
             fi
           fi
@@ -289,6 +293,24 @@ jobs:
           fi
 
           unzip -t "$SOURCE_REL_APK" > /dev/null
+          if unzip -l "$SOURCE_REL_APK" | grep -qi "assets/aistudio"; then
+            echo "::error::Temporary AI Studio assets were found inside Release APK!"
+            exit 1
+          fi
+          AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            REL_BADGING=$("$AAPT2" dump badging "$SOURCE_REL_APK")
+            echo "$REL_BADGING" | grep -q "package: name='com.viciramadhan.viscaner'"
+            echo "$REL_BADGING" | grep -q "targetSdkVersion:'36'"
+            if echo "$REL_BADGING" | grep -q "android.permission.READ_MEDIA_IMAGES"; then
+              echo "::error::READ_MEDIA_IMAGES permission must not be present in Release APK!"
+              exit 1
+            fi
+            if echo "$REL_BADGING" | grep -q "android.permission.READ_EXTERNAL_STORAGE"; then
+              echo "::error::READ_EXTERNAL_STORAGE permission must not be present in Release APK!"
+              exit 1
+            fi
+          fi
           cp "$SOURCE_REL_APK" release-artifacts/VISCANER_V1.0_RELEASE.apk
           cp "$SOURCE_REL_AAB" release-artifacts/VISCANER_V1.0.aab
           rm -f "${RUNNER_TEMP}/release.keystore"

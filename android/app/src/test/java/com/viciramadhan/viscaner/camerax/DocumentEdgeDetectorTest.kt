@@ -122,4 +122,41 @@ class DocumentEdgeDetectorTest {
         )
         assertFalse(DocumentEdgeDetector.isValidConvexQuad(collapsed))
     }
+
+    @Test
+    fun detectsSideAngleTrapezoidDocumentAndSmallReceipt() {
+        val w = 160
+        val h = 120
+        val gray = IntArray(w * h) { 74 }
+        val chroma = IntArray(w * h) { 26 }
+
+        // Trapezoid paper (top narrower than bottom, simulating angled camera shot)
+        for (y in 20 until 104) {
+            val t = (y - 20).toDouble() / 84.0
+            val leftX = (42.0 - 16.0 * t).toInt()
+            val rightX = (118.0 + 18.0 * t).toInt()
+            for (x in leftX until rightX) {
+                gray[y * w + x] = 228
+                chroma[y * w + x] = 8
+            }
+        }
+
+        val trapResult = DocumentEdgeDetector.analyzeLuminanceChroma(gray, chroma, w, h, 0, false)
+        assertTrue("Side-angle trapezoid document should be detected", trapResult.detected)
+        assertNotNull(trapResult.corners)
+        assertTrue(DocumentEdgeDetector.isValidConvexQuad(trapResult.corners!!))
+
+        // Narrow small receipt (area ~ 8% of frame)
+        val rGray = IntArray(w * h) { 68 }
+        val rChroma = IntArray(w * h) { 22 }
+        for (y in 20 until 102) {
+            for (x in 66 until 92) {
+                rGray[y * w + x] = 235
+                rChroma[y * w + x] = 6
+            }
+        }
+        val receiptResult = DocumentEdgeDetector.analyzeLuminanceChroma(rGray, rChroma, w, h, 0, false)
+        assertTrue("Narrow thermal receipt should be detected", receiptResult.detected)
+        assertNotNull(receiptResult.corners)
+    }
 }

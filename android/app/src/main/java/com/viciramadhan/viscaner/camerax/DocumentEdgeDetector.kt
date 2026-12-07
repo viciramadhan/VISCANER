@@ -195,9 +195,49 @@ object DocumentEdgeDetector {
                 }
             }
 
-            val found = findBestQuadFromMask(mask, gray, chroma, width, height)
+            val found = findBestQuadFromMask(mask, gray, chroma, width, height, 115.0, 18.0)
             if (found != null && (best == null || found.score > best.score)) {
                 best = found
+            }
+        }
+
+        // Shadow-compensated local illumination fallback (handles documents partially covered by shadows)
+        if (best == null || best.score < 0.74) {
+            val wideRadius = max(6, min(20, min(width, height) / 7))
+            val illum = separableWideBlur(gray, width, height, wideRadius)
+            val shadowChannel = IntArray(total)
+            var shSum = 0.0
+            for (i in 0 until total) {
+                val localBoost = 128.0 + (gray[i] - illum[i]) * 1.45
+                val combined = (localBoost * 0.62 + gray[i] * 0.45 - chroma[i] * 0.55)
+                    .roundToInt()
+                    .coerceIn(0, 255)
+                shadowChannel[i] = combined
+                shSum += combined
+            }
+            val shMean = shSum / total
+            var shVar = 0.0
+            for (i in 0 until total) {
+                val d = shadowChannel[i] - shMean
+                shVar += d * d
+            }
+            val shStd = sqrt(shVar / total)
+            if (shStd >= 9.0) {
+                val shOtsu = computeOtsuThreshold(shadowChannel)
+                val shThresholds = linkedSetOf(
+                    shOtsu,
+                    min(238, (shOtsu + shStd * 0.25).roundToInt())
+                )
+                for (thresh in shThresholds) {
+                    for (i in 0 until total) {
+                        mask[i] = if (shadowChannel[i] >= thresh) 1 else 0
+                    }
+                    morphClose3x3(mask, closedMask, width, height)
+                    val found = findBestQuadFromMask(mask, gray, chroma, width, height, 96.0, 15.0)
+                    if (found != null && (best == null || found.score > best.score)) {
+                        best = found
+                    }
+                }
             }
         }
 
@@ -463,17 +503,99 @@ object DocumentEdgeDetector {
         return poly
     }
 
+    private fun morphClose3x3(mask: ByteArray, closedMask: ByteArray, width: Int, height: Int) {
+        closedMask.fill(0)
+        for (my in 1 until height - 1) {
+            val row = my * width
+            for (mx in 1 until width - 1) {
+                val idx = row + mx
+                closedMask[idx] = if (
+                    mask[idx].toInt() == 1 ||
+                    mask[idx - 1].toInt() == 1 ||
+                    mask[idx + 1].toInt() == 1 ||
+                    mask[idx - width].toInt() == 1 ||
+                    mask[idx + width].toInt() == 1
+                ) 1 else 0
+            }
+        }
+        for (my in 1 until height - 1) {
+            val row = my * width
+            for (mx in 1 until width - 1) {
+                val idx = row + mx
+                mask[idx] = if (
+                    closedMask[idx].toInt() == 1 &&
+                    closedMask[idx - 1].toInt() == 1 &&
+                    closedMask[idx + 1].toInt() == 1 &&
+                    closedMask[idx - width].toInt() == 1 &&
+                    closedMask[idx + width].toInt() == 1
+                ) 1 else 0
+            }
+        }
+    }
+
+    private fun separableWideBlur(src: IntArray, width: Int, height: Int, radius: Int): IntArray {
+        val tmp = DoubleArray(width * height)
+        val out = IntArray(width * height)
+        for (y in 0 until height) {
+            val row = y * width
+            var sum = 0.0
+            var count = 0
+            val initEnd = min(width - 1, radius)
+            for (x in 0..initEnd) {
+                sum += src[row + x]
+                count++
+            }
+            for (x in 0 until width) {
+                tmp[row + x] = sum / max(1, count)
+                val addX = x + radius + 1
+                if (addX < width) {
+                    sum += src[row + addX]
+                    count++
+                }
+                val remX = x - radius
+                if (remX >= 0) {
+                    sum -= src[row + remX]
+                    count--
+                }
+            }
+        }
+        for (x in 0 until width) {
+            var sum = 0.0
+            var count = 0
+            val initEnd = min(height - 1, radius)
+            for (y in 0..initEnd) {
+                sum += tmp[y * width + x]
+                count++
+            }
+            for (y in 0 until height) {
+                out[y * width + x] = (sum / max(1, count)).roundToInt()
+                val addY = y + radius + 1
+                if (addY < height) {
+                    sum += tmp[addY * width + x]
+                    count++
+                }
+                val remY = y - radius
+                if (remY >= 0) {
+                    sum -= tmp[remY * width + x]
+                    count--
+                }
+            }
+        }
+        return out
+    }
+
     private fun evaluateConvincingQuad(quad: DocumentQuad): Triple<Boolean, Double, Double> {
         val pts = listOf(quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft)
         val area = polygonArea(pts)
-        if (area < 0.1 || area > 0.95) return Triple(false, 0.0, area)
+        if (area < 0.048 || area > 0.95) return Triple(false, 0.0, area)
 
         val nearEdgeCount = pts.count { p ->
             p.x < 0.012 || p.x > 0.988 || p.y < 0.012 || p.y > 0.988
         }
-        if (nearEdgeCount == 4 && area > 0.88) return Triple(false, 0.0, area)
+        if (nearEdgeCount == 4 && area > 0.89) return Triple(false, 0.0, area)
         if (!isValidConvexQuad(quad)) return Triple(false, 0.0, area)
 
+        val sideLengths = DoubleArray(4)
         var anglePenalty = 0.0
         for (i in 0 until 4) {
             val prev = pts[(i + 3) % 4]
@@ -485,16 +607,22 @@ object DocumentEdgeDetector {
             val v2y = next.y - curr.y
             val len1 = hypot(v1x, v1y)
             val len2 = hypot(v2x, v2y)
-            if (len1 < 0.1 || len2 < 0.1) return Triple(false, 0.0, area)
+            sideLengths[i] = len2
+            if (len1 < 0.075 || len2 < 0.075) return Triple(false, 0.0, area)
             val cos = ((v1x * v2x + v1y * v2y) / (len1 * len2)).coerceIn(-1.0, 1.0)
             val deg = acos(cos) * 180.0 / Math.PI
-            if (deg < 42.0 || deg > 138.0) return Triple(false, 0.0, area)
+            if (deg < 34.0 || deg > 146.0) return Triple(false, 0.0, area)
             anglePenalty += abs(90.0 - deg) / 90.0
         }
 
+        val horizRatio = max(sideLengths[0], sideLengths[2]) / max(1e-4, min(sideLengths[0], sideLengths[2]))
+        val vertRatio = max(sideLengths[1], sideLengths[3]) / max(1e-4, min(sideLengths[1], sideLengths[3]))
+        if (horizRatio > 2.6 || vertRatio > 2.6) return Triple(false, 0.0, area)
+
         val rectangularity = max(0.0, 1.0 - anglePenalty / 4.0)
-        val score = min(0.99, area * 0.55 + rectangularity * 0.45)
-        return Triple(score >= 0.4, score, area)
+        val areaTerm = min(1.0, area / 0.55)
+        val score = min(0.99, areaTerm * 0.48 + rectangularity * 0.52)
+        return Triple(score >= 0.42, score, area)
     }
 
     private fun findBestQuadFromMask(
@@ -502,7 +630,9 @@ object DocumentEdgeDetector {
         gray: IntArray,
         chroma: IntArray,
         w: Int,
-        h: Int
+        h: Int,
+        minMeanInside: Double = 115.0,
+        minContrastDelta: Double = 18.0
     ): CandidateQuad? {
         val totalPixels = w * h
         val visited = ByteArray(totalPixels)
@@ -584,7 +714,7 @@ object DocumentEdgeDetector {
             }
 
             val compAreaRatio = count.toDouble() / totalPixels
-            if (compAreaRatio < 0.09 || compAreaRatio > 0.92) continue
+            if (compAreaRatio < 0.045 || compAreaRatio > 0.92) continue
             if (touchTop && touchBottom && touchLeft && touchRight && compAreaRatio > 0.72) continue
             if (boundaryPts.size < 16) continue
 
@@ -595,11 +725,11 @@ object DocumentEdgeDetector {
             if (!valid) continue
 
             val fillRatio = compAreaRatio / max(0.001, area)
-            if (fillRatio < 0.62 || fillRatio > 1.08) continue
+            if (fillRatio < 0.60 || fillRatio > 1.08) continue
 
             val meanInside = lumSum / count
             val meanChroma = chromaSum / count
-            if (meanInside < 120.0 || meanChroma > 58.0) continue
+            if (meanInside < minMeanInside || meanChroma > 62.0) continue
 
             var outsideSum = 0.0
             var outsideCount = 0
@@ -619,7 +749,7 @@ object DocumentEdgeDetector {
             }
             val meanOutside = if (outsideCount > 0) outsideSum / outsideCount else meanInside
             val contrastDelta = meanInside - meanOutside
-            if (contrastDelta < 20.0) continue
+            if (contrastDelta < minContrastDelta) continue
 
             val contrastScore = min(1.0, contrastDelta / 65.0)
             val fillScore = min(1.0, fillRatio)

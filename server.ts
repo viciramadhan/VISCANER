@@ -46,6 +46,8 @@ export interface CreateAppOptions {
     maxTokenAgeMs?: number;
     decoderFn?: PlayIntegrityDecoderFn;
   };
+  requestTimeoutMs?: number;
+  trustProxy?: boolean | number | string;
   /** Optional stub handler used in automated server security tests so tests never bill Gemini. */
   testAiHandlers?: {
     ocr?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -144,23 +146,34 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 } {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', options.trustProxy ?? 1);
 
-  // Strict payload size cap on JSON API bodies
-  app.use(express.json({ limit: '25mb' }));
+  // Strict payload size cap on JSON API bodies + capture exact raw wire bytes for Play Integrity requestHash
+  app.use(
+    express.json({
+      limit: '25mb',
+      verify: (req, _res, buf) => {
+        (req as Request).rawBody = buf;
+      },
+    })
+  );
 
-  // Handle oversized JSON payloads cleanly with HTTP 413 JSON
+  // Handle oversized or malformed JSON payloads cleanly with structured JSON errors
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
-    if (
-      err &&
-      typeof err === 'object' &&
-      'type' in err &&
-      (err as { type?: string }).type === 'entity.too.large'
-    ) {
-      return res.status(413).json({
-        error: 'Ukuran payload melebihi batas maksimum server (25 MB).',
-        code: 'PAYLOAD_TOO_LARGE',
-      });
+    if (err && typeof err === 'object' && 'type' in err) {
+      const errType = (err as { type?: string }).type;
+      if (errType === 'entity.too.large') {
+        return res.status(413).json({
+          error: 'Ukuran payload melebihi batas maksimum server (25 MB).',
+          code: 'PAYLOAD_TOO_LARGE',
+        });
+      }
+      if (errType === 'entity.parse.failed') {
+        return res.status(400).json({
+          error: 'Format JSON permintaan tidak valid.',
+          code: 'INVALID_JSON',
+        });
+      }
     }
     return next(err);
   });
@@ -168,7 +181,8 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   // Strict explicit-origin CORS (no *.run.app wildcard)
   app.use('/api', createStrictCorsMiddleware(options.cors));
 
-  // Request timeout protection for API routes
+  // Request timeout protection for API routes (default 45s)
+  const effectiveTimeoutMs = Math.max(50, options.requestTimeoutMs ?? API_REQUEST_TIMEOUT_MS);
   app.use('/api', (_req, res, next) => {
     const timer = setTimeout(() => {
       if (!res.headersSent) {
@@ -177,7 +191,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           code: 'GATEWAY_TIMEOUT',
         });
       }
-    }, API_REQUEST_TIMEOUT_MS);
+    }, effectiveTimeoutMs);
     res.on('finish', () => clearTimeout(timer));
     res.on('close', () => clearTimeout(timer));
     next();
@@ -243,12 +257,13 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   const serviceAccountJson =
     options.playIntegrity?.serviceAccountJson ??
     process.env.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON?.trim();
-  const allowedCertDigests =
+  const PLACEHOLDER_DIGESTS = new Set(['none', 'null', 'unset', 'undefined']);
+  const allowedCertDigests = (
     options.playIntegrity?.allowedCertDigests ??
     (process.env.PLAY_INTEGRITY_CERT_SHA256_DIGESTS || '')
       .split(',')
       .map((s) => s.trim())
-      .filter(Boolean);
+  ).filter((s) => Boolean(s) && !PLACEHOLDER_DIGESTS.has(s.toLowerCase()));
 
   const playIntegrityConfigured = isPlayIntegrityServerConfigured({
     projectNumber,
@@ -376,6 +391,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           mimeType: cleanMime,
           pageNumber: safePageNum,
         });
+        if (res.headersSent) return;
         return res.json(result);
       }
 
@@ -570,6 +586,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
     } catch (err) {
       console.error('[VISCANER /api/ocr]', err instanceof Error ? err.message : String(err));
+      if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }
@@ -593,6 +610,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
       if (options.testAiHandlers?.summarize) {
         const result = await options.testAiHandlers.summarize({ text, documentName, documentType });
+        if (res.headersSent) return;
         return res.json(result);
       }
 
@@ -671,6 +689,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
     } catch (err) {
       console.error('[VISCANER /api/ai/summarize]', err instanceof Error ? err.message : String(err));
+      if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }
@@ -689,6 +708,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
       if (options.testAiHandlers?.cleanup) {
         const result = await options.testAiHandlers.cleanup({ text });
+        if (res.headersSent) return;
         return res.json(result);
       }
 
@@ -717,6 +737,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
     } catch (err) {
       console.error('[VISCANER /api/ai/cleanup]', err instanceof Error ? err.message : String(err));
+      if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }
@@ -753,6 +774,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           mimeType: cleanMime,
           localMetrics,
         });
+        if (res.headersSent) return;
         return res.json(result);
       }
 
@@ -971,6 +993,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
     } catch (err) {
       console.error('[VISCANER /api/ai/restore]', err instanceof Error ? err.message : String(err));
+      if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
     }

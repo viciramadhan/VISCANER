@@ -15,20 +15,23 @@ interface SlidingBucket {
 }
 
 export function extractClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
+  const raw = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  const normalized = raw.trim();
+  if (normalized.startsWith('::ffff:')) {
+    return normalized.slice(7);
   }
-  return req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  return normalized || '127.0.0.1';
 }
 
 export function hashIdentifier(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex').slice(0, 24);
 }
 
-export function computeBodyDigest(body: unknown): string {
+export function computeBodyDigest(body: unknown, rawBody?: Buffer): string {
   try {
+    if (rawBody && rawBody.length > 0) {
+      return crypto.createHash('sha256').update(rawBody).digest('hex');
+    }
     const serialized = typeof body === 'string' ? body : JSON.stringify(body ?? {});
     return crypto.createHash('sha256').update(serialized).digest('hex');
   } catch {
@@ -88,7 +91,7 @@ export function createRateLimiter(config: RateLimitConfig) {
     // Duplicate identical POST payload burst throttle (prevents accidental double-tap / abuse loops)
     if (dupWindowMs > 0 && req.method === 'POST' && req.body && typeof req.body === 'object') {
       pruneBuckets(dupBuckets, dupWindowMs, now);
-      const bodyHash = computeBodyDigest(req.body).slice(0, 20);
+      const bodyHash = computeBodyDigest(req.body, req.rawBody).slice(0, 20);
       const dupKey = `${key}:${req.path}:${bodyHash}`;
       const dupBucket = dupBuckets.get(dupKey) ?? { timestamps: [] };
       const dupCutoff = now - dupWindowMs;

@@ -94,7 +94,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     () => initialDocName || generateDefaultDocName(fileNamePrefix)
   );
   const [activeIndex, setActiveIndex] = useState(0);
-  const [editorTab, setEditorTab] = useState<EditorToolTab>('crop');
+  const [editorTab, setEditorTab] = useState<EditorToolTab>(() =>
+    draftPages[0]?.perspectiveAlreadyCorrected ? 'filters' : 'crop'
+  );
   const [settingsList, setSettingsList] = useState<PageEditSettings[]>(() =>
     draftPages.map((p) => {
       const base = createDefaultPageSettings(
@@ -273,6 +275,12 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     if (!currentDraft) return;
     if (detectedOnceRef.current.has(currentDraft.id)) return;
     detectedOnceRef.current.add(currentDraft.id);
+    if (currentDraft.perspectiveAlreadyCorrected) {
+      setDetectionNote(
+        'Tepi & perspektif diluruskan oleh ML Kit Document Scanner. Geser titik sudut jika ingin crop manual.'
+      );
+      return;
+    }
     if (!currentDraft.settings?.corners) {
       void runAutoCornerDetection(activeIndex, true);
     }
