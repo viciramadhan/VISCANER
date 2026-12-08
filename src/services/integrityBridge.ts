@@ -17,6 +17,7 @@ interface PlayIntegrityPluginInterface {
 const PlayIntegrityNative = registerPlugin<PlayIntegrityPluginInterface>('PlayIntegrity');
 
 const INSTALL_ID_STORAGE_KEY = 'viscaner_install_id_v1';
+let cachedEphemeralInstallId: string | null = null;
 
 function fallbackRandomHex(bytes: number): string {
   let out = '';
@@ -59,7 +60,10 @@ export function getOrCreateInstallId(): string {
   } catch {
     // Ignore restricted storage contexts
   }
-  return `vsc-ephemeral-${randomHex(12)}`;
+  if (!cachedEphemeralInstallId) {
+    cachedEphemeralInstallId = `vsc-ephemeral-${randomHex(12)}`;
+  }
+  return cachedEphemeralInstallId;
 }
 
 function bytesToHex(bytes: Uint8Array): string {

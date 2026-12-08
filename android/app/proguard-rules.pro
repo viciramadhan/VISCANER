@@ -18,6 +18,8 @@
 
 # VISCANER Application & Native Capacitor Plugins
 -keep class com.viciramadhan.viscaner.MainActivity { *; }
+-keep class com.viciramadhan.viscaner.ads.** { *; }
+-keep class com.viciramadhan.viscaner.billing.** { *; }
 -keep class com.viciramadhan.viscaner.camerax.** { *; }
 -keep class com.viciramadhan.viscaner.integrity.** { *; }
 -keep class com.viciramadhan.viscaner.ocr.** { *; }
@@ -39,6 +41,15 @@
 # Google Play Integrity API
 -keep class com.google.android.play.core.integrity.** { *; }
 -dontwarn com.google.android.play.core.integrity.**
+
+# Google Play Billing Library 7.x
+-keep class com.android.billingclient.** { *; }
+-dontwarn com.android.billingclient.**
+
+# Google Mobile Ads (AdMob) & User Messaging Platform (UMP)
+-keep class com.google.android.gms.ads.** { *; }
+-keep class com.google.android.ump.** { *; }
+-dontwarn com.google.android.ump.**
 
 # ONNX Runtime Android JNI Native Bindings
 -keep class ai.onnxruntime.** { *; }

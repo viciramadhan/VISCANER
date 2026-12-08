@@ -8,11 +8,19 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
 import { Layout } from './components/Layout';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { ProPaywallModal } from './components/ProPaywallModal';
 import { SettingsView } from './components/SettingsView';
 import { ToolsView } from './components/ToolsView';
 import { ToolWorkspaceView } from './components/ToolWorkspaceView';
 import { ConfirmationDialog } from './components/ui/DesignPrimitives';
 import { OnboardingScreen } from './components/ui/OnboardingScreen';
+import { hideBannerAd, syncBannerAdForScreen } from './services/adMobBridge';
+import {
+  getCurrentEntitlementSnapshot,
+  initializeMonetizationSession,
+  subscribeEntitlementChanges,
+} from './services/entitlementService';
+import type { EntitlementSnapshot, MonetizedFeatureKey } from './types/monetization';
 import { decodeDataUrlImage, processUploadedImageFile } from './services/cameraService';
 import {
   computeImageFingerprint,
@@ -73,10 +81,46 @@ export default function App() {
     pendingPages: DocumentPage[];
     pendingName: string;
   } | null>(null);
+  const [entitlement, setEntitlement] = useState<EntitlementSnapshot>(() =>
+    getCurrentEntitlementSnapshot()
+  );
+  const [paywallState, setPaywallState] = useState<{
+    open: boolean;
+    triggerFeature?: MonetizedFeatureKey;
+  }>({ open: false });
 
   const saveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleOpenProPaywall = useCallback((triggerFeature?: MonetizedFeatureKey) => {
+    setPaywallState({ open: true, triggerFeature });
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeEntitlementChanges((next) => {
+      setEntitlement(next);
+    });
+    void initializeMonetizationSession();
+    return unsubscribe;
+  }, []);
+
+  // Strict AdMob Banner lifecycle: Home & Documents tabs ONLY for Free Android users;
+  // immediately hidden on Camera, Editor, Preview, Tools, Settings, Paywall, Onboarding, or Pro.
+  useEffect(() => {
+    const canShowBannerHere =
+      !showOnboarding &&
+      !paywallState.open &&
+      !entitlement.adsDisabled &&
+      view.kind === 'tab' &&
+      (view.tab === 'home' || view.tab === 'documents');
+
+    if (canShowBannerHere) {
+      void syncBannerAdForScreen(view.tab as 'home' | 'documents');
+    } else {
+      void hideBannerAd();
+    }
+  }, [entitlement.adsDisabled, paywallState.open, showOnboarding, view]);
 
   const handleCompleteOnboarding = useCallback(() => {
     try {
@@ -968,6 +1012,7 @@ export default function App() {
             })
           }
           onOpenToolWorkspace={(toolId) => handleOpenToolWorkspace(toolId, 'documents')}
+          onOpenProPaywall={handleOpenProPaywall}
           onToast={showToast}
         />
       );
@@ -998,6 +1043,8 @@ export default function App() {
         documentCount={activeDocCount}
         favoriteCount={favoriteCount}
         saveStatus={saveStatus}
+        entitlement={entitlement}
+        onOpenProPaywall={() => handleOpenProPaywall()}
       >
         {activeTab === 'home' && (
           <HomeView
@@ -1005,6 +1052,7 @@ export default function App() {
             documents={documents}
             folders={folders}
             loading={loadingDocs}
+            entitlement={entitlement}
             searchInputRef={searchInputRef}
             onScanCamera={() => setView({ kind: 'camera', mode: 'new' })}
             onUploadFiles={(files) => void handleUploadFiles(files)}
@@ -1019,6 +1067,7 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onDeleteDocument={handleDeleteDocument}
             onShareDocument={handleShareDocument}
+            onOpenProPaywall={() => handleOpenProPaywall()}
             onToast={showToast}
           />
         )}
@@ -1059,11 +1108,13 @@ export default function App() {
         {activeTab === 'settings' && (
           <SettingsView
             profile={profile}
+            entitlement={entitlement}
             onUpdateProfile={setProfile}
             onClearAllDocuments={handleClearAllDocuments}
             onReloadDocuments={loadInitialData}
             onNavigateDocuments={() => setView({ kind: 'tab', tab: 'documents' })}
             onReplayOnboarding={() => setShowOnboarding(true)}
+            onOpenProPaywall={() => handleOpenProPaywall()}
             onToast={showToast}
           />
         )}
@@ -1156,6 +1207,14 @@ export default function App() {
           </button>
         </div>
       )}
+      {/* VISCANER Pro Subscription Paywall Modal */}
+      <ProPaywallModal
+        open={paywallState.open}
+        entitlement={entitlement}
+        triggerFeature={paywallState.triggerFeature}
+        onClose={() => setPaywallState({ open: false })}
+        onToast={showToast}
+      />
     </ErrorBoundary>
   );
 }

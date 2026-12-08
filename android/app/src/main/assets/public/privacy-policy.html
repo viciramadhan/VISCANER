@@ -189,13 +189,25 @@
           <td>Memverifikasi keaslian aplikasi (anti-bot/anti-penyalahgunaan) dan menerapkan batas kuota harian/rate limit yang adil pada backend VISCANER.</td>
           <td>Hanya menyimpan penghitung kuota, hash IP/ID anonim, dan log ringkas endpoint (maksimal 7 hari / 200 entri terakhir) tanpa isi dokumen atau gambar.</td>
         </tr>
+        <tr>
+          <td>Verifikasi Langganan VISCANER Pro (<code>/api/billing/verify</code>, <code>/api/billing/restore</code>)</td>
+          <td>Token pembelian Google Play (<code>purchaseToken</code>), ID paket aplikasi, dan ID produk langganan (<code>viscaner_pro</code>) — <strong>bukan</strong> nomor kartu kredit atau detail rekening bank Anda</td>
+          <td>Diverifikasi langsung ke <strong>Google Play Developer API</strong> oleh server VISCANER untuk memastikan status langganan resmi (Aktif, Masa Tenggang, Dibatalkan, Ditangguhkan, atau Berakhir).</td>
+          <td>Server hanya menyimpan hash kriptografi satu arah (SHA-256) dari token dan status masa berlaku langganan agar hak akses Pro dapat diverifikasi dengan aman.</td>
+        </tr>
       </tbody>
     </table>
     <p>
       Pemrosesan data oleh Google Gemini API tunduk pada kebijakan dan ketentuan layanan Google AI/Cloud yang berlaku.
-      VISCANER <strong>tidak menjual</strong> data pengguna, <strong>tidak memuat SDK iklan</strong>, dan
-      <strong>tidak melacak</strong> aktivitas Anda di aplikasi atau situs lain.
+      VISCANER <strong>tidak menjual</strong> isi dokumen atau data pribadi pengguna.
     </p>
+
+    <h2>3A. Iklan (Google AdMob), Persetujuan Privasi (UMP), dan Langganan Google Play</h2>
+    <ul>
+      <li><strong>Google AdMob (Khusus Pengguna Paket Gratis di Android):</strong> Versi gratis VISCANER pada Android menampilkan iklan terbatas (Banner pada layar Beranda/Dokumen, Iklan Reward sukarela atas pilihan pengguna, dan iklan jeda opsional terbatas frekuensi setelah ekspor selesai). Google AdMob dapat memproses Advertising ID (AAID), informasi perangkat/jaringan dasar, dan interaksi iklan sesuai Kebijakan Privasi Google. <strong>Pengguna VISCANER Pro tidak melihat iklan apa pun dan pemuatan iklan dinonaktifkan otomatis.</strong></li>
+      <li><strong>Persetujuan Privasi Iklan (Google UMP):</strong> Sebelum memuat iklan pada wilayah yang memerlukan persetujuan privasi (seperti EEA/UK), VISCANER menampilkan formulir persetujuan resmi Google User Messaging Platform (UMP). Anda dapat mengubah preferensi privasi iklan kapan saja melalui menu Pengaturan aplikasi bila berlaku di wilayah Anda.</li>
+      <li><strong>Google Play Billing (VISCANER Pro):</strong> Seluruh pembayaran langganan diproses sepenuhnya oleh <strong>Google Play</strong>. VISCANER tidak pernah menerima atau menyimpan nomor kartu pembayaran, PIN, maupun kredensial dompet digital Anda.</li>
+    </ul>
 
     <h2>4. Keamanan Transmisi &amp; Penyimpanan</h2>
     <ul>

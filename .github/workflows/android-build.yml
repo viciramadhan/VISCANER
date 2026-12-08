@@ -355,6 +355,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID || secrets.ADMOB_APP_ID }}
+          ADMOB_BANNER_UNIT_ID: ${{ vars.ADMOB_BANNER_UNIT_ID || secrets.ADMOB_BANNER_UNIT_ID }}
+          ADMOB_REWARDED_UNIT_ID: ${{ vars.ADMOB_REWARDED_UNIT_ID || secrets.ADMOB_REWARDED_UNIT_ID }}
+          ADMOB_INTERSTITIAL_UNIT_ID: ${{ vars.ADMOB_INTERSTITIAL_UNIT_ID || secrets.ADMOB_INTERSTITIAL_UNIT_ID }}
         run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
 
       - name: Verify Signed Release APK, AAB, Signatures & Permissions

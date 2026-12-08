@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   Camera,
   Check,
+  Crown,
   Loader2,
 } from 'lucide-react';
 import type { LocalUserProfile, NavTab, SaveStatus } from '../types/document';
+import type { EntitlementSnapshot } from '../types/monetization';
 import { getTranslations } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AppHeader } from './ui/AppHeader';
@@ -21,6 +23,8 @@ interface LayoutProps {
   documentCount: number;
   favoriteCount: number;
   saveStatus: SaveStatus;
+  entitlement?: EntitlementSnapshot;
+  onOpenProPaywall?: () => void;
   children: React.ReactNode;
 }
 
@@ -33,6 +37,8 @@ export const Layout: React.FC<LayoutProps> = ({
   documentCount,
   favoriteCount,
   saveStatus,
+  entitlement,
+  onOpenProPaywall,
   children,
 }) => {
   const t = getTranslations(profile.language);
@@ -142,6 +148,30 @@ export const Layout: React.FC<LayoutProps> = ({
 
         {saveStatus !== 'idle' && (
           <div className="px-5 py-2">{renderSaveStatus()}</div>
+        )}
+
+        {onOpenProPaywall && (
+          <div className="px-4 pb-2.5">
+            <button
+              type="button"
+              onClick={onOpenProPaywall}
+              className={`btn-press w-full flex items-center gap-2.5 rounded-2xl px-3.5 py-2.5 text-left transition-colors border ${
+                entitlement?.isProActive
+                  ? 'bg-[#EEFBF4] border-[#BBEAD1] text-[#175B3A]'
+                  : 'bg-[#EAF3FF] border-[#C6DFFF] text-[#185EC2] hover:bg-[#DCEBFF]'
+              }`}
+            >
+              <Crown className="w-4 h-4 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <span className="block text-xs font-bold truncate">
+                  {entitlement?.isProActive ? 'VISCANER Pro Aktif' : 'Upgrade ke Pro'}
+                </span>
+                <span className="block text-[10px] opacity-80 truncate">
+                  {entitlement?.isProActive ? 'Bebas iklan & akses penuh' : 'Bebas iklan & AI tanpa batas'}
+                </span>
+              </div>
+            </button>
+          </div>
         )}
 
         <div className="px-4 pb-3">

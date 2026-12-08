@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Camera,
+  ChevronRight,
+  Crown,
   FileOutput,
   FileText,
   FileType2,
@@ -14,6 +16,7 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
+import type { EntitlementSnapshot } from '../types/monetization';
 import { searchDocumentsSmart } from '../services/documentIntelligenceService';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import type {
@@ -40,6 +43,7 @@ interface HomeViewProps {
   documents: ScannedDocument[];
   folders: DocumentFolder[];
   loading: boolean;
+  entitlement?: EntitlementSnapshot;
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
   onScanCamera: () => void;
   onUploadFiles: (files: FileList) => void;
@@ -54,6 +58,7 @@ interface HomeViewProps {
   onToggleFavorite: (doc: ScannedDocument) => Promise<void>;
   onDeleteDocument: (doc: ScannedDocument) => void;
   onShareDocument: (doc: ScannedDocument) => Promise<void>;
+  onOpenProPaywall?: () => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -62,6 +67,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   documents,
   folders,
   loading,
+  entitlement,
   searchInputRef,
   onScanCamera,
   onUploadFiles,
@@ -75,6 +81,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onToggleFavorite,
   onDeleteDocument,
   onShareDocument,
+  onOpenProPaywall,
   onToast,
 }) => {
   const [query, setQuery] = useState('');
@@ -247,6 +254,46 @@ export const HomeView: React.FC<HomeViewProps> = ({
       <section aria-label="Akses Cepat">
         <FeatureGrid items={quickFeatures} variant="compact" />
       </section>
+
+      {/* Subtle VISCANER Pro Subscription Entry Card */}
+      {onOpenProPaywall && (
+        <section aria-label="VISCANER Pro">
+          <button
+            type="button"
+            onClick={onOpenProPaywall}
+            className={`btn-press w-full rounded-2xl border px-4 py-3 flex items-center justify-between gap-3 text-left transition-colors ${
+              entitlement?.isProActive
+                ? 'bg-[#EEFBF4] border-[#BBEAD1] text-[#175B3A]'
+                : 'bg-white border-[#DCE8FA] hover:bg-[#F7FAFF] shadow-soft'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  entitlement?.isProActive
+                    ? 'bg-[#D7F5E5] text-[#1B7A4A]'
+                    : 'bg-[#EAF3FF] text-[#287FF5]'
+                }`}
+              >
+                <Crown className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-bold text-[#172033] truncate">
+                  {entitlement?.isProActive
+                    ? 'VISCANER Pro Aktif — Bebas Iklan'
+                    : 'Upgrade ke VISCANER Pro'}
+                </p>
+                <p className="text-[11px] sm:text-xs text-[#616C7E] truncate">
+                  {entitlement?.isProActive
+                    ? 'Akses tanpa batas untuk AI OCR, Terjemahan, dan Scan ke Excel.'
+                    : 'Hilangkan iklan dan buka kuota tanpa batas untuk AI OCR & alat dokumen.'}
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-[#7A8495] shrink-0" />
+          </button>
+        </section>
+      )}
 
       {/* Recent Documents Section */}
       <section className="space-y-4">

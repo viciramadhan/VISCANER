@@ -76,7 +76,10 @@ import {
   sanitizeFileName,
   type PdfValidationReport,
 } from '../services/pdfService';
+import { maybeShowPostExportInterstitial } from '../services/adMobBridge';
+import { executeWithFeatureQuota } from '../services/entitlementService';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
+import type { MonetizedFeatureKey } from '../types/monetization';
 import {
   DEFAULT_CATEGORIES,
   type DocumentFolder,
@@ -107,6 +110,7 @@ interface DocumentPreviewViewProps {
   onAddPageDataUrls?: (dataUrls: string[]) => void;
   onReeditPage: (page: DocumentPage) => void;
   onOpenToolWorkspace?: (toolId: ToolWorkspaceId) => void;
+  onOpenProPaywall?: (triggerFeature?: MonetizedFeatureKey) => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -124,6 +128,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   onAddPageDataUrls,
   onReeditPage,
   onOpenToolWorkspace,
+  onOpenProPaywall,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<PreviewTab>(
@@ -570,11 +575,23 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     setActiveTab('summary');
     try {
       const current = latestDocRef.current;
-      const result = await ocrService.summarizeDocument(
-        sourceText,
-        current.name,
-        current.documentType || intelligence.classifiedType
+      const gated = await executeWithFeatureQuota('ai_ocr_cloud', () =>
+        ocrService.summarizeDocument(
+          sourceText,
+          current.name,
+          current.documentType || intelligence.classifiedType
+        )
       );
+      if (!gated.ok || !gated.value) {
+        if (gated.quotaExceeded) {
+          onToast(gated.error || 'Kuota gratis harian tercapai.', 'info');
+          onOpenProPaywall?.('ai_ocr_cloud');
+        } else {
+          onToast(gated.error || 'Gagal membuat ringkasan AI.', 'error');
+        }
+        return;
+      }
+      const result = gated.value;
       await onUpdateDocument({
         ...current,
         aiSummary: result,
@@ -595,7 +612,19 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     flushOcrDraft();
     setCleanupLoading(true);
     try {
-      const cleaned = await ocrService.cleanupOcrText(sourceText);
+      const gated = await executeWithFeatureQuota('ai_ocr_cloud', () =>
+        ocrService.cleanupOcrText(sourceText)
+      );
+      if (!gated.ok || typeof gated.value !== 'string') {
+        if (gated.quotaExceeded) {
+          onToast(gated.error || 'Kuota gratis harian tercapai.', 'info');
+          onOpenProPaywall?.('ai_ocr_cloud');
+        } else {
+          onToast(gated.error || 'Gagal merapikan teks OCR.', 'error');
+        }
+        return;
+      }
+      const cleaned = gated.value;
       setOcrEditDraft(cleaned);
       pendingOcrDraftRef.current = null;
       setOcrViewMode('edited');
@@ -871,6 +900,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         `PDF "${fileName}" valid (${validation.pageCount} halaman, ${formatBytes(validation.byteLength)}) dan diunduh.`,
         'success'
       );
+      void maybeShowPostExportInterstitial();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Gagal mengekspor PDF.', 'error');
     } finally {

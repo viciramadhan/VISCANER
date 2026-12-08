@@ -24,6 +24,7 @@ const ALLOWED_HEADERS = [
   'X-VISCANER-Nonce',
   'X-VISCANER-Request-Hash',
   'X-VISCANER-Integrity-Token',
+  'X-VISCANER-Entitlement-Token',
 ].join(', ');
 
 function normalizeExactOrigin(raw: string): string | null {

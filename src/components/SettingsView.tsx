@@ -5,6 +5,7 @@ import {
   Check,
   ChevronRight,
   CloudOff,
+  Crown,
   Database,
   Download,
   FileText,
@@ -30,8 +31,15 @@ import {
   checkAiOcrServiceStatus,
   type AiServiceStatusResult,
 } from '../services/apiConfig';
+import { getCachedAdConsentState, openAdPrivacyOptions } from '../services/adMobBridge';
 import { dbService, generateDefaultDocName } from '../services/dbService';
+import { restoreGooglePlayPurchases } from '../services/entitlementService';
 import { isNativePlatform, saveBlobToDevice } from '../services/nativeBridge';
+import {
+  isGooglePlayBillingSupportedOnPlatform,
+  openGooglePlaySubscriptionManagement,
+} from '../services/playBillingBridge';
+import type { EntitlementSnapshot } from '../types/monetization';
 import {
   DEFAULT_CATEGORIES,
   type AppLanguage,
@@ -60,11 +68,13 @@ const LazyDeveloperDiagnosticsPanel = import.meta.env.DEV
 
 interface SettingsViewProps {
   profile: LocalUserProfile;
+  entitlement?: EntitlementSnapshot;
   onUpdateProfile: (next: LocalUserProfile) => void;
   onClearAllDocuments: () => Promise<void>;
   onReloadDocuments?: () => Promise<void>;
   onNavigateDocuments?: () => void;
   onReplayOnboarding: () => void;
+  onOpenProPaywall?: () => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -76,11 +86,13 @@ const COMPRESSION_QUALITY_MAP: Record<PdfQualityPreset, number> = {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   profile,
+  entitlement,
   onUpdateProfile,
   onClearAllDocuments,
   onReloadDocuments,
   onNavigateDocuments,
   onReplayOnboarding,
+  onOpenProPaywall,
   onToast,
 }) => {
   const t = getTranslations(profile.language);
@@ -118,6 +130,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [backupMeta, setBackupMeta] = useState<BackupMetadataRecord | undefined>(undefined);
   const [showGuideSheet, setShowGuideSheet] = useState(false);
   const [showPrivacySheet, setShowPrivacySheet] = useState(false);
+  const [restoringBilling, setRestoringBilling] = useState(false);
+  const isAndroidBilling = isGooglePlayBillingSupportedOnPlatform();
+  const adConsentState = getCachedAdConsentState();
 
   // 4. Service Status (read-only, honest)
   const [checkingService, setCheckingService] = useState(false);
@@ -381,6 +396,123 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             : 'Atur preferensi aplikasi, standar dokumen, penyimpanan, layanan AI OCR, dan bantuan.'}
         </p>
       </div>
+
+      {/* LANGGANAN VISCANER PRO & PRIVASI IKLAN */}
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div
+              className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                entitlement?.isProActive
+                  ? 'bg-[#EAF9F1] text-[#1B7A4A]'
+                  : 'bg-[#EAF3FF] text-[#287FF5]'
+              }`}
+            >
+              <Crown className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-display text-base font-bold text-[#172033]">
+                {isEn ? 'VISCANER Pro Subscription' : 'Langganan VISCANER Pro'}
+              </h2>
+              <p className="text-xs text-[#7A8495]">
+                {entitlement?.status === 'PRO_ACTIVE' &&
+                  (isEn ? 'Active — Ad-free & unlimited AI tools' : 'Aktif — Bebas iklan & fitur AI tanpa batas')}
+                {entitlement?.status === 'PRO_IN_GRACE_PERIOD' &&
+                  (isEn ? 'Payment grace period — update payment in Google Play' : 'Masa tenggang pembayaran — perbarui di Google Play')}
+                {entitlement?.status === 'PRO_CANCELLED' &&
+                  (isEn ? 'Cancelled — active until billing period ends' : 'Dibatalkan — tetap aktif hingga akhir periode')}
+                {entitlement?.status === 'PRO_ON_HOLD' &&
+                  (isEn ? 'Account hold — update payment in Google Play' : 'Ditangguhkan — perbarui metode pembayaran Google Play')}
+                {entitlement?.status === 'PRO_EXPIRED' &&
+                  (isEn ? 'Subscription expired — your documents remain safe' : 'Langganan berakhir — dokumen lama Anda tetap aman')}
+                {(!entitlement || entitlement.status === 'FREE') &&
+                  (isEn ? 'Free Plan — upgrade anytime via Google Play' : 'Paket Gratis — bebas iklan & akses AI penuh dengan Pro')}
+              </p>
+            </div>
+          </div>
+          <span
+            className={`px-2.5 py-1 rounded-xl text-[11px] font-bold shrink-0 ${
+              entitlement?.isProActive
+                ? 'bg-[#EAF9F1] text-[#1B7A4A]'
+                : 'bg-[#F2F5FA] text-[#5A6577]'
+            }`}
+          >
+            {entitlement?.isProActive ? 'PRO' : 'FREE'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onOpenProPaywall && (
+            <PrimaryButton type="button" size="sm" onClick={onOpenProPaywall}>
+              <Crown className="w-4 h-4" />
+              {entitlement?.isProActive
+                ? isEn
+                  ? 'View Pro Benefits'
+                  : 'Detail VISCANER Pro'
+                : isEn
+                  ? 'Upgrade to Pro'
+                  : 'Upgrade ke VISCANER Pro'}
+            </PrimaryButton>
+          )}
+
+          {isAndroidBilling && (
+            <SecondaryButton
+              type="button"
+              size="sm"
+              loading={restoringBilling}
+              onClick={async () => {
+                setRestoringBilling(true);
+                try {
+                  const res = await restoreGooglePlayPurchases();
+                  onToast(res.message, res.restored ? 'success' : res.ok ? 'info' : 'error');
+                } finally {
+                  setRestoringBilling(false);
+                }
+              }}
+            >
+              <RefreshCw className="w-4 h-4" />
+              {isEn ? 'Restore Purchases' : 'Pulihkan Pembelian'}
+            </SecondaryButton>
+          )}
+
+          <SecondaryButton
+            type="button"
+            size="sm"
+            onClick={async () => {
+              const opened = await openGooglePlaySubscriptionManagement();
+              if (!opened) {
+                onToast(
+                  isEn
+                    ? 'Open Google Play Store → Subscriptions to manage your VISCANER Pro plan.'
+                    : 'Buka Google Play Store → Langganan untuk mengelola langganan VISCANER Pro Anda.',
+                  'info'
+                );
+              }
+            }}
+          >
+            {isEn ? 'Manage Subscription' : 'Kelola Langganan'}
+          </SecondaryButton>
+
+          {isAndroidBilling && adConsentState.privacyOptionsRequired && !entitlement?.adsDisabled && (
+            <SecondaryButton
+              type="button"
+              size="sm"
+              onClick={async () => {
+                const res = await openAdPrivacyOptions();
+                onToast(
+                  res.shown
+                    ? 'Preferensi privasi iklan diperbarui.'
+                    : 'Opsi privasi iklan tidak diperlukan di wilayah Anda saat ini.',
+                  'info'
+                );
+              }}
+            >
+              <Shield className="w-4 h-4" />
+              {isEn ? 'Ad Privacy Options' : 'Opsi Privasi Iklan'}
+            </SecondaryButton>
+          )}
+        </div>
+      </section>
 
       {/* SECTION 1 & 2: Preferensi Aplikasi & Pengaturan Dokumen */}
       <form onSubmit={(e) => void handleSavePreferences(e)} className="space-y-6">

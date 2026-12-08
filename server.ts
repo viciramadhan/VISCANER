@@ -12,6 +12,23 @@ import {
   type PlayIntegrityDecoderFn,
   type PlayIntegrityPolicy,
 } from './src/server/playIntegrity';
+import {
+  PlayBillingVerifier,
+  redactBillingSecrets,
+  type PlaySubscriptionAcknowledgeFn,
+  type PlaySubscriptionVerifierFn,
+} from './src/server/billingVerifier';
+import {
+  PersistentEntitlementStore,
+  type StoredEntitlementRecord,
+} from './src/server/entitlementStore';
+import {
+  SUBSCRIPTION_CONFIG,
+  isProEntitlementActive,
+  isValidFeatureKey,
+  type EntitlementStatus,
+} from './src/types/monetization';
+import crypto from 'crypto';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,6 +65,17 @@ export interface CreateAppOptions {
   };
   requestTimeoutMs?: number;
   trustProxy?: boolean | number | string;
+  /** Optional billing & entitlement config (used in production and deterministic tests). */
+  billing?: {
+    entitlementStorePath?: string;
+    entitlementSigningSecret?: string;
+    expectedPackageName?: string;
+    serviceAccountJson?: string;
+    rtdnVerificationToken?: string;
+    verifierFn?: PlaySubscriptionVerifierFn;
+    acknowledgeFn?: PlaySubscriptionAcknowledgeFn;
+    nowFn?: () => number;
+  };
   /** Optional stub handler used in automated server security tests so tests never bill Gemini. */
   testAiHandlers?: {
     ocr?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -88,7 +116,7 @@ function getGeminiClient(): GoogleGenAI {
 
 export function sanitizeLogError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-  return raw
+  return redactBillingSecrets(raw)
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]{32,}/gi, '[REDACTED_IMAGE_DATA]')
@@ -177,6 +205,7 @@ function parseModelJson<T>(rawText: string): T {
 export function createVisCanerApp(options: CreateAppOptions = {}): {
   app: Express;
   quotaStore: PersistentQuotaStore;
+  entitlementStore: PersistentEntitlementStore;
 } {
   const app = express();
   app.disable('x-powered-by');
@@ -270,6 +299,45 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   };
 
   const quotaStore = new PersistentQuotaStore(quotaStorePath, quotaLimits);
+
+  // Persistent Google Play subscription entitlement & Free feature quota store
+  const entitlementStorePath =
+    options.billing?.entitlementStorePath ||
+    process.env.ENTITLEMENT_STORE_PATH?.trim() ||
+    path.resolve(__dirname, '.viscaner-data', 'viscaner-entitlements.json');
+  const entitlementSigningSecret =
+    options.billing?.entitlementSigningSecret ?? process.env.ENTITLEMENT_SIGNING_SECRET?.trim();
+  const entitlementStore = new PersistentEntitlementStore(
+    entitlementStorePath,
+    entitlementSigningSecret
+  );
+  const billingNowFn = options.billing?.nowFn ?? (() => Date.now());
+  const billingVerifier = new PlayBillingVerifier({
+    expectedPackageName:
+      options.billing?.expectedPackageName ||
+      options.playIntegrity?.expectedPackageName ||
+      process.env.GOOGLE_PLAY_PACKAGE_NAME?.trim() ||
+      process.env.EXPECTED_ANDROID_PACKAGE_ID?.trim() ||
+      SUBSCRIPTION_CONFIG.packageName,
+    serviceAccountJson: options.billing?.serviceAccountJson,
+    verifierFn: options.billing?.verifierFn,
+    acknowledgeFn: options.billing?.acknowledgeFn,
+    nowFn: billingNowFn,
+  });
+  const rtdnVerificationToken = (
+    options.billing?.rtdnVerificationToken ??
+    process.env.PLAY_RTDN_VERIFICATION_TOKEN ??
+    ''
+  ).trim();
+
+  // Dedicated rate limiter for billing verification / restore / reward endpoints
+  const billingRateLimiter = createRateLimiter({
+    windowMs: options.rateLimit?.windowMs ?? parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 60_000),
+    maxRequests: parsePositiveIntEnv('RATE_LIMIT_MAX_BILLING', 30),
+    duplicateBurstWindowMs: 0,
+    keyPrefix: 'api-billing',
+    message: 'Terlalu banyak permintaan verifikasi langganan. Tunggu sebentar lalu coba lagi.',
+  });
 
   // General API rate limiter
   const generalRateLimiter = createRateLimiter({
@@ -411,6 +479,12 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       aiConfigured: isGeminiConfigured() || Boolean(options.testAiHandlers),
       restorationEndpoint: true,
       externalRestorationModelConfigured: Boolean(getValidatedRestorationModelUrl()),
+      monetization: {
+        billingConfigured: billingVerifier.isConfigured(),
+        rtdnConfigured: Boolean(rtdnVerificationToken),
+        subscriptionProductId: SUBSCRIPTION_CONFIG.productId,
+        basePlans: [SUBSCRIPTION_CONFIG.basePlans.monthly, SUBSCRIPTION_CONFIG.basePlans.yearly],
+      },
       security: {
         corsWildcardRemoved: true,
         rateLimitEnabled: true,
@@ -1295,7 +1369,490 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     }
   });
 
-  return { app, quotaStore };
+  // =========================================================================
+  // WP-08 MONETIZATION: GOOGLE PLAY BILLING VERIFICATION & ENTITLEMENT API
+  // =========================================================================
+  const extractSubjectKey = (req: Request): string => {
+    const ipHash = hashIdentifier(extractClientIp(req));
+    const rawInstall =
+      typeof req.headers['x-viscaner-install-id'] === 'string'
+        ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
+        : '';
+    return rawInstall ? `${ipHash.slice(0, 16)}:${hashIdentifier(rawInstall).slice(0, 16)}` : `ip:${ipHash}`;
+  };
+
+  const extractEntitlementTokenHeader = (req: Request): string | undefined => {
+    const raw = req.headers['x-viscaner-entitlement-token'];
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+
+  const rankEntitlementStatus = (
+    status: EntitlementStatus,
+    expiryTimeMillis: number | null,
+    nowMs: number
+  ): number => {
+    if (status === 'PRO_ACTIVE' && isProEntitlementActive(status, expiryTimeMillis, nowMs)) return 6;
+    if (status === 'PRO_IN_GRACE_PERIOD' && isProEntitlementActive(status, expiryTimeMillis, nowMs)) return 5;
+    if (status === 'PRO_CANCELLED' && isProEntitlementActive(status, expiryTimeMillis, nowMs)) return 4;
+    if (status === 'PRO_ON_HOLD') return 3;
+    if (status === 'PRO_EXPIRED') return 2;
+    return 1;
+  };
+
+  // Verify a single Google Play subscription purchase token and return authoritative entitlement
+  app.post('/api/billing/verify', billingRateLimiter, async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        packageName?: unknown;
+        productId?: unknown;
+        basePlanId?: unknown;
+        purchaseToken?: unknown;
+      };
+
+      const packageName = typeof body.packageName === 'string' ? body.packageName.trim() : '';
+      const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+      const basePlanId = typeof body.basePlanId === 'string' ? body.basePlanId.trim() : undefined;
+      const purchaseToken = typeof body.purchaseToken === 'string' ? body.purchaseToken.trim() : '';
+
+      const subjectKey = extractSubjectKey(req);
+      const nowMs = billingNowFn();
+
+      const verified = await billingVerifier.verifyAndAcknowledge({
+        packageName,
+        productId,
+        basePlanId,
+        purchaseToken,
+      });
+
+      if (verified.pending || verified.code === 'PENDING_PAYMENT') {
+        const snapshot = entitlementStore.buildEntitlementSnapshot({
+          record: null,
+          subjectKey,
+          notice: verified.message,
+          nowMs,
+        });
+        return res.status(202).json({
+          verified: false,
+          pending: true,
+          code: verified.code,
+          message: verified.message,
+          entitlement: snapshot,
+        });
+      }
+
+      if (!verified.valid) {
+        const httpStatus =
+          verified.code === 'NOT_CONFIGURED' || verified.code === 'UPSTREAM_ERROR' ? 503 : 400;
+        const snapshot = entitlementStore.buildEntitlementSnapshot({
+          record: null,
+          subjectKey,
+          notice: verified.message,
+          nowMs,
+        });
+        return res.status(httpStatus).json({
+          verified: false,
+          code: verified.code,
+          error: verified.message,
+          entitlement: snapshot,
+        });
+      }
+
+      const stored = entitlementStore.upsertVerifiedEntitlement({
+        purchaseToken,
+        packageName: verified.packageName,
+        productId: verified.productId || SUBSCRIPTION_CONFIG.productId,
+        basePlanId: verified.basePlanId || SUBSCRIPTION_CONFIG.basePlans.monthly,
+        status: verified.status,
+        expiryTimeMillis: verified.expiryTimeMillis,
+        autoRenewing: verified.autoRenewing,
+        acknowledged: verified.acknowledged,
+        latestOrderId: verified.latestOrderId,
+        nowMs,
+      });
+
+      const snapshot = entitlementStore.buildEntitlementSnapshot({
+        record: stored.record,
+        subjectKey,
+        entitlementToken: stored.entitlementToken,
+        notice: verified.message,
+        nowMs,
+      });
+
+      return res.json({
+        verified: true,
+        idempotentReplay: stored.isDuplicateSubmission,
+        code: verified.code,
+        message: verified.message,
+        entitlement: snapshot,
+      });
+    } catch (err) {
+      console.error('[VISCANER /api/billing/verify]', sanitizeLogError(err));
+      if (res.headersSent) return;
+      return res.status(500).json({
+        verified: false,
+        code: 'INTERNAL_ERROR',
+        error: 'Gagal memverifikasi langganan saat ini. Coba lagi sebentar.',
+      });
+    }
+  });
+
+  // Restore purchases from Google Play Billing queryPurchasesAsync results
+  app.post('/api/billing/restore', billingRateLimiter, async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        purchases?: unknown;
+      };
+      const subjectKey = extractSubjectKey(req);
+      const nowMs = billingNowFn();
+
+      if (!Array.isArray(body.purchases)) {
+        return res.status(400).json({
+          restored: false,
+          code: 'INVALID_INPUT',
+          error: 'Daftar pembelian Google Play wajib berbentuk array.',
+        });
+      }
+
+      const candidates = body.purchases.slice(0, 10);
+      if (candidates.length === 0) {
+        const snapshot = entitlementStore.buildEntitlementSnapshot({
+          record: null,
+          subjectKey,
+          notice: 'Tidak ditemukan langganan VISCANER Pro aktif pada akun Google Play ini.',
+          nowMs,
+        });
+        return res.json({
+          restored: false,
+          code: 'NO_ACTIVE_SUBSCRIPTION',
+          message: 'Tidak ditemukan langganan VISCANER Pro aktif pada akun Google Play ini.',
+          entitlement: snapshot,
+        });
+      }
+
+      let bestRecord: StoredEntitlementRecord | null = null;
+      let bestToken: string | undefined;
+      let bestRank = 0;
+      let bestMessage = 'Tidak ditemukan langganan VISCANER Pro aktif pada akun Google Play ini.';
+      let serviceUnavailable = false;
+
+      for (const rawItem of candidates) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as {
+          packageName?: unknown;
+          productId?: unknown;
+          basePlanId?: unknown;
+          purchaseToken?: unknown;
+        };
+        const resVerify = await billingVerifier.verifyAndAcknowledge({
+          packageName: typeof item.packageName === 'string' ? item.packageName.trim() : '',
+          productId: typeof item.productId === 'string' ? item.productId.trim() : '',
+          basePlanId: typeof item.basePlanId === 'string' ? item.basePlanId.trim() : undefined,
+          purchaseToken: typeof item.purchaseToken === 'string' ? item.purchaseToken.trim() : '',
+        });
+
+        if (resVerify.code === 'NOT_CONFIGURED' || resVerify.code === 'UPSTREAM_ERROR') {
+          serviceUnavailable = true;
+          bestMessage = resVerify.message;
+          continue;
+        }
+        if (!resVerify.valid) {
+          continue;
+        }
+
+        const stored = entitlementStore.upsertVerifiedEntitlement({
+          purchaseToken: typeof item.purchaseToken === 'string' ? item.purchaseToken.trim() : '',
+          packageName: resVerify.packageName,
+          productId: resVerify.productId || SUBSCRIPTION_CONFIG.productId,
+          basePlanId: resVerify.basePlanId || SUBSCRIPTION_CONFIG.basePlans.monthly,
+          status: resVerify.status,
+          expiryTimeMillis: resVerify.expiryTimeMillis,
+          autoRenewing: resVerify.autoRenewing,
+          acknowledged: resVerify.acknowledged,
+          latestOrderId: resVerify.latestOrderId,
+          nowMs,
+        });
+
+        const rank = rankEntitlementStatus(stored.record.status, stored.record.expiryTimeMillis, nowMs);
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestRecord = stored.record;
+          bestToken = stored.entitlementToken;
+          bestMessage = resVerify.message;
+        }
+      }
+
+      if (!bestRecord && serviceUnavailable) {
+        return res.status(503).json({
+          restored: false,
+          code: 'BILLING_VERIFICATION_UNAVAILABLE',
+          error: bestMessage,
+        });
+      }
+
+      const snapshot = entitlementStore.buildEntitlementSnapshot({
+        record: bestRecord,
+        subjectKey,
+        entitlementToken: bestToken,
+        notice: bestMessage,
+        nowMs,
+      });
+
+      return res.json({
+        restored: snapshot.isProActive,
+        code: snapshot.isProActive ? 'RESTORED' : 'NO_ACTIVE_SUBSCRIPTION',
+        message: bestMessage,
+        entitlement: snapshot,
+      });
+    } catch (err) {
+      console.error('[VISCANER /api/billing/restore]', sanitizeLogError(err));
+      if (res.headersSent) return;
+      return res.status(500).json({
+        restored: false,
+        code: 'INTERNAL_ERROR',
+        error: 'Gagal memulihkan langganan saat ini.',
+      });
+    }
+  });
+
+  // Authoritative server entitlement & Free quota snapshot (never trusts client isPro)
+  app.get('/api/billing/status', billingRateLimiter, (req, res) => {
+    const subjectKey = extractSubjectKey(req);
+    const nowMs = billingNowFn();
+    const entitlementToken = extractEntitlementTokenHeader(req);
+    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
+    const snapshot = entitlementStore.buildEntitlementSnapshot({
+      record,
+      subjectKey,
+      entitlementToken: record ? entitlementToken : undefined,
+      nowMs,
+    });
+    return res.json({
+      ok: true,
+      billingConfigured: billingVerifier.isConfigured(),
+      entitlement: snapshot,
+    });
+  });
+
+  // Server-enforced Free quota consumption (only called on successful execution or with rollback)
+  app.post('/api/billing/quota/consume', billingRateLimiter, (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      feature?: unknown;
+      action?: unknown;
+    };
+    if (!isValidFeatureKey(body.feature)) {
+      return res.status(400).json({
+        allowed: false,
+        code: 'INVALID_FEATURE',
+        error: 'Fitur yang diminta tidak dikenali.',
+      });
+    }
+
+    const subjectKey = extractSubjectKey(req);
+    const nowMs = billingNowFn();
+    const entitlementToken = extractEntitlementTokenHeader(req);
+    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
+    const isPro = record ? isProEntitlementActive(record.status, record.expiryTimeMillis, nowMs) : false;
+
+    if (body.action === 'refund') {
+      if (!isPro) {
+        entitlementStore.refundFeatureQuota({ subjectKey, feature: body.feature, nowMs });
+      }
+      const snapshot = entitlementStore.buildEntitlementSnapshot({
+        record,
+        subjectKey,
+        entitlementToken: record ? entitlementToken : undefined,
+        nowMs,
+      });
+      return res.json({
+        allowed: true,
+        refunded: !isPro,
+        quota: snapshot.quotas[body.feature],
+        entitlement: snapshot,
+      });
+    }
+
+    const result = entitlementStore.consumeFeatureQuota({
+      subjectKey,
+      feature: body.feature,
+      isProActive: isPro,
+      nowMs,
+    });
+    const snapshot = entitlementStore.buildEntitlementSnapshot({
+      record,
+      subjectKey,
+      entitlementToken: record ? entitlementToken : undefined,
+      nowMs,
+    });
+
+    if (!result.allowed) {
+      return res.status(429).json({
+        allowed: false,
+        code: result.reason,
+        error: result.message,
+        quota: result.quota,
+        entitlement: snapshot,
+      });
+    }
+
+    return res.json({
+      allowed: true,
+      quota: result.quota,
+      entitlement: snapshot,
+    });
+  });
+
+  // Voluntary Rewarded Ad credit grant (requires verified reward completion callback)
+  app.post('/api/billing/reward', billingRateLimiter, (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      feature?: unknown;
+      rewardNonce?: unknown;
+      rewardVerified?: unknown;
+    };
+
+    if (!isValidFeatureKey(body.feature)) {
+      return res.status(400).json({
+        granted: false,
+        code: 'INVALID_FEATURE',
+        error: 'Fitur reward tidak valid.',
+      });
+    }
+
+    const rewardNonce = typeof body.rewardNonce === 'string' ? body.rewardNonce.trim() : '';
+    const rewardVerified = body.rewardVerified === true;
+    const subjectKey = extractSubjectKey(req);
+    const nowMs = billingNowFn();
+
+    const result = entitlementStore.grantVerifiedRewardCredit({
+      subjectKey,
+      feature: body.feature,
+      rewardNonce,
+      rewardVerified,
+      nowMs,
+    });
+
+    const entitlementToken = extractEntitlementTokenHeader(req);
+    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
+    const snapshot = entitlementStore.buildEntitlementSnapshot({
+      record,
+      subjectKey,
+      entitlementToken: record ? entitlementToken : undefined,
+      nowMs,
+    });
+
+    if (!result.granted) {
+      return res.status(400).json({
+        granted: false,
+        code: result.reason,
+        error: result.message,
+        quota: result.quota,
+        entitlement: snapshot,
+      });
+    }
+
+    return res.json({
+      granted: true,
+      message: result.message,
+      quota: result.quota,
+      entitlement: snapshot,
+    });
+  });
+
+  // Google Play Real-Time Developer Notifications (RTDN) Pub/Sub Push Webhook
+  // Requires PLAY_RTDN_VERIFICATION_TOKEN configured on server & Google Cloud Pub/Sub subscription.
+  app.post('/api/billing/rtdn', async (req, res) => {
+    try {
+      if (!rtdnVerificationToken) {
+        return res.status(503).json({
+          ok: false,
+          code: 'RTDN_NOT_CONFIGURED',
+          error: 'PLAY_RTDN_VERIFICATION_TOKEN belum dikonfigurasi pada server.',
+        });
+      }
+
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const altHeader =
+        typeof req.headers['x-viscaner-rtdn-token'] === 'string'
+          ? req.headers['x-viscaner-rtdn-token'].trim()
+          : '';
+      const providedToken = bearerToken || altHeader;
+
+      const expectedBuf = Buffer.from(rtdnVerificationToken, 'utf8');
+      const providedBuf = Buffer.from(providedToken, 'utf8');
+      if (
+        !providedToken ||
+        providedBuf.length !== expectedBuf.length ||
+        !crypto.timingSafeEqual(providedBuf, expectedBuf)
+      ) {
+        return res.status(401).json({
+          ok: false,
+          code: 'RTDN_UNAUTHORIZED',
+          error: 'Token autentikasi webhook RTDN tidak valid.',
+        });
+      }
+
+      const pubsubMessage = (req.body as { message?: { data?: unknown } })?.message;
+      const encodedData = typeof pubsubMessage?.data === 'string' ? pubsubMessage.data : '';
+      if (!encodedData) {
+        return res.status(400).json({ ok: false, code: 'INVALID_RTDN_PAYLOAD' });
+      }
+
+      const decodedJson = Buffer.from(encodedData, 'base64').toString('utf8');
+      const notification = JSON.parse(decodedJson) as {
+        packageName?: string;
+        subscriptionNotification?: {
+          notificationType?: number;
+          purchaseToken?: string;
+          subscriptionId?: string;
+        };
+        testNotification?: Record<string, unknown>;
+      };
+
+      if (notification.testNotification) {
+        return res.status(200).json({ ok: true, handled: 'test_notification' });
+      }
+
+      const subNotif = notification.subscriptionNotification;
+      if (!subNotif?.purchaseToken || !notification.packageName) {
+        return res.status(200).json({ ok: true, handled: 'ignored_non_subscription' });
+      }
+
+      const verified = await billingVerifier.verifyAndAcknowledge({
+        packageName: notification.packageName,
+        productId: subNotif.subscriptionId || SUBSCRIPTION_CONFIG.productId,
+        purchaseToken: subNotif.purchaseToken,
+      });
+
+      if (verified.valid) {
+        entitlementStore.upsertVerifiedEntitlement({
+          purchaseToken: subNotif.purchaseToken,
+          packageName: verified.packageName,
+          productId: verified.productId || SUBSCRIPTION_CONFIG.productId,
+          basePlanId: verified.basePlanId || SUBSCRIPTION_CONFIG.basePlans.monthly,
+          status: verified.status,
+          expiryTimeMillis: verified.expiryTimeMillis,
+          autoRenewing: verified.autoRenewing,
+          acknowledged: verified.acknowledged,
+          latestOrderId: verified.latestOrderId,
+          nowMs: billingNowFn(),
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        handled: 'subscription_synced',
+        status: verified.status,
+      });
+    } catch (err) {
+      console.error('[VISCANER /api/billing/rtdn]', sanitizeLogError(err));
+      if (res.headersSent) return;
+      return res.status(500).json({ ok: false, code: 'RTDN_PROCESSING_ERROR' });
+    }
+  });
+
+  return { app, quotaStore, entitlementStore };
 }
 
 async function startServer() {
