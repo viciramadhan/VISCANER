@@ -86,6 +86,38 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+export function sanitizeLogError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]{32,}/gi, '[REDACTED_IMAGE_DATA]')
+    .slice(0, 320);
+}
+
+export function isBlockedInternalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd')
+  ) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 function mapGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
@@ -178,6 +210,27 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       }
     }
     return next(err);
+  });
+
+  // Production HTTP security headers & strict no-store cache policy for sensitive document APIs
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    const isHttpsReq =
+      req.secure ||
+      (typeof req.headers['x-forwarded-proto'] === 'string' &&
+        req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase() === 'https');
+    if (isHttpsReq) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
   });
 
   // Strict explicit-origin CORS (no *.run.app wildcard)
@@ -331,8 +384,12 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     if (!raw) return null;
     try {
       const parsed = new URL(raw);
+      if (isBlockedInternalHostname(parsed.hostname)) {
+        return null;
+      }
       if (parsed.protocol === 'https:') return parsed.toString();
       if (
+        process.env.NODE_ENV !== 'production' &&
         parsed.protocol === 'http:' &&
         (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
       ) {
@@ -587,7 +644,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         detectedLanguage: parsed.detectedLanguage || 'Indonesia / Inggris',
       });
     } catch (err) {
-      console.error('[VISCANER /api/ocr]', err instanceof Error ? err.message : String(err));
+      console.error('[VISCANER /api/ocr]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
@@ -690,7 +747,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         documentType: parsed.documentType || safeType || 'Other',
       });
     } catch (err) {
-      console.error('[VISCANER /api/ai/summarize]', err instanceof Error ? err.message : String(err));
+      console.error('[VISCANER /api/ai/summarize]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
@@ -738,7 +795,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         cleanedText: (response.text ?? text).trim(),
       });
     } catch (err) {
-      console.error('[VISCANER /api/ai/cleanup]', err instanceof Error ? err.message : String(err));
+      console.error('[VISCANER /api/ai/cleanup]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
@@ -819,10 +876,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
             }
           }
         } catch (extErr) {
-          console.warn(
-            '[VISCANER /api/ai/restore] External model fallback:',
-            extErr instanceof Error ? extErr.message : String(extErr)
-          );
+          console.warn('[VISCANER /api/ai/restore] External model fallback:', sanitizeLogError(extErr));
         } finally {
           clearTimeout(timeout);
         }
@@ -994,7 +1048,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         },
       });
     } catch (err) {
-      console.error('[VISCANER /api/ai/restore]', err instanceof Error ? err.message : String(err));
+      console.error('[VISCANER /api/ai/restore]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
@@ -1119,10 +1173,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         translatedText: parsed.translatedText?.trim() || '',
       });
     } catch (err) {
-      console.error(
-        '[VISCANER /api/translate-document]',
-        err instanceof Error ? err.message : String(err)
-      );
+      console.error('[VISCANER /api/translate-document]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });
@@ -1237,10 +1288,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         notes: parsed.notes?.trim().slice(0, 300) || '',
       });
     } catch (err) {
-      console.error(
-        '[VISCANER /api/extract-table]',
-        err instanceof Error ? err.message : String(err)
-      );
+      console.error('[VISCANER /api/extract-table]', sanitizeLogError(err));
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });

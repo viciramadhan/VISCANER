@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  VISCANER WP-08.3 Production Network Security Configuration
+  - Enforces HTTPS-only across all domains (API 23-36) with zero cleartext HTTP traffic.
+  - Trusts only Android system Certificate Authorities in release builds (prevents user CA MitM).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="external_files" path="." />
+    <!-- Scoped FileProvider paths only (never expose root external storage) -->
+    <external-path name="viscaner_documents" path="Documents/VISCANER/" />
     <external-files-path name="app_external_files" path="." />
     <external-cache-path name="external_cache_files" path="." />
     <cache-path name="cache_files" path="." />

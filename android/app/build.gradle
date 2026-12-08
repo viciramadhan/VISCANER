@@ -11,7 +11,24 @@ def releaseStoreFilePath = System.getenv("ANDROID_KEYSTORE_PATH") ?: keystorePro
 def releaseStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: keystoreProperties.getProperty("storePassword")
 def releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: keystoreProperties.getProperty("keyAlias")
 def releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: keystoreProperties.getProperty("keyPassword")
-def hasReleaseSigning = releaseStoreFilePath && releaseStorePassword && releaseKeyAlias && releaseKeyPassword && file(releaseStoreFilePath).exists()
+def hasReleaseSigning = Boolean.valueOf(
+    releaseStoreFilePath &&
+    releaseStorePassword &&
+    releaseKeyAlias &&
+    releaseKeyPassword &&
+    file(releaseStoreFilePath).exists()
+)
+
+def requireReleaseSigning = (System.getenv("REQUIRE_RELEASE_SIGNING") ?: "false").equalsIgnoreCase("true")
+if (requireReleaseSigning && !hasReleaseSigning) {
+    throw new GradleException(
+        "VISCANER Release Signing is required (REQUIRE_RELEASE_SIGNING=true) but keystore credentials or file are missing. " +
+        "Configure ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+    )
+}
+
+def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "1").trim().toInteger()
+def resolvedVersionName = (System.getenv("ANDROID_VERSION_NAME") ?: "1.0.0").trim()
 
 android {
     namespace "com.viciramadhan.viscaner"
@@ -21,12 +38,19 @@ android {
         applicationId "com.viciramadhan.viscaner"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Required for modern Google Play App Bundles & Android 15/16 16 KB page-size alignment
+            useLegacyPackaging = false
         }
     }
 
@@ -39,6 +63,8 @@ android {
                 keyPassword releaseKeyPassword
                 enableV1Signing true
                 enableV2Signing true
+                enableV3Signing true
+                enableV4Signing true
             }
         }
     }
@@ -46,12 +72,18 @@ android {
     buildTypes {
         debug {
             debuggable true
+            minifyEnabled false
+            shrinkResources false
             applicationIdSuffix ""
         }
         release {
-            minifyEnabled false
-            shrinkResources false
+            debuggable false
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            ndk {
+                debugSymbolLevel = 'SYMBOL_TABLE'
+            }
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }
@@ -61,9 +93,9 @@ android {
     applicationVariants.all { variant ->
         variant.outputs.all {
             if (variant.buildType.name == "debug") {
-                outputFileName = "VISCANER_V1.0_DEBUG.apk"
+                outputFileName = "VISCANER_V${variant.versionName}_DEBUG.apk"
             } else if (variant.buildType.name == "release") {
-                outputFileName = "VISCANER_V1.0_RELEASE.apk"
+                outputFileName = "VISCANER_V${variant.versionName}_RELEASE.apk"
             }
         }
     }

@@ -1,97 +1,60 @@
-# VISCANER Android — Build & Installation Guide
+# VISCANER Android — Build, Release Signing & Play Store Guide
 
-Dokumen ini menjelaskan cara membangun dan menginstal aplikasi Android **VISCANER** (`com.viciramadhan.viscaner`) dari source code Capacitor yang sudah dikonfigurasi.
+Dokumen ini menjelaskan cara membangun, menandatangani, dan menguji aplikasi Android **VISCANER** (`com.viciramadhan.viscaner`) untuk Debug APK, Signed Release APK, dan Google Play Android App Bundle (`.aab`).
 
-## 1. Identitas & Konfigurasi Android
+## 1. Identitas & Konfigurasi Android (WP-08.3)
 
 - **App Name**: `VISCANER`
 - **Application ID**: `com.viciramadhan.viscaner`
-- **Version**: `1.0` (`versionCode: 1`)
-- **Capacitor**: `v7.4.x` (`@capacitor/core`, `@capacitor/android`, `@capacitor/app`, `@capacitor/camera`, `@capacitor/filesystem`, `@capacitor/keyboard`, `@capacitor/share`, `@capacitor/splash-screen`, `@capacitor/status-bar`)
-- **Android SDK**: `minSdkVersion 23` (Android 6.0+), `compileSdkVersion 36`, `targetSdkVersion 36` (Android 16)
-- **Web Dir**: `dist` (`androidScheme: 'https'`)
+- **Default Version**: `1.0.0` (`versionCode: 1`) — dapat di-override via `ANDROID_VERSION_NAME` & `ANDROID_VERSION_CODE`
+- **Capacitor**: `v7.4.3`
+- **Android SDK**: `minSdkVersion 23` (Android 6.0+), `compileSdkVersion 36`, `targetSdkVersion 36` (Android 16 — sesuai syarat target API Google Play 2026)
+- **Toolchain**: AGP `8.9.1`, Gradle `8.11.1`, Kotlin `2.0.21`, Java `21`
+- **Release Hardening**: `debuggable false`, R8 `minifyEnabled true` + `shrinkResources true` (`proguard-rules.pro`), `useLegacyPackaging = false`, `usesCleartextTraffic="false"`, `network_security_config.xml` (HTTPS-only + system CAs), dan tanpa izin galeri/penyimpanan luas (`READ_MEDIA_IMAGES`, `READ_EXTERNAL_STORAGE`, `WRITE_EXTERNAL_STORAGE` dihapus eksplisit).
 
-## 2. Arsitektur Keamanan Gemini AI OCR di APK
+## 2. Arsitektur Keamanan Backend AI OCR
 
-- `GEMINI_API_KEY` **tidak pernah ditanam** di dalam APK maupun variabel `VITE_*`.
-- APK terhubung ke backend proxy Express (`/api/ocr`, `/api/ai/summarize`, `/api/ai/cleanup`, `/api/health`) melalui URL HTTPS yang dikonfigurasi lewat:
-  1. Variabel build `VITE_API_BASE_URL` (saat menjalankan `npm run build` atau di GitHub Actions `vars.VITE_API_BASE_URL`), **atau**
-  2. Menu **Settings > Server Proxy AI OCR (Mode APK Android)** langsung di dalam aplikasi.
-- Seluruh fitur **Camera Scan, OpenCV/Canvas Perspective Crop, Enhancement Filter, Multi-page PDF, IndexedDB, serta Backup/Restore** tetap berfungsi **100% offline** tanpa koneksi internet.
+- `GEMINI_API_KEY` **tidak pernah dimasukkan** ke dalam APK/AAB maupun variabel `VITE_*`.
+- Pada build **Release APK / AAB**, variabel `VITE_API_BASE_URL` **wajib terisi URL HTTPS publik** (`REQUIRE_PRODUCTION_API_URL=true`); build Release akan **gagal otomatis** jika kosong, menggunakan HTTP, atau mengarah ke localhost.
+- Seluruh fitur **CameraX / ML Kit Scanner, ML Kit Offline OCR, Dewarping, Perspective Correction, Smart Cropping, 6 Mode Filter, PDF Toolkit, IndexedDB, serta Backup/Restore** tetap berfungsi **100% offline**.
 
----
+## 3. Build Otomatis via GitHub Actions (`.github/workflows/android-build.yml`)
 
-## 3. Cara Build APK Otomatis via GitHub Actions (Tanpa Install Android Studio)
-
-Repository ini sudah dilengkapi workflow `.github/workflows/android-build.yml`.
-
-1. Push repository ini ke GitHub.
-2. *(Opsional untuk AI OCR)* Tambahkan Repository Variable `VITE_API_BASE_URL` berisi URL HTTPS server backend Anda (mis. `https://your-service.run.app`).
-3. *(Opsional untuk Release APK & AAB Play Store)* Tambahkan Repository Secrets:
-   - `ANDROID_KEYSTORE_BASE64` (hasil `base64 -w 0 release.keystore`)
+1. Set **Repository Variable** di GitHub (`Settings → Secrets and variables → Actions → Variables`):
+   - `VITE_API_BASE_URL` = `https://<domain-backend-produksi-anda>`
+2. Set **Repository Secrets** di GitHub (`Settings → Secrets and variables → Actions → Secrets`):
+   - `ANDROID_KEYSTORE_BASE64`
    - `ANDROID_KEYSTORE_PASSWORD`
    - `ANDROID_KEY_ALIAS`
    - `ANDROID_KEY_PASSWORD`
-4. Buka tab **Actions** di GitHub → pilih workflow **Build Android APK & AAB** → klik **Run workflow**.
-5. Setelah workflow selesai, unduh file dari bagian **Artifacts**:
-   - `AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk` (selalu dibangun otomatis)
-   - `AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk` (dibangun otomatis jika signing secrets tersedia)
-   - `AI_DOCUMENT_SCANNER_V1.0.aab` (Android App Bundle untuk Google Play Store)
+3. Buka tab **Actions** → pilih **Build Android APK & AAB** → klik **Run workflow**.
+4. Artefak yang dihasilkan dan diverifikasi (`aapt2`, `apksigner`, `jarsigner`):
+   - `VISCANER_V1.0.0_DEBUG.apk` (Debug APK)
+   - `VISCANER_V1.0.0_RELEASE.apk` (Signed Release APK)
+   - `VISCANER_V1.0.0.aab` (Signed Android App Bundle untuk Google Play Console)
+   - `VISCANER_V1.0.0_mapping.txt` (R8 mapping file untuk deobfuscation di Play Console)
 
----
+## 4. Build Lokal (Android Studio / CLI)
 
-## 4. Cara Build APK Secara Lokal (Android Studio / CLI)
+### Prasyarat
+- Bun 1.2+ / 1.4+, Node.js 22 LTS, JDK 21 (Temurin), Android SDK Platform 36 + Build-Tools 36.0.0.
 
-### Prasyarat Lokal
-- Bun 1.2+ / 1.4+ (repository menggunakan `bun.lock`)
-- Node.js 22 LTS (untuk kompatibilitas Capacitor CLI)
-- JDK 21 (Temurin / Android Studio embedded JBR)
-- Android Studio (Android SDK Platform 35 + Build-Tools 35.0.0)
-
-### Langkah Build Debug APK
+### Debug APK
 ```bash
 bun install --frozen-lockfile
-# Opsional: set URL proxy backend HTTPS sebelum build web
-# export VITE_API_BASE_URL="https://backend-anda.run.app"
 bun run android:apk:debug
 ```
-Hasil APK berada di:
-`android/app/build/outputs/apk/debug/AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk`
 
-### Langkah Membuka di Android Studio
+### Signed Release APK & AAB
 ```bash
-bun run android:sync
-bun run cap:open:android
-```
-Di Android Studio: **Build > Build Bundle(s) / APK(s) > Build APK(s)**.
+export VITE_API_BASE_URL="https://<domain-backend-produksi-anda>"
+export ANDROID_KEYSTORE_PATH="/path/aman/di/luar/repo/viscaner-upload.jks"
+export ANDROID_KEYSTORE_PASSWORD="..."
+export ANDROID_KEY_ALIAS="viscaner-upload"
+export ANDROID_KEY_PASSWORD="..."
 
-### Langkah Build Signed Release APK & AAB
-Buat keystore lokal (jangan pernah commit ke Git!):
-```bash
-keytool -genkey -v -keystore release.keystore -alias aidocscanner -keyalg RSA -keysize 2048 -validity 10000
-```
-Buat file `android/keystore.properties` (sudah masuk `.gitignore`):
-```properties
-storeFile=/absolute/path/to/release.keystore
-storePassword=YOUR_STORE_PASSWORD
-keyAlias=aidocscanner
-keyPassword=YOUR_KEY_PASSWORD
-```
-Jalankan build:
-```bash
 bun run android:apk:release
 bun run android:aab:release
 ```
-Hasil output:
-- `android/app/build/outputs/apk/release/AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk`
-- `android/app/build/outputs/bundle/release/app-release.aab` (rename ke `AI_DOCUMENT_SCANNER_V1.0.aab` saat upload ke Play Console)
 
----
-
-## 5. Langkah Instalasi APK di HP Android
-
-1. Salin `AI_DOCUMENT_SCANNER_V1.0_DEBUG.apk` (atau `AI_DOCUMENT_SCANNER_V1.0_RELEASE.apk`) ke HP Android melalui USB, Google Drive, atau unduh langsung dari GitHub Actions Artifacts.
-2. Ketuk file `.apk` di aplikasi **Files / Pengelola File** Android.
-3. Jika muncul peringatan instalasi dari sumber tidak dikenal, ketuk **Pengaturan (Settings)** → aktifkan **Izinkan dari sumber ini (Allow from this source)**.
-4. Ketuk **Instal (Install)** dan tunggu selesai.
-5. Buka aplikasi **VISCANER** dari layar utama. Saat menekan tombol kamera pertama kali, pilih **Izinkan saat aplikasi digunakan** agar kamera dapat langsung memindai dokumen.
+Untuk panduan lengkap pembuatan upload keystore, Data Safety Play Console, kebijakan privasi HTML (`public/privacy-policy.html`), dan aktivasi `PLAY_INTEGRITY_POLICY=strict`, lihat `docs/PLAY_CONSOLE_DATA_SAFETY_AND_RELEASE.md`.

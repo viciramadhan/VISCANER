@@ -8,23 +8,70 @@ on:
   workflow_dispatch:
     inputs:
       api_base_url:
-        description: 'Public HTTPS backend proxy URL for Gemini OCR (optional, never put API keys here)'
+        description: 'Public HTTPS backend proxy URL for Gemini OCR (required for Release AAB/APK, never put API keys here)'
         required: false
         default: ''
+      version_code:
+        description: 'Android versionCode override (integer, e.g. 1, 2, 3)'
+        required: false
+        default: '1'
+      version_name:
+        description: 'Android versionName override (semver, e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+      require_release_build:
+        description: 'Fail workflow if Release signing secrets or HTTPS VITE_API_BASE_URL are missing'
+        type: boolean
+        required: false
+        default: false
       bundle_offline_opencv:
-        description: 'Bundle OpenCV.js locally inside APK assets for offline OpenCV (adds ~3 MB compressed)'
+        description: 'Bundle OpenCV.js locally inside APK/AAB assets for offline OpenCV (adds ~3 MB compressed)'
         type: boolean
         required: false
         default: true
 
 jobs:
   build-android:
-    name: Build VISCANER Android Debug APK
+    name: Build VISCANER Android Debug & Release (APK + AAB)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify no temporary AI Studio assets are committed
+        id: clean_assets
+        run: |
+          set -euo pipefail
+          if [ -d "public/assets/aistudio" ] || [ -d "android/app/src/main/assets/public/assets/aistudio" ]; then
+            echo "::error::Temporary AI Studio assets (assets/aistudio) must not be committed to the repository!"
+            exit 1
+          fi
+          if [ -d ".aistudio" ]; then
+            echo "::error::Temporary .aistudio directory must not be committed to the repository!"
+            exit 1
+          fi
+
+      - name: Resolve Android release version metadata
+        id: version
+        env:
+          INPUT_VER_CODE: ${{ github.event.inputs.version_code }}
+          INPUT_VER_NAME: ${{ github.event.inputs.version_name }}
+          VAR_VER_CODE: ${{ vars.ANDROID_VERSION_CODE }}
+          VAR_VER_NAME: ${{ vars.ANDROID_VERSION_NAME }}
+        run: |
+          set -euo pipefail
+          VER_CODE="${INPUT_VER_CODE:-${VAR_VER_CODE:-1}}"
+          VER_NAME="${INPUT_VER_NAME:-${VAR_VER_NAME:-1.0.0}}"
+          if ! printf '%s' "$VER_CODE" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error::ANDROID_VERSION_CODE must be a positive integer (got: $VER_CODE)"
+            exit 1
+          fi
+          echo "code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${VER_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_VERSION_CODE=${VER_CODE}" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=${VER_NAME}" >> "$GITHUB_ENV"
+          echo "Resolved version: ${VER_NAME} (versionCode=${VER_CODE})"
 
       - name: Set up Node.js 22 (for Capacitor CLI compatibility)
         uses: actions/setup-node@v4
@@ -104,7 +151,7 @@ jobs:
         id: test
         run: bun run test
 
-      - name: Bundle local OpenCV.js for offline APK (optional with Canvas-CV fallback)
+      - name: Bundle local OpenCV.js for offline APK/AAB (optional with Canvas-CV fallback)
         id: opencv
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_offline_opencv != false }}
         run: |
@@ -117,7 +164,7 @@ jobs:
           else
             rm -f public/vendor/opencv.js
             echo "bundled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Failed to download OpenCV.js; APK will use built-in offline Canvas-CV fallback."
+            echo "::warning::Failed to download OpenCV.js; APK/AAB will use built-in offline Canvas-CV fallback."
           fi
 
       - name: Validate Production OCR Backend URL (VITE_API_BASE_URL)
@@ -126,6 +173,7 @@ jobs:
           INPUT_API_BASE_URL: ${{ github.event.inputs.api_base_url }}
           VAR_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
           SECRET_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          REQUIRE_RELEASE: ${{ github.event.inputs.require_release_build }}
         run: |
           set -euo pipefail
           RAW_URL="${INPUT_API_BASE_URL:-${VAR_API_BASE_URL:-${SECRET_API_BASE_URL:-}}}"
@@ -133,22 +181,28 @@ jobs:
 
           if [ -z "$CLEAN_URL" ]; then
             echo "url=" >> "$GITHUB_OUTPUT"
+            echo "valid_https=false" >> "$GITHUB_OUTPUT"
             echo "status=not_configured" >> "$GITHUB_OUTPUT"
-            echo "::warning::VITE_API_BASE_URL is empty. Configure GitHub Actions Variable VITE_API_BASE_URL (https://...) so production APK can reach /api/ocr."
+            if [ "$REQUIRE_RELEASE" = "true" ]; then
+              echo "::error::Release build FAILED: VITE_API_BASE_URL is empty. Configure GitHub Actions Variable VITE_API_BASE_URL with a valid HTTPS backend URL."
+              exit 1
+            fi
+            echo "::warning::VITE_API_BASE_URL is empty. Debug APK can still build for offline/local OCR testing, but Release APK/AAB will FAIL if signing secrets are enabled."
             exit 0
           fi
 
           if ! printf '%s' "$CLEAN_URL" | grep -Eq '^https://'; then
-            echo "::error::VITE_API_BASE_URL must use HTTPS for production Android APK builds (got non-HTTPS URL)."
+            echo "::error::VITE_API_BASE_URL must use HTTPS for production Android builds (got non-HTTPS URL)."
             exit 1
           fi
 
           if printf '%s' "$CLEAN_URL" | grep -Eiq '^https://(localhost|127\.0\.0\.1|0\.0\.0\.0|10\.0\.2\.2|\[::1\])(:|/|$)'; then
-            echo "::error::VITE_API_BASE_URL must NOT point to localhost/loopback in production Android APK builds."
+            echo "::error::VITE_API_BASE_URL must NOT point to localhost/loopback in production Android builds."
             exit 1
           fi
 
           echo "url=${CLEAN_URL}" >> "$GITHUB_OUTPUT"
+          echo "valid_https=true" >> "$GITHUB_OUTPUT"
           HEALTH_BODY=$(curl -fsSL --max-time 10 "${CLEAN_URL}/api/health" 2>/dev/null || true)
           if printf '%s' "$HEALTH_BODY" | grep -q '"aiConfigured":true'; then
             echo "status=online_ai_ready" >> "$GITHUB_OUTPUT"
@@ -190,12 +244,13 @@ jobs:
           set -euo pipefail
           mkdir -p release-artifacts
           APK_DIR="android/app/build/outputs/apk/debug"
+          VER_NAME="${ANDROID_VERSION_NAME}"
           echo "Inspecting $APK_DIR:"
           ls -la "$APK_DIR"
 
           SOURCE_APK=""
-          if [ -f "$APK_DIR/VISCANER_V1.0_DEBUG.apk" ]; then
-            SOURCE_APK="$APK_DIR/VISCANER_V1.0_DEBUG.apk"
+          if [ -f "$APK_DIR/VISCANER_V${VER_NAME}_DEBUG.apk" ]; then
+            SOURCE_APK="$APK_DIR/VISCANER_V${VER_NAME}_DEBUG.apk"
           else
             SOURCE_APK=$(find "$APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1 || true)
           fi
@@ -205,83 +260,112 @@ jobs:
             exit 1
           fi
 
-          # 1. Verify valid ZIP/APK archive
           unzip -t "$SOURCE_APK" > /dev/null
-
-          # 2. Verify required Android & Capacitor web assets exist inside APK and NO AI Studio assets leaked
           unzip -l "$SOURCE_APK" | grep -q "AndroidManifest.xml"
           unzip -l "$SOURCE_APK" | grep -q "assets/public/index.html"
           unzip -l "$SOURCE_APK" | grep -q "assets/capacitor.config.json"
           if unzip -l "$SOURCE_APK" | grep -qi "assets/aistudio"; then
-            echo "::error::Temporary AI Studio assets were found inside APK!"
+            echo "::error::Temporary AI Studio assets were found inside Debug APK!"
             exit 1
           fi
 
-          # 3. Verify Package ID, SDK 36 target, and absence of broad gallery permissions using Android SDK aapt2
           AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
           if [ -x "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$SOURCE_APK")
             echo "$BADGING" | head -n 10
             DECLARED_PERMS=$(echo "$BADGING" | grep -E "^uses-permission:" || true)
-            echo "Declared APK permissions:"
+            echo "Declared Debug APK permissions:"
             echo "$DECLARED_PERMS"
             echo "$BADGING" | grep -q "package: name='com.viciramadhan.viscaner'"
+            echo "$BADGING" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+            echo "$BADGING" | grep -q "versionName='${ANDROID_VERSION_NAME}'"
             echo "$BADGING" | grep -q "targetSdkVersion:'36'"
-            if echo "$DECLARED_PERMS" | grep -q "android.permission.READ_MEDIA_IMAGES"; then
-              echo "::error::READ_MEDIA_IMAGES permission must not be declared in Debug APK!"
-              exit 1
-            fi
-            if echo "$DECLARED_PERMS" | grep -q "android.permission.READ_EXTERNAL_STORAGE"; then
-              echo "::error::READ_EXTERNAL_STORAGE permission must not be declared in Debug APK!"
-              exit 1
-            fi
+            for FORBIDDEN in "android.permission.READ_MEDIA_IMAGES" "android.permission.READ_EXTERNAL_STORAGE" "android.permission.WRITE_EXTERNAL_STORAGE"; do
+              if echo "$DECLARED_PERMS" | grep -q "$FORBIDDEN"; then
+                echo "::error::${FORBIDDEN} must not be declared in Debug APK!"
+                exit 1
+              fi
+            done
           fi
 
-          cp "$SOURCE_APK" release-artifacts/VISCANER_V1.0_DEBUG.apk
-          APK_SIZE=$(du -h release-artifacts/VISCANER_V1.0_DEBUG.apk | cut -f1)
+          OUT_DEBUG="release-artifacts/VISCANER_V${VER_NAME}_DEBUG.apk"
+          cp "$SOURCE_APK" "$OUT_DEBUG"
+          APK_SIZE=$(du -h "$OUT_DEBUG" | cut -f1)
           echo "apk_size=$APK_SIZE" >> "$GITHUB_OUTPUT"
-          ls -lh release-artifacts/VISCANER_V1.0_DEBUG.apk
+          ls -lh "$OUT_DEBUG"
 
       - name: Upload Debug APK Artifact
         id: upload_debug
         uses: actions/upload-artifact@v4
         with:
-          name: VISCANER_V1.0_DEBUG
-          path: release-artifacts/VISCANER_V1.0_DEBUG.apk
+          name: VISCANER_V${{ steps.version.outputs.name }}_DEBUG
+          path: release-artifacts/VISCANER_V${{ steps.version.outputs.name }}_DEBUG.apk
           if-no-files-found: error
 
-      - name: Decode Release Keystore (if signing secrets are configured)
+      - name: Check & Decode Release Keystore (via GitHub Secrets only)
         id: signing
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          REQUIRE_RELEASE: ${{ github.event.inputs.require_release_build }}
         run: |
+          set -euo pipefail
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            chmod 600 "${RUNNER_TEMP}/release.keystore"
+            if [ ! -s "${RUNNER_TEMP}/release.keystore" ]; then
+              echo "::error::Decoded release.keystore is empty. Verify ANDROID_KEYSTORE_BASE64 secret."
+              exit 1
+            fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded cleanly into RUNNER_TEMP."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_RELEASE" = "true" ]; then
+              echo "::error::Release build FAILED: Missing one or more signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+              exit 1
+            fi
+            echo "::notice::Release signing secrets are not yet configured. Skipping signed Release APK & AAB build."
           fi
 
-      - name: Build Signed Release APK & AAB
+      - name: Enforce Strict HTTPS Backend URL for Release Build
+        id: release_api_gate
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          VITE_API_BASE_URL: ${{ steps.ocr_config.outputs.url }}
+          REQUIRE_PRODUCTION_API_URL: 'true'
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.ocr_config.outputs.valid_https }}" != "true" ]; then
+            echo "::error::Build Release APK/AAB GAGAL: VITE_API_BASE_URL wajib diisi dengan alamat backend HTTPS publik (bukan kosong / HTTP / localhost)."
+            exit 1
+          fi
+          bun run build
+          bunx cap sync android
+
+      - name: Build Signed Release APK & Play Store AAB
         id: gradle_release
         if: steps.signing.outputs.signed == 'true'
         working-directory: android
         env:
+          REQUIRE_RELEASE_SIGNING: 'true'
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
 
-      - name: Verify & Collect Release APK & AAB artifacts
+      - name: Verify Signed Release APK, AAB, Signatures & Permissions
+        id: verify_release
         if: steps.signing.outputs.signed == 'true'
         run: |
           set -euo pipefail
+          VER_NAME="${ANDROID_VERSION_NAME}"
           REL_APK_DIR="android/app/build/outputs/apk/release"
           REL_AAB_DIR="android/app/build/outputs/bundle/release"
+          MAPPING_FILE="android/app/build/outputs/mapping/release/mapping.txt"
 
           SOURCE_REL_APK=$(find "$REL_APK_DIR" -maxdepth 1 -name '*.apk' -type f | head -n 1 || true)
           SOURCE_REL_AAB=$(find "$REL_AAB_DIR" -maxdepth 1 -name '*.aab' -type f | head -n 1 || true)
@@ -295,53 +379,103 @@ jobs:
             exit 1
           fi
 
+          # 1. Verify Release APK archive, assets, manifest, permissions, and cryptographic signature
           unzip -t "$SOURCE_REL_APK" > /dev/null
           if unzip -l "$SOURCE_REL_APK" | grep -qi "assets/aistudio"; then
             echo "::error::Temporary AI Studio assets were found inside Release APK!"
             exit 1
           fi
+
           AAPT2="${ANDROID_HOME}/build-tools/36.0.0/aapt2"
+          APKSIGNER="${ANDROID_HOME}/build-tools/36.0.0/apksigner"
+
           if [ -x "$AAPT2" ]; then
             REL_BADGING=$("$AAPT2" dump badging "$SOURCE_REL_APK")
+            echo "$REL_BADGING" | head -n 10
             REL_DECLARED_PERMS=$(echo "$REL_BADGING" | grep -E "^uses-permission:" || true)
             echo "Declared Release APK permissions:"
             echo "$REL_DECLARED_PERMS"
             echo "$REL_BADGING" | grep -q "package: name='com.viciramadhan.viscaner'"
+            echo "$REL_BADGING" | grep -q "versionCode='${ANDROID_VERSION_CODE}'"
+            echo "$REL_BADGING" | grep -q "versionName='${ANDROID_VERSION_NAME}'"
             echo "$REL_BADGING" | grep -q "targetSdkVersion:'36'"
-            if echo "$REL_DECLARED_PERMS" | grep -q "android.permission.READ_MEDIA_IMAGES"; then
-              echo "::error::READ_MEDIA_IMAGES permission must not be declared in Release APK!"
+            if echo "$REL_BADGING" | grep -q "application-debuggable"; then
+              echo "::error::Release APK must NOT be debuggable!"
               exit 1
             fi
-            if echo "$REL_DECLARED_PERMS" | grep -q "android.permission.READ_EXTERNAL_STORAGE"; then
-              echo "::error::READ_EXTERNAL_STORAGE permission must not be declared in Release APK!"
-              exit 1
-            fi
+            for FORBIDDEN in "android.permission.READ_MEDIA_IMAGES" "android.permission.READ_EXTERNAL_STORAGE" "android.permission.WRITE_EXTERNAL_STORAGE"; do
+              if echo "$REL_DECLARED_PERMS" | grep -q "$FORBIDDEN"; then
+                echo "::error::${FORBIDDEN} must not be declared in Release APK!"
+                exit 1
+              fi
+            done
           fi
-          cp "$SOURCE_REL_APK" release-artifacts/VISCANER_V1.0_RELEASE.apk
-          cp "$SOURCE_REL_AAB" release-artifacts/VISCANER_V1.0.aab
-          rm -f "${RUNNER_TEMP}/release.keystore"
+
+          echo "Verifying Release APK signature with apksigner:"
+          "$APKSIGNER" verify --verbose --print-certs "$SOURCE_REL_APK"
+
+          # 2. Verify Play Store AAB archive integrity, web assets, and upload signature via jarsigner
+          unzip -t "$SOURCE_REL_AAB" > /dev/null
+          unzip -l "$SOURCE_REL_AAB" | grep -q "base/manifest/AndroidManifest.xml"
+          unzip -l "$SOURCE_REL_AAB" | grep -q "base/assets/public/index.html"
+          if unzip -l "$SOURCE_REL_AAB" | grep -qi "assets/aistudio"; then
+            echo "::error::Temporary AI Studio assets were found inside Release AAB!"
+            exit 1
+          fi
+
+          echo "Verifying Release AAB signature with jarsigner:"
+          jarsigner -verify -verbose -certs "$SOURCE_REL_AAB" | tail -n 25
+
+          cp "$SOURCE_REL_APK" "release-artifacts/VISCANER_V${VER_NAME}_RELEASE.apk"
+          cp "$SOURCE_REL_AAB" "release-artifacts/VISCANER_V${VER_NAME}.aab"
+          if [ -f "$MAPPING_FILE" ]; then
+            cp "$MAPPING_FILE" "release-artifacts/VISCANER_V${VER_NAME}_mapping.txt"
+            echo "has_mapping=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_mapping=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          REL_APK_SIZE=$(du -h "release-artifacts/VISCANER_V${VER_NAME}_RELEASE.apk" | cut -f1)
+          REL_AAB_SIZE=$(du -h "release-artifacts/VISCANER_V${VER_NAME}.aab" | cut -f1)
+          echo "rel_apk_size=${REL_APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "rel_aab_size=${REL_AAB_SIZE}" >> "$GITHUB_OUTPUT"
           ls -lh release-artifacts/
+
+      - name: Cleanup temporary Release Keystore (always)
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release.keystore"
 
       - name: Upload Signed Release APK Artifact
         id: upload_release
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: VISCANER_V1.0_RELEASE
-          path: release-artifacts/VISCANER_V1.0_RELEASE.apk
+          name: VISCANER_V${{ steps.version.outputs.name }}_RELEASE
+          path: release-artifacts/VISCANER_V${{ steps.version.outputs.name }}_RELEASE.apk
           if-no-files-found: error
 
       - name: Upload Play Store AAB Artifact
+        id: upload_aab
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: VISCANER_V1.0_AAB
-          path: release-artifacts/VISCANER_V1.0.aab
+          name: VISCANER_V${{ steps.version.outputs.name }}_AAB
+          path: release-artifacts/VISCANER_V${{ steps.version.outputs.name }}.aab
           if-no-files-found: error
 
-      - name: Generate PASS / FAIL Build Report
+      - name: Upload R8 ProGuard Mapping Artifact (for Play Console crash deobfuscation)
+        id: upload_mapping
+        if: steps.signing.outputs.signed == 'true' && steps.verify_release.outputs.has_mapping == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VISCANER_V${{ steps.version.outputs.name }}_MAPPING
+          path: release-artifacts/VISCANER_V${{ steps.version.outputs.name }}_mapping.txt
+          if-no-files-found: warn
+
+      - name: Generate PASS / FAIL Release Readiness Report
         if: always()
         env:
+          ST_ASSETS: ${{ steps.clean_assets.outcome }}
           ST_SDK: ${{ steps.android_sdk.outcome }}
           ST_INSTALL: ${{ steps.install.outcome }}
           ST_LINT: ${{ steps.lint.outcome }}
@@ -354,8 +488,17 @@ jobs:
           ST_GRADLE_DEBUG: ${{ steps.gradle_debug.outcome }}
           ST_VERIFY_APK: ${{ steps.verify_apk.outcome }}
           ST_UPLOAD_DEBUG: ${{ steps.upload_debug.outcome }}
-          ST_RELEASE: ${{ steps.upload_release.outcome }}
+          ST_SIGNING: ${{ steps.signing.outputs.signed || 'false' }}
+          ST_REL_GATE: ${{ steps.release_api_gate.outcome }}
+          ST_GRADLE_REL: ${{ steps.gradle_release.outcome }}
+          ST_VERIFY_REL: ${{ steps.verify_release.outcome }}
+          ST_UPLOAD_REL: ${{ steps.upload_release.outcome }}
+          ST_UPLOAD_AAB: ${{ steps.upload_aab.outcome }}
           APK_SIZE: ${{ steps.verify_apk.outputs.apk_size || 'N/A' }}
+          REL_APK_SIZE: ${{ steps.verify_release.outputs.rel_apk_size || 'N/A' }}
+          REL_AAB_SIZE: ${{ steps.verify_release.outputs.rel_aab_size || 'N/A' }}
+          VER_NAME: ${{ steps.version.outputs.name || '1.0.0' }}
+          VER_CODE: ${{ steps.version.outputs.code || '1' }}
         run: |
           fmt() {
             case "$1" in
@@ -367,23 +510,32 @@ jobs:
           }
 
           {
-            echo "## VISCANER — Android Build Report"
+            echo "## VISCANER — Android Build & Play Store Release Report"
             echo ""
             echo "| Stage | Status |"
             echo "| :--- | :---: |"
-            echo "| 0. Android SDK 36 Setup | **$(fmt "$ST_SDK")** |"
-            echo "| 1. Dependency Installation (\`bun install --frozen-lockfile\`) | **$(fmt "$ST_INSTALL")** |"
-            echo "| 2. TypeScript Lint (\`bun run lint\`) | **$(fmt "$ST_LINT")** |"
-            echo "| 3. Unit Tests (\`bun run test\`) | **$(fmt "$ST_TEST")** |"
-            echo "| 4. Vite Production Build (\`bun run build\`) | **$(fmt "$ST_BUILD")** |"
-            echo "| 5. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
-            echo "| 6. Android Unit Tests (\`./gradlew testDebugUnitTest\`) | **$(fmt "$ST_GRADLE_UNIT")** |"
-            echo "| 7. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
-            echo "| 8. APK Integrity, SDK 36 & Package ID Check (\`com.viciramadhan.viscaner\`) | **$(fmt "$ST_VERIFY_APK")** |"
-            echo "| 9. Debug APK Artifact Upload (\`VISCANER_V1.0_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
-            echo "| 10. Signed Release APK & AAB (optional) | **$(fmt "$ST_RELEASE")** |"
+            echo "| 0. Clean Assets Guard (zero \`assets/aistudio\` / \`.aistudio\`) | **$(fmt "$ST_ASSETS")** |"
+            echo "| 1. Android SDK 36 Setup | **$(fmt "$ST_SDK")** |"
+            echo "| 2. Dependency Installation (\`bun install --frozen-lockfile\`) | **$(fmt "$ST_INSTALL")** |"
+            echo "| 3. TypeScript Lint (\`bun run lint\`) | **$(fmt "$ST_LINT")** |"
+            echo "| 4. Unit Tests (\`bun run test\`) | **$(fmt "$ST_TEST")** |"
+            echo "| 5. Vite Production Build (\`bun run build\`) | **$(fmt "$ST_BUILD")** |"
+            echo "| 6. Capacitor Android Sync (\`bunx cap sync android\`) | **$(fmt "$ST_SYNC")** |"
+            echo "| 7. Android Unit Tests (\`./gradlew testDebugUnitTest\`) | **$(fmt "$ST_GRADLE_UNIT")** |"
+            echo "| 8. Gradle Debug APK (\`./gradlew assembleDebug\`) | **$(fmt "$ST_GRADLE_DEBUG")** |"
+            echo "| 9. Debug APK Verification (\`aapt2\`, SDK 36, Permissions) | **$(fmt "$ST_VERIFY_APK")** |"
+            echo "| 10. Debug APK Artifact Upload (\`VISCANER_V${VER_NAME}_DEBUG\`) | **$(fmt "$ST_UPLOAD_DEBUG")** |"
+            echo "| 11. Release HTTPS Backend Gate (\`VITE_API_BASE_URL\`) | **$(fmt "$ST_REL_GATE")** |"
+            echo "| 12. Signed Release APK & AAB Build (R8 + Play Signing) | **$(fmt "$ST_GRADLE_REL")** |"
+            echo "| 13. Release Signature & Manifest Verification (\`apksigner\` + \`jarsigner\`) | **$(fmt "$ST_VERIFY_REL")** |"
+            echo "| 14. Signed Release APK Upload (\`VISCANER_V${VER_NAME}_RELEASE\`) | **$(fmt "$ST_UPLOAD_REL")** |"
+            echo "| 15. Play Store AAB Upload (\`VISCANER_V${VER_NAME}_AAB\`) | **$(fmt "$ST_UPLOAD_AAB")** |"
             echo ""
+            echo "- **Application ID**: \`com.viciramadhan.viscaner\`"
+            echo "- **Version**: \`${VER_NAME}\` (\`versionCode=${VER_CODE}\`)"
             echo "- **Debug APK Size**: \`${APK_SIZE}\`"
+            echo "- **Release APK / AAB Size**: \`${REL_APK_SIZE}\` / \`${REL_AAB_SIZE}\`"
+            echo "- **Release Signing Secrets Configured**: \`${ST_SIGNING}\`"
             echo "- **Production AI OCR Backend**: \`${ST_OCR_CONFIG}\` (set GitHub Actions Variable \`VITE_API_BASE_URL\` to your deployed HTTPS backend)"
-            echo "- **Offline OpenCV.js Bundled in APK**: \`${ST_OPENCV}\` (Canvas-CV fallback always active offline)"
+            echo "- **Offline OpenCV.js Bundled**: \`${ST_OPENCV}\` (Canvas-CV fallback always active offline)"
           } >> "$GITHUB_STEP_SUMMARY"

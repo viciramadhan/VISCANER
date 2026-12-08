@@ -1,21 +1,50 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# VISCANER WP-08.3 Production R8 / ProGuard Rules
+# Preserves Capacitor 7 native plugins, CameraX, ML Kit Document Scanner & Text Recognition,
+# Google Play Integrity, ONNX Runtime, and crash deobfuscation metadata.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep line numbers and source attributes for Play Console crash symbolication (mapping.txt)
+-keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
+-renamesourcefileattribute SourceFile
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Capacitor 7 Bridge, Annotations & Plugin Reflection
+-keep class com.getcapacitor.** { *; }
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod public *;
+}
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# VISCANER Application & Native Capacitor Plugins
+-keep class com.viciramadhan.viscaner.MainActivity { *; }
+-keep class com.viciramadhan.viscaner.camerax.** { *; }
+-keep class com.viciramadhan.viscaner.integrity.** { *; }
+-keep class com.viciramadhan.viscaner.ocr.** { *; }
+-keep class com.viciramadhan.viscaner.picker.** { *; }
+-keep class com.viciramadhan.viscaner.restoration.** { *; }
+-keep class com.viciramadhan.viscaner.scanner.** { *; }
+
+# CameraX & AndroidX Camera2 Interop
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+
+# Google ML Kit Document Scanner & Bundled Latin Text Recognition
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.vision.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+
+# Google Play Integrity API
+-keep class com.google.android.play.core.integrity.** { *; }
+-dontwarn com.google.android.play.core.integrity.**
+
+# ONNX Runtime Android JNI Native Bindings
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
+# Kotlin Metadata & Coroutines Reflection Safety
+-keep class kotlin.Metadata { *; }
+-dontwarn kotlinx.coroutines.**
+-dontwarn org.apache.cordova.**

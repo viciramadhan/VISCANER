@@ -8,11 +8,54 @@ import {VitePWA} from 'vite-plugin-pwa';
 export default defineConfig(({ command, mode }) => {
   const isDevBuild = command === 'serve' || mode === 'development';
 
+  const requireProductionApiUrl = process.env.REQUIRE_PRODUCTION_API_URL === 'true';
+
+  if (requireProductionApiUrl) {
+    const rawUrl = (process.env.VITE_API_BASE_URL || '').trim();
+    if (!rawUrl) {
+      throw new Error(
+        '[VISCANER Release Guard] Build release GAGAL: VITE_API_BASE_URL wajib diisi dengan URL backend HTTPS produksi.'
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(
+        `[VISCANER Release Guard] Build release GAGAL: format VITE_API_BASE_URL tidak valid (${rawUrl}).`
+      );
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '10.0.2.2' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host.endsWith('.localhost');
+    if (parsed.protocol !== 'https:' || isLoopback) {
+      throw new Error(
+        `[VISCANER Release Guard] Build release GAGAL: VITE_API_BASE_URL wajib menggunakan HTTPS publik (bukan HTTP/localhost). Nilai diterima: ${rawUrl}`
+      );
+    }
+  }
+
   return {
     define: {
       __VISCANER_DEV__: JSON.stringify(isDevBuild),
     },
     plugins: [
+      {
+        name: 'strip-aistudio-assets-on-build',
+        apply: 'build',
+        closeBundle(): void {
+          const leakedDistAssets = path.resolve(import.meta.dirname, 'dist/assets/aistudio');
+          if (fs.existsSync(leakedDistAssets)) {
+            fs.rmSync(leakedDistAssets, { recursive: true, force: true });
+          }
+        },
+      },
       {
         name: 'strip-dev-diagnostics-in-prod',
         enforce: 'pre',
@@ -69,7 +112,7 @@ export default defineConfig(({ command, mode }) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/vendor/opencv.js'],
+          globIgnores: ['**/vendor/opencv.js', '**/assets/aistudio/**'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {

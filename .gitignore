@@ -7,14 +7,25 @@ coverage/
 .env*
 !.env.example
 
-# Android & Signing Secrets (NEVER commit keystores or passwords)
+# Android & Signing Secrets (NEVER commit keystores, certificates, or passwords)
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.pk8
+*.pepk
+play-service-account*.json
+google-services.json
+android/app/google-services.json
 android/keystore.properties
 android/local.properties
 android/.gradle/
 android/build/
 android/app/build/
+android/app/mapping.txt
+*.apk
+*.aab
 release-artifacts/
 public/vendor/opencv.js
 

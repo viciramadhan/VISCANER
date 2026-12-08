@@ -1034,25 +1034,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       >
         <div className="space-y-3 text-xs leading-relaxed text-[#7A8495]">
           <div className="rounded-2xl bg-[#F7F9FC] p-3.5 border border-[#E8EDF4] space-y-1">
-            <p className="font-semibold text-[#172033]">Penyimpanan Lokal (Local-First)</p>
+            <p className="font-semibold text-[#172033]">
+              {isEn ? 'Local-First Storage & Full User Control' : 'Penyimpanan Lokal & Kendali Penuh'}
+            </p>
             <p>
-              Seluruh hasil pindaian, folder, pengaturan, dan dokumen PDF disimpan langsung di
-              penyimpanan lokal perangkat Anda. VISCANER tidak mengunggah dokumen Anda secara
-              otomatis ke server mana pun.
+              {isEn
+                ? 'Scanned documents, folders, edits, and local ML Kit OCR results are stored directly on your device (IndexedDB). VISCANER never uploads your archive automatically. You can delete individual files, empty Trash, or export/restore JSON backups anytime.'
+                : 'Seluruh hasil pindaian, folder, suntingan, dan hasil OCR lokal ML Kit disimpan langsung di perangkat Anda (IndexedDB). VISCANER tidak mengunggah arsip secara otomatis. Anda dapat menghapus dokumen, mengosongkan Sampah, atau mencadangkan/memulihkan arsip JSON kapan saja.'}
             </p>
           </div>
           <div className="rounded-2xl bg-[#F7F9FC] p-3.5 border border-[#E8EDF4] space-y-1">
-            <p className="font-semibold text-[#172033]">Izin Kamera & Penyimpanan</p>
+            <p className="font-semibold text-[#172033]">
+              {isEn ? 'Camera & System Photo Picker Only' : 'Izin Kamera & Android Photo Picker'}
+            </p>
             <p>
-              Akses kamera hanya digunakan saat Anda memindai dokumen, dan akses galeri/berkas hanya
-              digunakan ketika Anda memilih foto, mengekspor PDF, atau melakukan backup/restore.
+              {isEn
+                ? 'Camera access is used solely when you scan documents or QR codes. Gallery imports use the Android System Photo Picker without requesting broad media or storage permissions.'
+                : 'Izin kamera hanya digunakan saat Anda memindai dokumen atau kode QR. Impor foto menggunakan Android System Photo Picker tanpa meminta izin akses penuh galeri maupun penyimpanan.'}
             </p>
           </div>
           <div className="rounded-2xl bg-[#F7F9FC] p-3.5 border border-[#E8EDF4] space-y-1">
-            <p className="font-semibold text-[#172033]">Pemrosesan AI OCR Opsional</p>
+            <p className="font-semibold text-[#172033]">
+              {isEn ? 'Optional Cloud AI Processing (User-Initiated)' : 'Pemrosesan AI Cloud Opsional (Atas Persetujuan Anda)'}
+            </p>
             <p>
-              Gambar halaman hanya dikirim melalui koneksi terenkripsi HTTPS ke server layanan OCR
-              saat Anda secara eksplisit menjalankan fitur ekstraksi teks atau ringkasan AI.
+              {isEn
+                ? 'Offline ML Kit OCR runs strictly on-device. When you explicitly confirm and run cloud AI features (Gemini OCR, Summary, Cleanup, Translate, or Table Extraction), only the selected page image or text is sent over encrypted HTTPS to the VISCANER backend proxy and forwarded to Google Gemini API for immediate processing without permanent server document storage.'
+                : 'OCR ML Kit berjalan 100% di perangkat tanpa internet. Ketika Anda secara eksplisit menyetujui dan menjalankan fitur AI cloud (Gemini OCR, Ringkasan, Perapian Teks, Terjemahan, atau Ekstraksi Tabel), hanya gambar/teks halaman yang dipilih yang dikirim melalui HTTPS terenkripsi ke server proxy VISCANER dan diteruskan ke Google Gemini API untuk diproses seketika tanpa penyimpanan dokumen permanen di server.'}
+            </p>
+          </div>
+          <div className="rounded-2xl bg-[#F7F9FC] p-3.5 border border-[#E8EDF4] space-y-1">
+            <p className="font-semibold text-[#172033]">
+              {isEn ? 'Security, Anti-Abuse & Quotas' : 'Keamanan, Anti-Penyalahgunaan & Kuota'}
+            </p>
+            <p>
+              {isEn
+                ? 'Cloud AI requests include an anonymous random installation identifier and Google Play Integrity verification token to prevent abuse and enforce fair daily quotas. No advertising SDKs or cross-app tracking are included.'
+                : 'Permintaan AI cloud menyertakan pengenal instalasi acak anonim dan token verifikasi Google Play Integrity untuk mencegah penyalahgunaan serta menjaga batas kuota harian. VISCANER tidak memuat SDK iklan maupun pelacakan lintas aplikasi.'}
             </p>
           </div>
         </div>

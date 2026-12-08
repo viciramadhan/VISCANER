@@ -13,10 +13,11 @@
     "test": "vitest run",
     "cap:sync": "bunx cap sync android",
     "cap:open:android": "bunx cap open android",
-    "android:sync": "bun run build && bunx cap sync android",
+    "clean:aistudio": "rm -rf public/assets/aistudio dist/assets/aistudio android/app/src/main/assets/public/assets/aistudio",
+    "android:sync": "bun run clean:aistudio && bun run build && bunx cap sync android && bun run clean:aistudio",
     "android:apk:debug": "bun run android:sync && cd android && ./gradlew assembleDebug",
-    "android:apk:release": "bun run android:sync && cd android && ./gradlew assembleRelease",
-    "android:aab:release": "bun run android:sync && cd android && ./gradlew bundleRelease"
+    "android:apk:release": "REQUIRE_PRODUCTION_API_URL=true REQUIRE_RELEASE_SIGNING=true bun run android:sync && cd android && REQUIRE_RELEASE_SIGNING=true ./gradlew assembleRelease",
+    "android:aab:release": "REQUIRE_PRODUCTION_API_URL=true REQUIRE_RELEASE_SIGNING=true bun run android:sync && cd android && REQUIRE_RELEASE_SIGNING=true ./gradlew bundleRelease"
   },
   "dependencies": {
     "@capacitor/android": "^7.4.3",

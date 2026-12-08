@@ -3,11 +3,15 @@ import type { NextFunction, Request, Response } from 'express';
 export interface CorsConfigOptions {
   appUrl?: string;
   extraOriginsRaw?: string;
+  isProduction?: boolean;
 }
 
-const DEFAULT_EXACT_ORIGINS = [
+const CAPACITOR_EXACT_ORIGINS = [
   'https://localhost',
   'capacitor://localhost',
+];
+
+const DEV_LOCALHOST_ORIGINS = [
   'http://localhost',
   'http://localhost:3000',
   'http://127.0.0.1:3000',
@@ -45,9 +49,13 @@ function normalizeExactOrigin(raw: string): string | null {
 /**
  * Builds an explicit, exact-match CORS origin allowlist.
  * Intentionally rejects wildcard hostnames (including *.run.app).
+ * Plain HTTP localhost origins are only allowed outside production mode.
  */
 export function buildAllowedOriginSet(options: CorsConfigOptions = {}): Set<string> {
-  const allowed = new Set<string>(DEFAULT_EXACT_ORIGINS);
+  const isProd = options.isProduction ?? process.env.NODE_ENV === 'production';
+  const allowed = new Set<string>(
+    isProd ? CAPACITOR_EXACT_ORIGINS : [...CAPACITOR_EXACT_ORIGINS, ...DEV_LOCALHOST_ORIGINS]
+  );
 
   const rawAppUrl = options.appUrl ?? process.env.APP_URL ?? '';
   if (rawAppUrl && rawAppUrl !== 'MY_APP_URL') {
