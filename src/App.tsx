@@ -632,6 +632,25 @@ export default function App() {
     [showToast, trackPersistence]
   );
 
+  const handleCreateDocument = useCallback(
+    async (newDoc: ScannedDocument) => {
+      try {
+        const saved = await trackPersistence(() => dbService.saveDocument(newDoc));
+        setDocuments((prev) =>
+          [saved, ...prev.filter((d) => d.id !== saved.id)].sort(
+            (a, b) => b.updatedAt - a.updatedAt
+          )
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Gagal menyimpan dokumen baru.',
+          'error'
+        );
+      }
+    },
+    [showToast, trackPersistence]
+  );
+
   const handleDeleteDocument = useCallback(
     (doc: ScannedDocument) => {
       if (doc.isTrashed) {
@@ -915,6 +934,7 @@ export default function App() {
               editingPageId: page.id,
             })
           }
+          onOpenToolWorkspace={(toolId) => handleOpenToolWorkspace(toolId, 'documents')}
           onToast={showToast}
         />
       );
@@ -927,6 +947,7 @@ export default function App() {
           documents={documents}
           onBack={() => setView({ kind: 'tab', tab: view.returnTab ?? 'tools' })}
           onUpdateDocument={handleUpdateDocument}
+          onCreateDocument={handleCreateDocument}
           onToast={showToast}
         />
       );

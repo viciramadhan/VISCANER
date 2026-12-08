@@ -54,6 +54,8 @@ export interface CreateAppOptions {
     summarize?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
     cleanup?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
     restore?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    translate?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    extractTable?: (body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
 }
 
@@ -993,6 +995,252 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
     } catch (err) {
       console.error('[VISCANER /api/ai/restore]', err instanceof Error ? err.message : String(err));
+      if (res.headersSent) return;
+      const mapped = mapGeminiError(err);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // PRO TOOL 01: AI Document Translation (Image or Text -> Structured Translated Document)
+  const ALLOWED_TRANSLATE_LANGUAGES = new Set([
+    'Bahasa Indonesia',
+    'English',
+    'Bahasa Melayu',
+    'العربية (Arabic)',
+    '中文 (Mandarin)',
+    '日本語 (Japanese)',
+    '한국어 (Korean)',
+    'Français (French)',
+    'Deutsch (German)',
+    'Español (Spanish)',
+  ]);
+
+  app.post('/api/translate-document', ...aiProtectionChain, async (req, res) => {
+    try {
+      const { imageBase64, mimeType, text, targetLanguage } = req.body as {
+        imageBase64?: unknown;
+        mimeType?: unknown;
+        text?: unknown;
+        targetLanguage?: unknown;
+      };
+
+      const cleanLang =
+        typeof targetLanguage === 'string' && ALLOWED_TRANSLATE_LANGUAGES.has(targetLanguage.trim())
+          ? targetLanguage.trim()
+          : 'Bahasa Indonesia';
+
+      const hasImage = typeof imageBase64 === 'string' && imageBase64.trim().length > 0;
+      const hasText = typeof text === 'string' && text.trim().length > 0;
+
+      if (!hasImage && !hasText) {
+        return res
+          .status(400)
+          .json({ error: 'Sertakan gambar dokumen atau teks untuk diterjemahkan.' });
+      }
+      if (hasImage && (imageBase64 as string).length > MAX_BASE64_LENGTH) {
+        return res.status(413).json({ error: 'Ukuran gambar terlalu besar untuk diterjemahkan.' });
+      }
+      if (hasText && (text as string).length > MAX_TEXT_LENGTH) {
+        return res.status(413).json({ error: 'Teks terlalu panjang untuk diterjemahkan sekaligus.' });
+      }
+
+      const safeMime =
+        typeof mimeType === 'string' && ALLOWED_MIME_TYPES.has(mimeType.toLowerCase())
+          ? mimeType.toLowerCase() === 'image/jpg'
+            ? 'image/jpeg'
+            : mimeType.toLowerCase()
+          : 'image/jpeg';
+
+      if (options.testAiHandlers?.translate) {
+        const stub = await options.testAiHandlers.translate({
+          imageBase64: hasImage ? imageBase64 : undefined,
+          mimeType: safeMime,
+          text: hasText ? text : undefined,
+          targetLanguage: cleanLang,
+        });
+        if (res.headersSent) return;
+        return res.json(stub);
+      }
+
+      const ai = getGeminiClient();
+      const prompt = [
+        `Terjemahkan dokumen berikut ke dalam bahasa: ${cleanLang}.`,
+        'ATURAN WAJIB:',
+        '1. Pertahankan struktur asli dokumen (judul, subjudul, poin bernomor, tabel Markdown, dan paragraf).',
+        '2. Jaga angka, tanggal, nominal uang, kode nomor surat, dan nama entitas/perusahaan tetap akurat.',
+        '3. Jangan mengarang isi yang tidak ada pada dokumen sumber.',
+        'Kembalikan JSON dengan sourceLanguage, targetLanguage, originalText, dan translatedText.',
+      ].join('\n');
+
+      const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> =
+        [];
+      if (hasImage) {
+        parts.push({ inlineData: { mimeType: safeMime, data: (imageBase64 as string).trim() } });
+      }
+      parts.push({
+        text: hasText ? `${prompt}\n\nTEKS SUMBER:\n${(text as string).trim()}` : prompt,
+      });
+
+      const response = await ai.models.generateContent({
+        model: OCR_MODEL,
+        contents: [{ role: 'user', parts }],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              sourceLanguage: { type: Type.STRING },
+              targetLanguage: { type: Type.STRING },
+              originalText: { type: Type.STRING },
+              translatedText: { type: Type.STRING },
+            },
+            required: ['sourceLanguage', 'targetLanguage', 'originalText', 'translatedText'],
+          },
+        },
+      });
+
+      if (res.headersSent) return;
+      const rawJson = (response.text ?? '').trim();
+      if (!rawJson) {
+        return res.status(502).json({ error: 'Respons terjemahan kosong dari layanan AI.' });
+      }
+      const parsed = parseModelJson<{
+        sourceLanguage?: string;
+        targetLanguage?: string;
+        originalText?: string;
+        translatedText?: string;
+      }>(rawJson);
+
+      return res.json({
+        sourceLanguage: parsed.sourceLanguage?.trim() || 'Terdeteksi Otomatis',
+        targetLanguage: parsed.targetLanguage?.trim() || cleanLang,
+        originalText: parsed.originalText?.trim() || (hasText ? (text as string).trim() : ''),
+        translatedText: parsed.translatedText?.trim() || '',
+      });
+    } catch (err) {
+      console.error(
+        '[VISCANER /api/translate-document]',
+        err instanceof Error ? err.message : String(err)
+      );
+      if (res.headersSent) return;
+      const mapped = mapGeminiError(err);
+      return res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // PRO TOOL 02: AI Table Extraction for Scan-to-Excel (.xlsx / .csv)
+  app.post('/api/extract-table', ...aiProtectionChain, async (req, res) => {
+    try {
+      const { imageBase64, mimeType } = req.body as {
+        imageBase64?: unknown;
+        mimeType?: unknown;
+      };
+
+      if (typeof imageBase64 !== 'string' || !imageBase64.trim()) {
+        return res.status(400).json({ error: 'Data gambar tabel base64 wajib diisi.' });
+      }
+      if (imageBase64.length > MAX_BASE64_LENGTH) {
+        return res.status(413).json({ error: 'Ukuran gambar terlalu besar untuk ekstraksi tabel.' });
+      }
+
+      const safeMime =
+        typeof mimeType === 'string' && ALLOWED_MIME_TYPES.has(mimeType.toLowerCase())
+          ? mimeType.toLowerCase() === 'image/jpg'
+            ? 'image/jpeg'
+            : mimeType.toLowerCase()
+          : 'image/jpeg';
+
+      if (options.testAiHandlers?.extractTable) {
+        const stub = await options.testAiHandlers.extractTable({
+          imageBase64,
+          mimeType: safeMime,
+        });
+        if (res.headersSent) return;
+        return res.json(stub);
+      }
+
+      const ai = getGeminiClient();
+      const response = await ai.models.generateContent({
+        model: OCR_MODEL,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: safeMime, data: imageBase64.trim() } },
+              {
+                text: [
+                  'Ekstrak seluruh data tabel, struk belanja, faktur, daftar hadir, atau rekap angka dari gambar ini menjadi format tabel spreadsheet terstruktur.',
+                  'ATURAN WAJIB:',
+                  '1. Buat judul sheet singkat (maks 28 karakter) pada sheetName.',
+                  '2. Tentukan nama kolom yang akurat pada headers (minimal 2 kolom).',
+                  '3. Isi rows sebagai array 2 dimensi dengan jumlah kolom konsisten mengikuti headers; gunakan string kosong "" jika sel kosong.',
+                  '4. Pertahankan angka, kode barang, tanggal, dan nominal persis seperti tertulis di gambar (jangan mengarang baris baru).',
+                  '5. Jika dokumen berbentuk daftar item/key-value tanpa garis tabel, susun rapi menjadi kolom ["Item / Keterangan", "Nilai / Jumlah"].',
+                ].join('\n'),
+              },
+            ],
+          },
+        ],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              sheetName: { type: Type.STRING },
+              headers: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              rows: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              notes: { type: Type.STRING },
+            },
+            required: ['sheetName', 'headers', 'rows', 'notes'],
+          },
+        },
+      });
+
+      if (res.headersSent) return;
+      const rawJson = (response.text ?? '').trim();
+      if (!rawJson) {
+        return res.status(502).json({ error: 'Respons ekstraksi tabel kosong dari layanan AI.' });
+      }
+      const parsed = parseModelJson<{
+        sheetName?: string;
+        headers?: unknown;
+        rows?: unknown;
+        notes?: string;
+      }>(rawJson);
+
+      const headers = Array.isArray(parsed.headers)
+        ? parsed.headers.map((h) => String(h ?? '').trim()).filter(Boolean)
+        : ['Kolom 1', 'Kolom 2'];
+      const colCount = Math.max(1, headers.length);
+      const rows = Array.isArray(parsed.rows)
+        ? parsed.rows
+            .filter((r): r is unknown[] => Array.isArray(r))
+            .slice(0, 500)
+            .map((r) => Array.from({ length: colCount }, (_, idx) => String(r[idx] ?? '').trim()))
+        : [];
+
+      return res.json({
+        sheetName: parsed.sheetName?.trim().slice(0, 31) || 'Tabel VISCANER',
+        headers: headers.length > 0 ? headers : ['Kolom 1', 'Kolom 2'],
+        rows,
+        notes: parsed.notes?.trim().slice(0, 300) || '',
+      });
+    } catch (err) {
+      console.error(
+        '[VISCANER /api/extract-table]',
+        err instanceof Error ? err.message : String(err)
+      );
       if (res.headersSent) return;
       const mapped = mapGeminiError(err);
       return res.status(mapped.status).json({ error: mapped.message });

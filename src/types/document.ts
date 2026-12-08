@@ -378,7 +378,16 @@ export type ToolWorkspaceId =
   | 'ocr-to-text'
   | 'ocr-to-word'
   | 'compress-image'
-  | 'sign-document';
+  | 'sign-document'
+  | 'id-card-scan'
+  | 'book-split'
+  | 'passport-photo'
+  | 'scan-to-excel'
+  | 'ai-translate'
+  | 'pdf-to-image'
+  | 'watermark-tool'
+  | 'smart-eraser'
+  | 'qr-scanner';
 
 export type AppView =
   | { kind: 'tab'; tab: NavTab }

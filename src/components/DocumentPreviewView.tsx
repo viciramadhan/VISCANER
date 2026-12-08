@@ -9,23 +9,27 @@ import {
   Copy,
   CopyPlus,
   Download,
+  Eraser,
   Eye,
   FileDown,
   FileText,
   FileType2,
   Image as ImageIcon,
   Images,
+  Languages,
   Layers,
   Loader2,
   MoreHorizontal,
   Pencil,
   Plus,
+  Printer,
   RefreshCw,
   RotateCw,
   ScanText,
   Search,
   Share2,
   Sparkles,
+  Stamp,
   Star,
   Tag,
   Trash2,
@@ -71,6 +75,7 @@ import {
   type PdfPageSize,
   type PdfQualityPreset,
   type ScannedDocument,
+  type ToolWorkspaceId,
 } from '../types/document';
 import { formatBytes, formatDocumentDate } from '../utils/formatters';
 import { LongImageModal } from './LongImageModal';
@@ -88,6 +93,7 @@ interface DocumentPreviewViewProps {
   onAddPageUpload: (files: FileList) => void;
   onAddPageDataUrls?: (dataUrls: string[]) => void;
   onReeditPage: (page: DocumentPage) => void;
+  onOpenToolWorkspace?: (toolId: ToolWorkspaceId) => void;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -104,6 +110,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   onAddPageUpload,
   onAddPageDataUrls,
   onReeditPage,
+  onOpenToolWorkspace,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<PreviewTab>(
@@ -1499,7 +1506,66 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             )}
           </div>
 
+          {onOpenToolWorkspace && doc.pages.length > 0 && (
+            <div className="pt-2 border-t border-[#E8EDF4] space-y-2">
+              <p className="text-xs font-semibold text-[#7A8495]">Alat Pro Cepat</p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenToolWorkspace('ai-translate');
+                  }}
+                  className="btn-press rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:border-[#287FF5] p-2.5 flex flex-col items-center gap-1.5 text-center"
+                >
+                  <Languages className="w-4 h-4 text-[#287FF5]" />
+                  <span className="text-[11px] font-semibold text-[#172033]">Terjemahkan</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenToolWorkspace('watermark-tool');
+                  }}
+                  className="btn-press rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:border-[#287FF5] p-2.5 flex flex-col items-center gap-1.5 text-center"
+                >
+                  <Stamp className="w-4 h-4 text-[#287FF5]" />
+                  <span className="text-[11px] font-semibold text-[#172033]">Watermark</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreSheetOpen(false);
+                    onOpenToolWorkspace('smart-eraser');
+                  }}
+                  className="btn-press rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:border-[#287FF5] p-2.5 flex flex-col items-center gap-1.5 text-center"
+                >
+                  <Eraser className="w-4 h-4 text-[#287FF5]" />
+                  <span className="text-[11px] font-semibold text-[#172033]">Hapus Cerdas</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="pt-2 border-t border-[#E8EDF4] flex flex-wrap gap-2">
+            <SecondaryButton
+              size="sm"
+              onClick={() => {
+                setMoreSheetOpen(false);
+                if (doc.pages.length === 0) {
+                  onToast('Dokumen tidak memiliki halaman gambar untuk dicetak.', 'info');
+                  return;
+                }
+                if (typeof window !== 'undefined' && typeof window.print === 'function') {
+                  window.print();
+                } else {
+                  onToast('Gunakan tombol Bagikan PDF untuk mencetak dari perangkat ini.', 'info');
+                }
+              }}
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Cetak
+            </SecondaryButton>
             <SecondaryButton
               size="sm"
               onClick={() => {
@@ -1869,6 +1935,32 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                 </p>
               </div>
             </button>
+            {/* 5. Direct Print (Cetak) */}
+            <button
+              type="button"
+              disabled={doc.pages.length === 0 || shareBusyAction !== null}
+              onClick={() => {
+                setShareSheetOpen(false);
+                if (typeof window !== 'undefined' && typeof window.print === 'function') {
+                  window.print();
+                } else {
+                  onToast('Fitur cetak langsung tidak tersedia; silakan ekspor PDF untuk mencetak.', 'info');
+                }
+              }}
+              className="btn-press w-full rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] hover:border-[#287FF5] p-3 flex items-center gap-3 text-left disabled:opacity-45"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#EAF8F1] text-[#25855A] flex items-center justify-center shrink-0">
+                <Printer className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#172033]">
+                  Cetak Langsung (Print)
+                </p>
+                <p className="text-[11px] text-[#7A8495] truncate">
+                  Kirim {doc.pages.length} halaman dokumen ke printer atau Simpan sebagai PDF sistem
+                </p>
+              </div>
+            </button>
           </div>
         </div>
       </BottomSheet>
@@ -1881,6 +1973,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         onClose={() => setLongImageOpen(false)}
         onToast={onToast}
       />
+
+      {/* Print-Only Clean Document Sheet */}
+      {doc.pages.length > 0 && (
+        <div className="viscaner-print-sheet hidden" aria-hidden="true">
+          {doc.pages.map((p, idx) => (
+            <div key={p.id} className="viscaner-print-page">
+              <img
+                src={p.processedImage}
+                alt={`${doc.name} halaman ${idx + 1}`}
+                className="viscaner-print-img"
+              />
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

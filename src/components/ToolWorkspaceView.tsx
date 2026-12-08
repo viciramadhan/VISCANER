@@ -4,22 +4,29 @@ import {
   ArrowLeft,
   ArrowUp,
   ArrowUpDown,
+  BookOpen,
   Check,
   CheckCircle2,
   Combine,
   Copy,
+  CreditCard,
   Download,
+  Eraser,
   FileDown,
   FileOutput,
+  FileSpreadsheet,
   FileText,
   FileType2,
   GripVertical,
   Image as ImageIcon,
+  Images,
+  Languages,
   Layers,
   Loader2,
   Minimize2,
   PenTool,
   Plus,
+  QrCode,
   RotateCw,
   Save,
   ScanText,
@@ -27,8 +34,10 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Stamp,
   Trash2,
   Upload,
+  UserSquare2,
 } from 'lucide-react';
 import {
   createThumbnailDataUrl,
@@ -72,6 +81,7 @@ import type {
   ToolWorkspaceId,
 } from '../types/document';
 import { formatBytes } from '../utils/formatters';
+import { isProToolWorkspace, ProToolWorkspaces } from './ProToolWorkspaces';
 import { SignaturePadModal } from './SignaturePadModal';
 import { PrimaryButton, SecondaryButton } from './ui/DesignPrimitives';
 
@@ -166,6 +176,71 @@ export const TOOL_WORKSPACE_META: Record<ToolWorkspaceId, ToolMeta> = {
     modeBadge: 'Offline Lokal',
     icon: <PenTool className="w-5 h-5" />,
   },
+  'id-card-scan': {
+    id: 'id-card-scan',
+    title: 'Kartu ID (KTP / SIM)',
+    description: 'Gabungkan sisi depan & belakang kartu identitas ke lembar A4 siap cetak dengan rasio resmi.',
+    modeBadge: 'Offline Lokal',
+    icon: <CreditCard className="w-5 h-5" />,
+  },
+  'book-split': {
+    id: 'book-split',
+    title: 'Mode Buku (Belah 2 Halaman)',
+    description: 'Pisahkan foto 2 halaman buku terbuka menjadi halaman kiri & kanan terpisah secara otomatis.',
+    modeBadge: 'Offline Lokal',
+    icon: <BookOpen className="w-5 h-5" />,
+  },
+  'passport-photo': {
+    id: 'passport-photo',
+    title: 'Studio Pas Foto',
+    description: 'Buat pas foto 2x3, 3x4, 4x6, atau Paspor, ganti latar merah/biru/putih, dan susun lembar cetak 4R.',
+    modeBadge: 'Offline Lokal',
+    icon: <UserSquare2 className="w-5 h-5" />,
+  },
+  'scan-to-excel': {
+    id: 'scan-to-excel',
+    title: 'Scan ke Excel (.xlsx)',
+    description: 'Ekstrak tabel, nota, dan laporan keuangan menjadi spreadsheet Excel (.xlsx) & CSV yang bisa diedit.',
+    modeBadge: 'AI Table + XLSX',
+    isOnlineAi: true,
+    icon: <FileSpreadsheet className="w-5 h-5" />,
+  },
+  'ai-translate': {
+    id: 'ai-translate',
+    title: 'Terjemahkan Dokumen AI',
+    description: 'Terjemahkan foto atau dokumen scan ke 10 bahasa dengan mempertahankan struktur & angka penting.',
+    modeBadge: 'AI Translate',
+    isOnlineAi: true,
+    icon: <Languages className="w-5 h-5" />,
+  },
+  'pdf-to-image': {
+    id: 'pdf-to-image',
+    title: 'Dokumen ke JPG & Gambar Panjang',
+    description: 'Konversi setiap halaman dokumen menjadi JPG tajam atau gabungkan menjadi gambar panjang vertikal.',
+    modeBadge: 'Offline Lokal',
+    icon: <Images className="w-5 h-5" />,
+  },
+  'watermark-tool': {
+    id: 'watermark-tool',
+    title: 'Watermark & Stempel Waktu',
+    description: 'Tambahkan teks watermark pengaman (RAHASIA, SALINAN) atau stempel tanggal & waktu otomatis.',
+    modeBadge: 'Offline Lokal',
+    icon: <Stamp className="w-5 h-5" />,
+  },
+  'smart-eraser': {
+    id: 'smart-eraser',
+    title: 'Hapus Cerdas (Smart Eraser)',
+    description: 'Hapus coretan, noda, jari, atau catatan sensitif dengan kuas pintar yang menyatu dengan warna kertas.',
+    modeBadge: 'Offline Lokal',
+    icon: <Eraser className="w-5 h-5" />,
+  },
+  'qr-scanner': {
+    id: 'qr-scanner',
+    title: 'Scan Kode QR',
+    description: 'Pindai QR Code langsung dari kamera atau foto galeri secara offline dengan validasi tautan aman.',
+    modeBadge: 'Offline Lokal',
+    icon: <QrCode className="w-5 h-5" />,
+  },
 };
 
 interface ToolWorkspaceViewProps {
@@ -173,6 +248,7 @@ interface ToolWorkspaceViewProps {
   documents: ScannedDocument[];
   onBack: () => void;
   onUpdateDocument: (doc: ScannedDocument) => Promise<void>;
+  onCreateDocument?: (doc: ScannedDocument) => Promise<void>;
   onToast: (message: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -235,6 +311,7 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
   documents,
   onBack,
   onUpdateDocument,
+  onCreateDocument,
   onToast,
 }) => {
   const meta = TOOL_WORKSPACE_META[toolId];
@@ -1583,6 +1660,17 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
       {/* Main Dedicated Workspace Body */}
       <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5 pb-16">
         {renderProgressBanner()}
+
+        {/* PRO TOOLS WORKSPACES (ID Card, Book Split, Passport, Excel, Translate, PDF->JPG, Watermark, Eraser, QR) */}
+        {isProToolWorkspace(toolId) && (
+          <ProToolWorkspaces
+            toolId={toolId}
+            imageDocs={imageDocs}
+            onUpdateDocument={onUpdateDocument}
+            onCreateDocument={onCreateDocument}
+            onToast={onToast}
+          />
+        )}
 
         {/* ================================================================ */}
         {/* TOOL 1: MERGE PDF */}

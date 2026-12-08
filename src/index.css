@@ -209,3 +209,47 @@ html.camerax-preview-active #root {
   background-color: transparent !important;
 }
 
+/* Direct Print (Cetak) — print only clean document pages without UI chrome */
+@media print {
+  @page {
+    margin: 8mm;
+  }
+
+  body {
+    background: #ffffff !important;
+  }
+
+  header,
+  nav,
+  footer,
+  main,
+  [role="dialog"],
+  .no-print {
+    display: none !important;
+  }
+
+  .viscaner-print-sheet {
+    display: block !important;
+  }
+
+  .viscaner-print-page {
+    page-break-after: always;
+    break-after: page;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 95vh;
+  }
+
+  .viscaner-print-page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .viscaner-print-img {
+    max-width: 100%;
+    max-height: 95vh;
+    object-fit: contain;
+  }
+}

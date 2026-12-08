@@ -265,4 +265,44 @@ export const ocrService = {
     });
     return result.cleanedText;
   },
+
+  async translateDocument(params: {
+    imageDataUrl?: string;
+    text?: string;
+    targetLanguage: string;
+  }): Promise<{
+    sourceLanguage: string;
+    targetLanguage: string;
+    originalText: string;
+    translatedText: string;
+  }> {
+    const payload: Record<string, unknown> = {
+      targetLanguage: params.targetLanguage,
+    };
+    if (params.imageDataUrl) {
+      const { base64, mimeType } = await prepareImageForOcr(params.imageDataUrl);
+      payload.imageBase64 = base64;
+      payload.mimeType = mimeType;
+    }
+    if (params.text?.trim()) {
+      payload.text = params.text.trim();
+    }
+    if (!payload.imageBase64 && !payload.text) {
+      throw new Error('Pilih gambar dokumen atau masukkan teks untuk diterjemahkan.');
+    }
+    return fetchJsonWithRetry('/api/translate-document', payload);
+  },
+
+  async extractTableForExcel(imageDataUrl: string): Promise<{
+    sheetName: string;
+    headers: string[];
+    rows: string[][];
+    notes: string;
+  }> {
+    const { base64, mimeType } = await prepareImageForOcr(imageDataUrl);
+    return fetchJsonWithRetry('/api/extract-table', {
+      imageBase64: base64,
+      mimeType,
+    });
+  },
 };
