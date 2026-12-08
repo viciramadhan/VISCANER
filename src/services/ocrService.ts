@@ -1,12 +1,47 @@
-import type { DocumentAiSummary, PageOcrResult } from '../types/document';
+import type {
+  DocumentAiSummary,
+  OcrEnginePreference,
+  PageOcrResult,
+} from '../types/document';
 import { resolveApiUrl } from './apiConfig';
 import { buildApiSecurityHeaders } from './integrityBridge';
+import {
+  cancelMlKitOcr,
+  checkMlKitOcrAvailability,
+  isMlKitOcrPluginPresent,
+  MlKitOcrCancelledError,
+  recognizeTextWithMlKit,
+  type MlKitOcrBridgeDependencies,
+} from './mlKitOcrBridge';
 
 const REQUEST_TIMEOUT_MS = 35_000;
 const OCR_MAX_SIDE_PX = 2200;
 const OCR_TARGET_QUALITY = 0.9;
 const OCR_REENCODE_THRESHOLD_CHARS = 4_500_000; // ~3.3 MB binary
 const SUPPORTED_OCR_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+
+export interface HybridOcrOptions {
+  engine?: OcrEnginePreference;
+  allowGeminiFallback?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (stage: string) => void;
+  mlKitDeps?: MlKitOcrBridgeDependencies;
+}
+
+export class OcrCancelledError extends Error {
+  constructor(message = 'Proses OCR dibatalkan oleh pengguna.') {
+    super(message);
+    this.name = 'OcrCancelledError';
+  }
+}
+
+export function isOcrCancelledError(err: unknown): boolean {
+  return (
+    err instanceof OcrCancelledError ||
+    err instanceof MlKitOcrCancelledError ||
+    (err instanceof Error && (err.name === 'OcrCancelledError' || err.name === 'MlKitOcrCancelledError'))
+  );
+}
 
 class NonRetryableApiError extends Error {
   constructor(message: string) {
@@ -92,12 +127,20 @@ function isNetworkFailureError(err: unknown): boolean {
   );
 }
 
+function isDeviceOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
 async function fetchJsonWithRetry<T>(
   path: string,
   body: Record<string, unknown>,
-  retries = 1
+  retries = 1,
+  externalSignal?: AbortSignal
 ): Promise<T> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+  if (externalSignal?.aborted) {
+    throw new OcrCancelledError();
+  }
+  if (!isDeviceOnline()) {
     throw new Error(
       'Perangkat sedang offline. Fitur pemindaian, filter, dan PDF tetap aktif; sambungkan internet untuk menggunakan AI OCR.'
     );
@@ -107,8 +150,13 @@ async function fetchJsonWithRetry<T>(
   const serializedBody = JSON.stringify(body);
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new OcrCancelledError();
+    }
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
       const securityHeaders = await buildApiSecurityHeaders('POST', path, serializedBody);
@@ -158,10 +206,13 @@ async function fetchJsonWithRetry<T>(
 
       return payload as T;
     } catch (err) {
+      if (externalSignal?.aborted) {
+        throw new OcrCancelledError();
+      }
       if (err instanceof NonRetryableApiError) {
         throw err;
       }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (!isDeviceOnline()) {
         throw new Error(
           'Koneksi internet terputus saat memproses AI OCR. Dokumen dan hasil pindaian Anda tetap aman tersimpan di perangkat.'
         );
@@ -185,53 +236,287 @@ async function fetchJsonWithRetry<T>(
       }
     } finally {
       globalThis.clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
   throw lastError ?? new Error('Layanan AI OCR sedang tidak dapat dihubungi.');
 }
 
-export const ocrService = {
-  async extractTextFromPage(
-    imageDataUrl: string,
-    pageNumber = 1
-  ): Promise<PageOcrResult> {
-    const { base64, mimeType } = await prepareImageForOcr(imageDataUrl);
-    const result = await fetchJsonWithRetry<Omit<PageOcrResult, 'processedAt'>>('/api/ocr', {
+async function runGeminiOcrPage(
+  imageDataUrl: string,
+  pageNumber = 1,
+  signal?: AbortSignal
+): Promise<PageOcrResult> {
+  const { base64, mimeType } = await prepareImageForOcr(imageDataUrl);
+  const result = await fetchJsonWithRetry<Omit<PageOcrResult, 'processedAt'>>(
+    '/api/ocr',
+    {
       imageBase64: base64,
       mimeType,
       pageNumber,
+    },
+    1,
+    signal
+  );
+
+  const rawText = typeof result.rawText === 'string' ? result.rawText : result.extractedText ?? '';
+  const structuredText =
+    typeof result.structuredText === 'string' && result.structuredText.trim()
+      ? result.structuredText
+      : rawText;
+  const hasReadableText = Boolean(rawText.trim() || structuredText.trim());
+
+  return {
+    ...result,
+    rawText,
+    structuredText,
+    extractedText: structuredText || rawText,
+    structuredContent: result.structuredContent ?? {
+      headings: [],
+      keyFields: [],
+      tables: [],
+      smartFields: {},
+    },
+    documentType: result.documentType || 'Other',
+    ocrStatus: !hasReadableText
+      ? 'Partially Readable'
+      : result.ocrStatus ?? 'Completed',
+    confidenceNote:
+      result.confidenceNote ||
+      (hasReadableText
+        ? 'Ekstraksi OCR selesai berdasarkan gambar pindaian.'
+        : 'Tidak ada teks yang terbaca jelas pada halaman ini.'),
+    detectedLanguage: result.detectedLanguage || 'Indonesia / Inggris',
+    engineUsed: 'gemini-ai',
+    isOfflineResult: false,
+    processedAt: Date.now(),
+  };
+}
+
+/**
+ * Resolves the effective OCR engine order for a given runtime state & user preference.
+ */
+export function resolveHybridOcrStrategy(params: {
+  preference: OcrEnginePreference;
+  mlKitAvailable: boolean;
+  isOnline: boolean;
+}): {
+  primary: 'mlkit-local' | 'gemini-ai' | 'unavailable';
+  fallback: 'gemini-ai' | null;
+  reason: string;
+} {
+  const { preference, mlKitAvailable, isOnline } = params;
+
+  if (preference === 'local-mlkit') {
+    if (mlKitAvailable) {
+      return {
+        primary: 'mlkit-local',
+        fallback: null,
+        reason: 'Mode ML Kit Lokal (Offline) dipilih pengguna.',
+      };
+    }
+    return {
+      primary: 'unavailable',
+      fallback: null,
+      reason: 'ML Kit Lokal hanya tersedia di aplikasi Android VISCANER.',
+    };
+  }
+
+  if (preference === 'gemini-ai') {
+    if (isOnline) {
+      return {
+        primary: 'gemini-ai',
+        fallback: null,
+        reason: 'Mode Gemini AI OCR dipilih secara eksplisit oleh pengguna.',
+      };
+    }
+    return {
+      primary: 'unavailable',
+      fallback: null,
+      reason: 'Perangkat sedang offline. Sambungkan internet untuk Gemini AI OCR atau gunakan ML Kit Lokal.',
+    };
+  }
+
+  // Auto Hybrid Strategy (WP-03 Section D):
+  // - Offline -> ML Kit local directly (never calls network)
+  // - Online on Android -> ML Kit local primary; Gemini fallback only if ML Kit fails
+  // - Online on Web/PWA -> Gemini AI OCR
+  if (!isOnline) {
+    if (mlKitAvailable) {
+      return {
+        primary: 'mlkit-local',
+        fallback: null,
+        reason: 'Perangkat offline — menjalankan ML Kit OCR lokal langsung di perangkat.',
+      };
+    }
+    return {
+      primary: 'unavailable',
+      fallback: null,
+      reason:
+        'Perangkat sedang offline. Fitur pemindaian, filter, dan PDF tetap aktif; sambungkan internet untuk menggunakan AI OCR.',
+    };
+  }
+
+  if (mlKitAvailable) {
+    return {
+      primary: 'mlkit-local',
+      fallback: 'gemini-ai',
+      reason: 'ML Kit lokal aktif sebagai OCR utama; Gemini AI siap sebagai fallback bila diperlukan.',
+    };
+  }
+
+  return {
+    primary: 'gemini-ai',
+    fallback: null,
+    reason: 'Menjalankan Gemini AI OCR (platform web / tanpa plugin ML Kit lokal).',
+  };
+}
+
+export const ocrService = {
+  isLocalMlKitAvailable(deps?: MlKitOcrBridgeDependencies): boolean {
+    return isMlKitOcrPluginPresent(deps);
+  },
+
+  async checkLocalMlKitAvailability(deps?: MlKitOcrBridgeDependencies) {
+    return checkMlKitOcrAvailability(deps);
+  },
+
+  async cancelActiveLocalOcr(requestId?: string, deps?: MlKitOcrBridgeDependencies) {
+    return cancelMlKitOcr(requestId, deps);
+  },
+
+  async extractTextFromPage(
+    imageDataUrl: string,
+    pageNumber = 1,
+    options?: HybridOcrOptions
+  ): Promise<PageOcrResult> {
+    if (options?.signal?.aborted) {
+      throw new OcrCancelledError();
+    }
+
+    const preference: OcrEnginePreference = options?.engine ?? 'auto';
+    const mlKitAvailable = isMlKitOcrPluginPresent(options?.mlKitDeps);
+    const online = isDeviceOnline();
+    const strategy = resolveHybridOcrStrategy({
+      preference,
+      mlKitAvailable,
+      isOnline: online,
     });
 
-    const rawText = typeof result.rawText === 'string' ? result.rawText : result.extractedText ?? '';
-    const structuredText =
-      typeof result.structuredText === 'string' && result.structuredText.trim()
-        ? result.structuredText
-        : rawText;
-    const hasReadableText = Boolean(rawText.trim() || structuredText.trim());
+    if (strategy.primary === 'unavailable') {
+      throw new Error(strategy.reason);
+    }
 
-    return {
-      ...result,
-      rawText,
-      structuredText,
-      extractedText: structuredText || rawText,
-      structuredContent: result.structuredContent ?? {
-        headings: [],
-        keyFields: [],
-        tables: [],
-        smartFields: {},
-      },
-      documentType: result.documentType || 'Other',
-      ocrStatus: !hasReadableText
-        ? 'Partially Readable'
-        : result.ocrStatus ?? 'Completed',
-      confidenceNote:
-        result.confidenceNote ||
-        (hasReadableText
-          ? 'Ekstraksi OCR selesai berdasarkan gambar pindaian.'
-          : 'Tidak ada teks yang terbaca jelas pada halaman ini.'),
-      detectedLanguage: result.detectedLanguage || 'Indonesia / Inggris',
-      processedAt: Date.now(),
-    };
+    if (strategy.primary === 'mlkit-local') {
+      options?.onProgress?.(`Membaca teks halaman ${pageNumber} dengan ML Kit Lokal (Offline)...`);
+      try {
+        return await recognizeTextWithMlKit(
+          imageDataUrl,
+          { pageNumber, signal: options?.signal },
+          options?.mlKitDeps
+        );
+      } catch (mlErr) {
+        if (isOcrCancelledError(mlErr)) {
+          throw new OcrCancelledError();
+        }
+        const canFallback =
+          strategy.fallback === 'gemini-ai' &&
+          options?.allowGeminiFallback !== false &&
+          isDeviceOnline();
+
+        if (!canFallback) {
+          throw mlErr instanceof Error
+            ? mlErr
+            : new Error('Gagal memproses OCR lokal dengan ML Kit.');
+        }
+
+        options?.onProgress?.(
+          `ML Kit lokal gagal pada halaman ${pageNumber}; beralih ke fallback Gemini AI...`
+        );
+        const fallbackResult = await runGeminiOcrPage(imageDataUrl, pageNumber, options?.signal);
+        return {
+          ...fallbackResult,
+          confidenceNote: `${fallbackResult.confidenceNote} (Fallback Gemini AI setelah ML Kit lokal gagal.)`,
+        };
+      }
+    }
+
+    options?.onProgress?.(`Membaca teks halaman ${pageNumber} dengan Gemini AI OCR...`);
+    return runGeminiOcrPage(imageDataUrl, pageNumber, options?.signal);
+  },
+
+  /**
+   * Runs Hybrid OCR across multiple document pages sequentially with progress reporting
+   * and clean mid-flight cancellation without mutating any source images.
+   */
+  async extractTextFromPages(
+    imageDataUrls: string[],
+    options?: HybridOcrOptions & {
+      onPageProgress?: (pageIndex: number, totalPages: number, stage: string) => void;
+    }
+  ): Promise<PageOcrResult[]> {
+    const results: PageOcrResult[] = [];
+    for (let i = 0; i < imageDataUrls.length; i++) {
+      if (options?.signal?.aborted) {
+        throw new OcrCancelledError();
+      }
+      const pageNum = i + 1;
+      const pageRes = await this.extractTextFromPage(imageDataUrls[i], pageNum, {
+        ...options,
+        onProgress: (stage) => {
+          options?.onProgress?.(stage);
+          options?.onPageProgress?.(i, imageDataUrls.length, stage);
+        },
+      });
+      results.push(pageRes);
+    }
+    return results;
+  },
+
+  /**
+   * Optional user-triggered Gemini enhancement on top of an already-saved ML Kit local OCR result.
+   * Guarantees that if Gemini fails or the device goes offline, the local ML Kit result is preserved intact.
+   */
+  async enhanceLocalOcrWithGemini(
+    localResult: PageOcrResult,
+    signal?: AbortSignal
+  ): Promise<{ result: PageOcrResult; enhanced: boolean; fallbackReason?: string }> {
+    const baseText = (localResult.structuredText || localResult.rawText || '').trim();
+    if (!baseText) {
+      return {
+        result: localResult,
+        enhanced: false,
+        fallbackReason: 'Tidak ada teks OCR lokal untuk ditingkatkan.',
+      };
+    }
+    try {
+      const cleaned = await this.cleanupOcrText(baseText, signal);
+      if (!cleaned.trim()) {
+        return { result: localResult, enhanced: false };
+      }
+      return {
+        enhanced: true,
+        result: {
+          ...localResult,
+          structuredText: cleaned,
+          extractedText: cleaned,
+          engineUsed: 'mlkit+gemini',
+          isOfflineResult: false,
+          confidenceNote: `${localResult.confidenceNote} Ditingkatkan dengan Gemini AI.`,
+          processedAt: Date.now(),
+        },
+      };
+    } catch (err) {
+      if (isOcrCancelledError(err)) throw err;
+      return {
+        result: localResult,
+        enhanced: false,
+        fallbackReason:
+          err instanceof Error
+            ? err.message
+            : 'Gemini AI tidak tersedia; hasil OCR lokal tetap dipertahankan.',
+      };
+    }
   },
 
   async summarizeDocument(
@@ -256,13 +541,18 @@ export const ocrService = {
     };
   },
 
-  async cleanupOcrText(text: string): Promise<string> {
+  async cleanupOcrText(text: string, signal?: AbortSignal): Promise<string> {
     if (!text.trim()) {
       throw new Error('Tidak ada teks untuk dirapikan.');
     }
-    const result = await fetchJsonWithRetry<{ cleanedText: string }>('/api/ai/cleanup', {
-      text,
-    });
+    const result = await fetchJsonWithRetry<{ cleanedText: string }>(
+      '/api/ai/cleanup',
+      {
+        text,
+      },
+      1,
+      signal
+    );
     return result.cleanedText;
   },
 

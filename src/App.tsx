@@ -403,6 +403,33 @@ export default function App() {
       }
 
       const now = Date.now();
+      const orderedPages = pages.map((p, idx) => ({ ...p, order: idx }));
+      const combinedStructured = orderedPages
+        .map((pg, idx) => {
+          const text = pg.ocr?.structuredText?.trim() || pg.ocr?.extractedText?.trim();
+          if (!text) return '';
+          return orderedPages.length > 1 ? `--- Halaman ${idx + 1} ---\n${text}` : text;
+        })
+        .filter(Boolean)
+        .join('\n\n');
+      const combinedRaw = orderedPages
+        .map((pg, idx) => {
+          const text = pg.ocr?.rawText?.trim();
+          if (!text) return '';
+          return orderedPages.length > 1 ? `--- Halaman ${idx + 1} ---\n${text}` : text;
+        })
+        .filter(Boolean)
+        .join('\n\n');
+      const anyPageOcr = orderedPages.some((p) => Boolean(p.ocr));
+      const initialOcrStatus = !anyPageOcr
+        ? 'Not Run'
+        : combinedStructured || combinedRaw
+          ? orderedPages.some((p) => p.ocr?.ocrStatus === 'Partially Readable')
+            ? 'Partially Readable'
+            : 'Completed'
+          : 'Partially Readable';
+      const firstDocType = orderedPages.find((p) => p.ocr?.documentType)?.ocr?.documentType;
+
       const newDoc: ScannedDocument = {
         id: generateId('doc'),
         name: docName.trim() || generateDefaultDocName(profile.fileNamePrefix),
@@ -414,11 +441,13 @@ export default function App() {
         createdAt: now,
         updatedAt: now,
         lastOpenedAt: now,
-        pageCount: pages.length,
+        pageCount: orderedPages.length,
         fileSizeBytes: 0,
-        pages: pages.map((p, idx) => ({ ...p, order: idx })),
-        ocrStatus: 'Not Run',
-        ocrText: '',
+        pages: orderedPages,
+        ocrStatus: initialOcrStatus,
+        ocrText: combinedStructured,
+        rawOcrText: combinedRaw || undefined,
+        documentType: firstDocType,
         pdfMetadata: {
           pageSize: profile.defaultPdfSize,
           orientation: 'auto',
@@ -471,7 +500,7 @@ export default function App() {
                 ...editedPage,
                 id: p.id,
                 order: p.order,
-                ocr: p.ocr,
+                ocr: editedPage.ocr ?? p.ocr,
                 createdAt: p.createdAt,
               }
             : p

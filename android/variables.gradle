@@ -20,4 +20,5 @@ ext {
     onnxRuntimeVersion = '1.20.0'
     playIntegrityVersion = '1.4.0'
     mlKitDocumentScannerVersion = '16.0.0'
+    mlKitTextRecognitionVersion = '16.0.1'
 }

@@ -51,7 +51,7 @@ import {
   type JpgQualityPreset,
 } from '../services/longImageService';
 import { exportTextAsDocx } from '../services/docxService';
-import { ocrService } from '../services/ocrService';
+import { isOcrCancelledError, ocrService } from '../services/ocrService';
 import {
   exportPageAsImage,
   exportPagesAsPdf,
@@ -70,6 +70,7 @@ import {
   type DocumentFolder,
   type DocumentPage,
   type LocalUserProfile,
+  type OcrEnginePreference,
   type PdfMarginMode,
   type PdfOrientation,
   type PdfPageSize,
@@ -130,19 +131,24 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [rotatingPageId, setRotatingPageId] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
 
-  // OCR & AI state
+  // OCR & AI state (WP-03 Hybrid ML Kit Local + Gemini AI)
   const [ocrViewMode, setOcrViewMode] = useState<'structured' | 'raw'>('structured');
+  const [ocrEnginePref, setOcrEnginePref] = useState<OcrEnginePreference>('auto');
   const [ocrEditDraft, setOcrEditDraft] = useState(doc.ocrText);
   const [ocrSavePending, setOcrSavePending] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrProgressLabel, setOcrProgressLabel] = useState('');
+  const [ocrProgressPct, setOcrProgressPct] = useState(0);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrEmptyNotice, setOcrEmptyNotice] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [ocrSearchQuery, setOcrSearchQuery] = useState('');
   const [copiedText, setCopiedText] = useState(false);
+  const [geminiConsentOpen, setGeminiConsentOpen] = useState(false);
+  const localMlKitReady = ocrService.isLocalMlKitAvailable();
 
+  const ocrAbortRef = useRef<AbortController | null>(null);
   const ocrDebounceRef = useRef<number | null>(null);
   const pendingOcrDraftRef = useRef<string | null>(null);
   const latestDocRef = useRef(doc);
@@ -185,6 +191,11 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (ocrAbortRef.current) {
+        ocrAbortRef.current.abort();
+        ocrAbortRef.current = null;
+        void ocrService.cancelActiveLocalOcr();
+      }
     };
   }, []);
 
@@ -347,14 +358,25 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     onToast('Halaman dihapus.', 'success');
   };
 
-  const handleRunOcr = async (scope: 'current' | 'all') => {
+  const handleCancelOcr = () => {
+    ocrAbortRef.current?.abort();
+    void ocrService.cancelActiveLocalOcr();
+  };
+
+  const handleRunOcr = async (scope: 'current' | 'all', engineOverride?: OcrEnginePreference) => {
     if (!doc.pages.length) {
-      onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan AI OCR.', 'info');
+      onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan OCR.', 'info');
       return;
     }
+    ocrAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrAbortRef.current = controller;
+
+    const chosenEngine = engineOverride ?? ocrEnginePref;
     setOcrError(null);
     setOcrEmptyNotice(false);
     setOcrLoading(true);
+    setOcrProgressPct(5);
     setActiveTab('text');
 
     try {
@@ -363,18 +385,33 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       let detectedType = doc.documentType;
       let anyPartial = false;
       let anyCompleted = false;
+      let lastEngineUsed: string | undefined;
 
       for (let step = 0; step < indices.length; step++) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || controller.signal.aborted) {
+          throw new Error('__OCR_CANCELLED__');
+        }
         const idx = indices[step];
         const pg = updatedPages[idx];
+        setOcrProgressPct(Math.round(((step + 0.25) / indices.length) * 90));
         setOcrProgressLabel(`Membaca teks halaman ${idx + 1} dari ${doc.pages.length}...`);
-        const ocrResult = await ocrService.extractTextFromPage(pg.processedImage, idx + 1);
-        if (!mountedRef.current) return;
+        const ocrResult = await ocrService.extractTextFromPage(pg.processedImage, idx + 1, {
+          engine: chosenEngine,
+          signal: controller.signal,
+          onProgress: (stage) => {
+            if (mountedRef.current) setOcrProgressLabel(stage);
+          },
+        });
+        if (!mountedRef.current || controller.signal.aborted) {
+          throw new Error('__OCR_CANCELLED__');
+        }
+        // Preserve originalImage and processedImage completely untouched
         updatedPages[idx] = { ...pg, ocr: ocrResult, updatedAt: Date.now() };
+        lastEngineUsed = ocrResult.engineUsed;
         if (idx === 0 || !detectedType) detectedType = ocrResult.documentType;
         if (ocrResult.ocrStatus === 'Partially Readable') anyPartial = true;
         if (ocrResult.ocrStatus === 'Completed') anyCompleted = true;
+        setOcrProgressPct(Math.round(((step + 1) / indices.length) * 95));
       }
 
       if (!mountedRef.current) return;
@@ -419,26 +456,44 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       });
 
       if (!mountedRef.current) return;
+      setOcrProgressPct(100);
       if (!combinedStructured && !combinedRaw) {
         setOcrEmptyNotice(true);
         onToast('Tidak ada teks terbaca pada halaman ini.', 'info');
       } else {
         setOcrEmptyNotice(false);
-        onToast('Ekstraksi AI OCR selesai dan tersimpan.', 'success');
+        const engineTag =
+          lastEngineUsed === 'mlkit-local'
+            ? 'ML Kit Lokal (Offline)'
+            : lastEngineUsed === 'gemini-ai'
+              ? 'Gemini AI'
+              : 'OCR Hybrid';
+        onToast(`Ekstraksi ${engineTag} selesai dan tersimpan.`, 'success');
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (!mountedRef.current) return;
+      if (
+        isOcrCancelledError(err) ||
+        (err instanceof Error && err.message === '__OCR_CANCELLED__') ||
+        controller.signal.aborted
+      ) {
+        onToast('Proses OCR dibatalkan.', 'info');
+      } else {
         const message =
           err instanceof Error
             ? err.message
-            : 'Layanan AI OCR sedang tidak dapat dihubungi. Dokumen Anda tetap aman tersimpan.';
+            : 'Layanan OCR sedang tidak dapat diproses. Dokumen Anda tetap aman tersimpan.';
         setOcrError(message);
         onToast(message, 'error');
       }
     } finally {
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+      }
       if (mountedRef.current) {
         setOcrLoading(false);
         setOcrProgressLabel('');
+        setOcrProgressPct(0);
       }
     }
   };
@@ -1022,18 +1077,59 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                   <h2 className="font-display text-base font-bold text-[#172033]">
                     Teks Hasil AI OCR
                   </h2>
-                  <p className="text-xs text-[#7A8495]">
-                    Status: <strong className="text-[#172033]">{doc.ocrStatus}</strong>
+                  <p className="text-xs text-[#7A8495] flex flex-wrap items-center gap-1.5">
+                    <span>
+                      Status: <strong className="text-[#172033]">{doc.ocrStatus}</strong>
+                    </span>
                     {doc.documentType && (
                       <>
-                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span aria-hidden="true">·</span>
                         <span>{doc.documentType}</span>
                       </>
+                    )}
+                    {currentPage?.ocr?.engineUsed && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`inline-flex items-center rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
+                            currentPage.ocr.engineUsed === 'mlkit-local'
+                              ? 'bg-[#EAF8F1] text-[#25855A]'
+                              : 'bg-[#EAF3FF] text-[#287FF5]'
+                          }`}
+                        >
+                          {currentPage.ocr.engineUsed === 'mlkit-local'
+                            ? 'ML Kit Lokal (Offline)'
+                            : currentPage.ocr.engineUsed === 'mlkit+gemini'
+                              ? 'ML Kit + Gemini AI'
+                              : 'Gemini AI'}
+                        </span>
+                      </>
+                    )}
+                    {currentPage?.ocr?.confidence && (
+                      <span className="inline-flex items-center rounded-lg bg-[#F2F5FA] px-2 py-0.5 text-[10px] font-mono text-[#172033]">
+                        Mutu: {currentPage.ocr.confidence}
+                        {typeof currentPage.ocr.confidenceScore === 'number'
+                          ? ` (${Math.round(currentPage.ocr.confidenceScore * 100)}%)`
+                          : ''}
+                      </span>
                     )}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {localMlKitReady && (
+                    <select
+                      aria-label="Pilih mesin OCR"
+                      value={ocrEnginePref}
+                      disabled={ocrLoading}
+                      onChange={(e) => setOcrEnginePref(e.target.value as OcrEnginePreference)}
+                      className="rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[36px]"
+                    >
+                      <option value="auto">Otomatis (ML Kit + AI)</option>
+                      <option value="local-mlkit">ML Kit Lokal (Offline)</option>
+                      <option value="gemini-ai">Gemini AI (Online)</option>
+                    </select>
+                  )}
                   <PrimaryButton
                     size="sm"
                     loading={ocrLoading}
@@ -1041,8 +1137,22 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     onClick={() => void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
                   >
                     <ScanText className="w-3.5 h-3.5" />
-                    {doc.ocrText ? 'Scan Ulang OCR' : 'Jalankan AI OCR'}
+                    {doc.ocrText
+                      ? 'Scan Ulang OCR'
+                      : localMlKitReady && ocrEnginePref !== 'gemini-ai'
+                        ? 'Jalankan OCR Lokal'
+                        : 'Jalankan OCR'}
                   </PrimaryButton>
+                  {localMlKitReady && doc.ocrText && currentPage?.ocr?.engineUsed === 'mlkit-local' && (
+                    <SecondaryButton
+                      size="sm"
+                      disabled={ocrLoading}
+                      onClick={() => setGeminiConsentOpen(true)}
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Analisis AI Gemini
+                    </SecondaryButton>
+                  )}
                   {doc.ocrText && (
                     <SecondaryButton
                       size="sm"
@@ -1056,10 +1166,57 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                 </div>
               </div>
 
+              {geminiConsentOpen && !ocrLoading && (
+                <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+                  <p className="font-semibold text-[#172033]">
+                    Konfirmasi Kirim ke Gemini AI (Online)
+                  </p>
+                  <p className="text-[#4B5565] leading-relaxed">
+                    Gambar dokumen akan dikirim ke layanan AI Gemini melalui koneksi internet untuk
+                    analisis struktur &amp; teks lanjutan. Jika Gemini gagal atau offline, hasil OCR
+                    lokal ML Kit Anda tetap tersimpan utuh.
+                  </p>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <PrimaryButton
+                      size="sm"
+                      onClick={() => {
+                        setGeminiConsentOpen(false);
+                        void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current', 'gemini-ai');
+                      }}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Setuju &amp; Analisis Gemini
+                    </PrimaryButton>
+                    <SecondaryButton size="sm" onClick={() => setGeminiConsentOpen(false)}>
+                      Batal
+                    </SecondaryButton>
+                  </div>
+                </div>
+              )}
+
               {ocrLoading && (
-                <div className="rounded-2xl bg-[#EAF3FF] px-4 py-3 flex items-center gap-3 text-xs text-[#287FF5] font-medium">
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                  <span>{ocrProgressLabel || 'Memproses gambar dengan Gemini AI OCR...'}</span>
+                <div className="rounded-2xl bg-[#EAF3FF] px-4 py-3 space-y-2 text-xs text-[#287FF5] font-medium">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span className="truncate">
+                        {ocrProgressLabel || 'Memproses OCR dokumen...'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCancelOcr}
+                      className="btn-press shrink-0 rounded-lg bg-white/90 hover:bg-white border border-[#287FF5]/25 px-2.5 py-1 text-[11px] font-semibold text-[#EB6464]"
+                    >
+                      Batalkan
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#287FF5]/15 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#287FF5] transition-all duration-300"
+                      style={{ width: `${Math.max(8, ocrProgressPct)}%` }}
+                    />
+                  </div>
                 </div>
               )}
 

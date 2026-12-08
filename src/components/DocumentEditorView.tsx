@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   Columns2,
+  Copy,
   Crop,
   FlipHorizontal2,
   Loader2,
@@ -14,6 +15,7 @@ import {
   RotateCcw,
   RotateCw,
   Scan,
+  ScanText,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -33,6 +35,7 @@ import {
   type HybridProgressUpdate,
 } from '../services/hybridScanOrchestrator';
 import { renderProcessedDocument } from '../services/imageProcessor';
+import { isOcrCancelledError, ocrService } from '../services/ocrService';
 import { detectDocumentCorners, validateQuadCorners } from '../services/visionService';
 import {
   createDefaultPageSettings,
@@ -44,7 +47,9 @@ import {
   type FilterMode,
   type HybridScanResult,
   type ImageQualityReport,
+  type OcrEnginePreference,
   type PageEditSettings,
+  type PageOcrResult,
   type PlacedSignature,
   type SmartEnhancePreset,
 } from '../types/document';
@@ -63,7 +68,7 @@ interface DocumentEditorViewProps {
 }
 
 type CornerKey = keyof CornerPoints;
-type EditorToolTab = 'crop' | 'rotate' | 'filters' | 'adjust' | 'enhance' | 'sign';
+type EditorToolTab = 'crop' | 'rotate' | 'filters' | 'adjust' | 'enhance' | 'sign' | 'ocr';
 
 function cloneSettings(s: PageEditSettings): PageEditSettings {
   return {
@@ -159,10 +164,29 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const cropStageRef = useRef<HTMLDivElement | null>(null);
   const detectedOnceRef = useRef<Set<string>>(new Set());
 
+  // WP-03 Hybrid OCR inside Editor (non-destructive; never mutates originalImage or processedImage)
+  const [pageOcrResults, setPageOcrResults] = useState<Record<string, PageOcrResult>>({});
+  const [editorOcrEngine, setEditorOcrEngine] = useState<OcrEnginePreference>('auto');
+  const [editorOcrLoading, setEditorOcrLoading] = useState(false);
+  const [editorOcrStage, setEditorOcrStage] = useState('');
+  const editorOcrAbortRef = useRef<AbortController | null>(null);
+  const localMlKitAvailable = ocrService.isLocalMlKitAvailable();
+
+  useEffect(() => {
+    return () => {
+      if (editorOcrAbortRef.current) {
+        editorOcrAbortRef.current.abort();
+        editorOcrAbortRef.current = null;
+        void ocrService.cancelActiveLocalOcr();
+      }
+    };
+  }, []);
+
   const currentDraft = draftPages[activeIndex];
   const currentSettings = settingsList[activeIndex];
   const currentQuality = currentDraft ? qualityReports[currentDraft.id] : undefined;
   const currentHybrid = currentDraft ? hybridResults[currentDraft.id] : undefined;
+  const currentPageOcr = currentDraft ? pageOcrResults[currentDraft.id] : undefined;
   const quadValidation = currentSettings
     ? validateQuadCorners(currentSettings.corners)
     : { valid: true };
@@ -704,6 +728,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           height: finalRender.height,
           settings: cfg,
           qualityReport: qualityReports[draft.id],
+          ocr: pageOcrResults[draft.id],
           createdAt: now,
           updatedAt: now,
         });
@@ -1554,11 +1579,164 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 </div>
               );
             })()}
+            {editorTab === 'ocr' && currentDraft && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-[#172033]">
+                    OCR Halaman {activeIndex + 1}
+                  </p>
+                  <span
+                    className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
+                      localMlKitAvailable
+                        ? 'bg-[#EAF8F1] text-[#25855A]'
+                        : 'bg-[#EAF3FF] text-[#287FF5]'
+                    }`}
+                  >
+                    {localMlKitAvailable ? 'ML Kit Offline Siap' : 'Gemini AI'}
+                  </span>
+                </div>
+
+                {localMlKitAvailable && (
+                  <select
+                    aria-label="Pilih mesin OCR di Editor"
+                    value={editorOcrEngine}
+                    disabled={editorOcrLoading}
+                    onChange={(e) => setEditorOcrEngine(e.target.value as OcrEnginePreference)}
+                    className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#172033] min-h-[38px]"
+                  >
+                    <option value="auto">Otomatis (ML Kit Lokal + Fallback AI)</option>
+                    <option value="local-mlkit">ML Kit Lokal (100% Offline)</option>
+                    <option value="gemini-ai">Gemini AI (Online)</option>
+                  </select>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={editorOcrLoading}
+                    onClick={async () => {
+                      editorOcrAbortRef.current?.abort();
+                      const controller = new AbortController();
+                      editorOcrAbortRef.current = controller;
+                      setEditorOcrLoading(true);
+                      setEditorOcrStage('Memulai pembacaan teks...');
+                      try {
+                        const targetSrc = previewUrl || currentDraft.originalImage;
+                        const result = await ocrService.extractTextFromPage(
+                          targetSrc,
+                          activeIndex + 1,
+                          {
+                            engine: editorOcrEngine,
+                            signal: controller.signal,
+                            onProgress: (stage) => setEditorOcrStage(stage),
+                          }
+                        );
+                        if (controller.signal.aborted) {
+                          return;
+                        }
+                        setPageOcrResults((prev) => ({ ...prev, [currentDraft.id]: result }));
+                        onToast(
+                          result.engineUsed === 'mlkit-local'
+                            ? 'Teks halaman berhasil dibaca dengan ML Kit Lokal (Offline).'
+                            : 'Teks halaman berhasil dibaca dengan OCR.',
+                          'success'
+                        );
+                      } catch (err) {
+                        if (isOcrCancelledError(err) || controller.signal.aborted) {
+                          onToast('Proses OCR dibatalkan.', 'info');
+                        } else {
+                          onToast(
+                            err instanceof Error ? err.message : 'Gagal menjalankan OCR.',
+                            'error'
+                          );
+                        }
+                      } finally {
+                        if (editorOcrAbortRef.current === controller) {
+                          editorOcrAbortRef.current = null;
+                        }
+                        setEditorOcrLoading(false);
+                        setEditorOcrStage('');
+                      }
+                    }}
+                    className="btn-press flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] text-white px-3 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-50"
+                  >
+                    {editorOcrLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <ScanText className="w-4 h-4" />
+                    )}
+                    {currentPageOcr ? 'Baca Ulang Teks' : 'Baca Teks (OCR)'}
+                  </button>
+                  {editorOcrLoading && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        editorOcrAbortRef.current?.abort();
+                        void ocrService.cancelActiveLocalOcr();
+                      }}
+                      className="btn-press rounded-xl border border-[#EB6464]/30 bg-[#FDEFEF] px-3 py-2.5 text-xs font-semibold text-[#EB6464] min-h-[42px]"
+                    >
+                      Batal
+                    </button>
+                  )}
+                </div>
+
+                {editorOcrLoading && editorOcrStage && (
+                  <p className="text-[11px] text-[#287FF5] font-medium">{editorOcrStage}</p>
+                )}
+
+                {currentPageOcr && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#7A8495]">
+                      <span>
+                        {currentPageOcr.engineUsed === 'mlkit-local'
+                          ? 'ML Kit Lokal'
+                          : 'Gemini AI'}{' '}
+                        · Mutu: {currentPageOcr.confidence || 'Medium'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const txt = currentPageOcr.structuredText || currentPageOcr.rawText;
+                          if (!txt) return;
+                          await navigator.clipboard.writeText(txt);
+                          onToast('Teks OCR disalin ke clipboard.', 'success');
+                        }}
+                        className="inline-flex items-center gap-1 font-semibold text-[#287FF5]"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Salin
+                      </button>
+                    </div>
+                    <textarea
+                      rows={5}
+                      value={currentPageOcr.structuredText}
+                      onChange={(e) => {
+                        const nextText = e.target.value;
+                        setPageOcrResults((prev) => ({
+                          ...prev,
+                          [currentDraft.id]: {
+                            ...currentPageOcr,
+                            structuredText: nextText,
+                            extractedText: nextText,
+                          },
+                        }));
+                      }}
+                      placeholder="Hasil teks OCR dapat diedit langsung sebelum disimpan..."
+                      className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] p-2.5 text-xs text-[#172033] leading-relaxed"
+                    />
+                    <p className="text-[10px] text-[#7A8495]">
+                      Teks OCR akan ikut tersimpan ke arsip tanpa mengubah gambar asli maupun hasil scan.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* 6-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance / TTD) */}
-          <div className="border-t border-[#E8EDF4] bg-white px-1.5 py-2">
-            <div className="grid grid-cols-6 gap-1">
+          {/* 7-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance / TTD / OCR) */}
+          <div className="border-t border-[#E8EDF4] bg-white px-1 py-2">
+            <div className="grid grid-cols-7 gap-0.5">
               {(
                 [
                   ['crop', 'Crop', Crop],
@@ -1567,6 +1745,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                   ['adjust', 'Adjust', SlidersHorizontal],
                   ['enhance', 'Enhance', Sparkles],
                   ['sign', 'TTD', PenTool],
+                  ['ocr', 'OCR', ScanText],
                 ] as const
               ).map(([id, label, Icon]) => {
                 const isActive = editorTab === id;
@@ -1581,7 +1760,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                         : 'text-[#7A8495] hover:bg-[#F7F9FC] hover:text-[#172033]'
                     }`}
                   >
-                    <Icon className="w-[18px] h-[18px]" />
+                    <Icon className="w-[17px] h-[17px]" />
                     <span className="text-[10px] font-semibold leading-none">{label}</span>
                   </button>
                 );

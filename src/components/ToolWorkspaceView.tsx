@@ -51,7 +51,7 @@ import {
   pickNativeAndroidGalleryImages,
   shareBlobViaNativeSheet,
 } from '../services/nativeBridge';
-import { ocrService } from '../services/ocrService';
+import { isOcrCancelledError, ocrService } from '../services/ocrService';
 import {
   compressPdfBytes,
   extractPdfPages,
@@ -72,6 +72,7 @@ import {
 } from '../services/pdfService';
 import { renderSignaturesOntoCanvas } from '../services/signatureService';
 import type {
+  OcrEnginePreference,
   PdfMarginMode,
   PdfOrientation,
   PdfPageSize,
@@ -149,16 +150,16 @@ export const TOOL_WORKSPACE_META: Record<ToolWorkspaceId, ToolMeta> = {
   'ocr-to-text': {
     id: 'ocr-to-text',
     title: 'OCR to Text',
-    description: 'Ekstrak teks dan tabel dari gambar dokumen menggunakan AI OCR, lalu edit atau simpan .TXT.',
-    modeBadge: 'AI OCR',
+    description: 'Ekstrak teks dan tabel secara offline (ML Kit Lokal) atau AI Gemini, lalu edit atau simpan .TXT.',
+    modeBadge: 'ML Kit + AI',
     isOnlineAi: true,
     icon: <ScanText className="w-5 h-5" />,
   },
   'ocr-to-word': {
     id: 'ocr-to-word',
     title: 'OCR to Word (.docx)',
-    description: 'Ubah hasil pindaian dokumen menjadi file Microsoft Word (.docx) asli yang siap diedit.',
-    modeBadge: 'AI OCR + OOXML',
+    description: 'Ubah pindaian dokumen via ML Kit Lokal / AI OCR menjadi file Microsoft Word (.docx) yang siap diedit.',
+    modeBadge: 'ML Kit + DOCX',
     isOnlineAi: true,
     icon: <FileType2 className="w-5 h-5" />,
   },
@@ -404,7 +405,7 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
     byteLength: number;
   } | null>(null);
 
-  // --- OCR to Text & OCR to Word state ---
+  // --- OCR to Text & OCR to Word state (WP-03 Hybrid ML Kit + Gemini) ---
   const [ocrSourceImage, setOcrSourceImage] = useState<{
     name: string;
     dataUrl: string;
@@ -413,6 +414,10 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
   const [ocrTitle, setOcrTitle] = useState('Dokumen OCR VISCANER');
   const [ocrText, setOcrText] = useState('');
   const [ocrCopied, setOcrCopied] = useState(false);
+  const [ocrEnginePref, setOcrEnginePref] = useState<OcrEnginePreference>('auto');
+  const [ocrLastEngineLabel, setOcrLastEngineLabel] = useState<string>('');
+  const ocrWorkspaceAbortRef = useRef<AbortController | null>(null);
+  const localMlKitAvailable = ocrService.isLocalMlKitAvailable();
   const [docxResult, setDocxResult] = useState<{
     blob: Blob;
     fileName: string;
@@ -1068,36 +1073,88 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
     }
   };
 
+  const handleCancelOcrExtraction = () => {
+    ocrWorkspaceAbortRef.current?.abort();
+    void ocrService.cancelActiveLocalOcr();
+  };
+
+  useEffect(() => {
+    return () => {
+      if (ocrWorkspaceAbortRef.current) {
+        ocrWorkspaceAbortRef.current.abort();
+        ocrWorkspaceAbortRef.current = null;
+        void ocrService.cancelActiveLocalOcr();
+      }
+    };
+  }, []);
+
   const handleRunOcrExtraction = async () => {
     if (busy || !ocrSourceImage) return;
+    ocrWorkspaceAbortRef.current?.abort();
+    const controller = new AbortController();
+    ocrWorkspaceAbortRef.current = controller;
+
     setBusy(true);
     setDocxResult(null);
-    setProgressPct(15);
+    setProgressPct(10);
     const images = ocrSourceImage.pageImages?.length
       ? ocrSourceImage.pageImages
       : [ocrSourceImage.dataUrl];
     try {
       const chunks: string[] = [];
+      let lastEngine = '';
       for (let i = 0; i < images.length; i++) {
-        setStatusMessage(`Membaca teks halaman ${i + 1} dari ${images.length} dengan AI OCR...`);
+        if (controller.signal.aborted) {
+          throw new Error('__OCR_CANCELLED__');
+        }
+        setStatusMessage(`Membaca teks halaman ${i + 1} dari ${images.length}...`);
         setProgressPct(Math.round(15 + ((i + 0.5) / images.length) * 75));
-        const res = await ocrService.extractTextFromPage(images[i], i + 1);
+        const res = await ocrService.extractTextFromPage(images[i], i + 1, {
+          engine: ocrEnginePref,
+          signal: controller.signal,
+          onProgress: (stage) => {
+            if (!controller.signal.aborted) setStatusMessage(stage);
+          },
+        });
+        if (controller.signal.aborted) {
+          throw new Error('__OCR_CANCELLED__');
+        }
+        if (res.engineUsed === 'mlkit-local') lastEngine = 'ML Kit Lokal (Offline)';
+        else if (res.engineUsed === 'gemini-ai') lastEngine = 'Gemini AI';
         const pageText = (res.structuredText || res.extractedText || res.rawText || '').trim();
         if (pageText) {
           chunks.push(images.length > 1 ? `## Halaman ${i + 1}\n\n${pageText}` : pageText);
         }
       }
+      if (controller.signal.aborted) {
+        throw new Error('__OCR_CANCELLED__');
+      }
       const combined = chunks.join('\n\n').trim();
       setOcrText(combined);
+      setOcrLastEngineLabel(lastEngine);
       setProgressPct(100);
       if (combined) {
-        onToast('Ekstraksi teks AI OCR berhasil.', 'success');
+        onToast(
+          lastEngine ? `Ekstraksi teks berhasil (${lastEngine}).` : 'Ekstraksi teks OCR berhasil.',
+          'success'
+        );
       } else {
         onToast('Tidak ada teks terbaca pada gambar. Coba gambar yang lebih jelas.', 'info');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Gagal menjalankan AI OCR.', 'error');
+      if (
+        isOcrCancelledError(err) ||
+        (err instanceof Error && err.message === '__OCR_CANCELLED__') ||
+        controller.signal.aborted
+      ) {
+        onToast('Proses OCR dibatalkan.', 'info');
+      } else {
+        onToast(err instanceof Error ? err.message : 'Gagal menjalankan OCR.', 'error');
+      }
     } finally {
+      if (ocrWorkspaceAbortRef.current === controller) {
+        ocrWorkspaceAbortRef.current = null;
+      }
       setBusy(false);
       setStatusMessage('');
     }
@@ -2564,23 +2621,52 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
                       alt={ocrSourceImage.name}
                       className="w-14 h-16 rounded-xl object-cover bg-white border border-[#E8EDF4] shrink-0"
                     />
-                    <div className="min-w-0">
+                    <div className="min-w-0 space-y-1">
                       <p className="text-xs font-bold text-[#172033] truncate">
                         {ocrSourceImage.name}
                       </p>
                       <p className="text-[11px] text-[#7A8495]">
-                        Siap dibaca dengan Gemini AI OCR
+                        {localMlKitAvailable
+                          ? 'Siap dibaca dengan ML Kit Lokal (Offline) atau Gemini AI'
+                          : 'Siap dibaca dengan Hybrid OCR (Gemini AI)'}
+                        {ocrLastEngineLabel ? ` · Terakhir: ${ocrLastEngineLabel}` : ''}
                       </p>
                     </div>
                   </div>
-                  <PrimaryButton
-                    size="sm"
-                    loading={busy}
-                    onClick={() => void handleRunOcrExtraction()}
-                  >
-                    <ScanText className="w-4 h-4" />
-                    Jalankan AI OCR
-                  </PrimaryButton>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {localMlKitAvailable && (
+                      <select
+                        aria-label="Pilih mesin OCR"
+                        value={ocrEnginePref}
+                        disabled={busy}
+                        onChange={(e) => setOcrEnginePref(e.target.value as OcrEnginePreference)}
+                        className="rounded-xl border border-[#E8EDF4] bg-white px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
+                      >
+                        <option value="auto">Otomatis (Lokal + AI)</option>
+                        <option value="local-mlkit">ML Kit Lokal (Offline)</option>
+                        <option value="gemini-ai">Gemini AI</option>
+                      </select>
+                    )}
+                    <PrimaryButton
+                      size="sm"
+                      loading={busy}
+                      onClick={() => void handleRunOcrExtraction()}
+                    >
+                      <ScanText className="w-4 h-4" />
+                      {localMlKitAvailable && ocrEnginePref !== 'gemini-ai'
+                        ? 'Jalankan OCR Lokal'
+                        : 'Jalankan OCR'}
+                    </PrimaryButton>
+                    {busy && (
+                      <button
+                        type="button"
+                        onClick={handleCancelOcrExtraction}
+                        className="btn-press rounded-xl border border-[#EB6464]/30 bg-[#FDEFEF] px-3 py-2 text-xs font-semibold text-[#EB6464] min-h-[38px]"
+                      >
+                        Batalkan
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </section>

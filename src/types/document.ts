@@ -236,6 +236,30 @@ export type OcrStatus =
   | 'Partially Readable'
   | 'Failed';
 
+export type OcrEnginePreference = 'auto' | 'local-mlkit' | 'gemini-ai';
+
+export type OcrEngineUsed = 'mlkit-local' | 'gemini-ai' | 'mlkit+gemini';
+
+export interface OcrBoundingBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface OcrTextLine {
+  text: string;
+  boundingBox: OcrBoundingBox;
+  confidence?: number;
+  language?: string;
+}
+
+export interface OcrTextBlock {
+  text: string;
+  boundingBox: OcrBoundingBox;
+  lines: OcrTextLine[];
+}
+
 export interface PageOcrResult {
   rawText: string;
   structuredText: string;
@@ -244,8 +268,12 @@ export interface PageOcrResult {
   documentType: string;
   ocrStatus: 'Completed' | 'Partially Readable' | 'Failed';
   confidence?: 'High' | 'Medium' | 'Low';
+  confidenceScore?: number; // Optional 0..1 score from ML Kit local engine
   confidenceNote: string;
   detectedLanguage: string;
+  engineUsed?: OcrEngineUsed;
+  isOfflineResult?: boolean;
+  blocks?: OcrTextBlock[];
   processedAt: number;
 }
 
