@@ -159,6 +159,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [copiedText, setCopiedText] = useState(false);
   const [copiedFieldKey, setCopiedFieldKey] = useState<string | null>(null);
   const [geminiConsentOpen, setGeminiConsentOpen] = useState(false);
+  const [pendingGeminiOcrScope, setPendingGeminiOcrScope] = useState<'current' | 'all'>('all');
   const [cleanupConsentOpen, setCleanupConsentOpen] = useState(false);
   const [summaryConsentOpen, setSummaryConsentOpen] = useState(false);
   const localMlKitReady = ocrService.isLocalMlKitAvailable();
@@ -395,6 +396,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     void ocrService.cancelActiveLocalOcr();
   };
 
+  const requestRunOcr = (scope: 'current' | 'all', engineOverride?: OcrEnginePreference) => {
+    if (!doc.pages.length) {
+      onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan OCR.', 'info');
+      return;
+    }
+    const chosenEngine = engineOverride ?? ocrEnginePref;
+    if (chosenEngine === 'gemini-ai' || !localMlKitReady) {
+      setPendingGeminiOcrScope(scope);
+      setActiveTab('text');
+      setGeminiConsentOpen(true);
+      return;
+    }
+    void handleRunOcr(scope, 'local-mlkit');
+  };
+
   const handleRunOcr = async (scope: 'current' | 'all', engineOverride?: OcrEnginePreference) => {
     if (!doc.pages.length) {
       onToast('Tambahkan halaman gambar terlebih dahulu untuk menjalankan OCR.', 'info');
@@ -429,6 +445,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         setOcrProgressLabel(`Membaca teks halaman ${idx + 1} dari ${doc.pages.length}...`);
         const ocrResult = await ocrService.extractTextFromPage(pg.processedImage, idx + 1, {
           engine: chosenEngine,
+          allowGeminiFallback: chosenEngine === 'gemini-ai',
           signal: controller.signal,
           onProgress: (stage) => {
             if (mountedRef.current) setOcrProgressLabel(stage);
@@ -1276,7 +1293,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       onChange={(e) => setOcrEnginePref(e.target.value as OcrEnginePreference)}
                       className="rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
                     >
-                      <option value="auto">Otomatis (ML Kit + AI)</option>
+                      <option value="auto">Otomatis (ML Kit Lokal · AI Atas Izin)</option>
                       <option value="local-mlkit">ML Kit Lokal (Offline)</option>
                       <option value="gemini-ai">Gemini AI (Online)</option>
                     </select>
@@ -1285,7 +1302,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     size="sm"
                     loading={ocrLoading}
                     disabled={doc.pages.length === 0}
-                    onClick={() => void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
+                    onClick={() => requestRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
                   >
                     <ScanText className="w-3.5 h-3.5" />
                     {hasAnyOcrText
@@ -1300,7 +1317,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       <SecondaryButton
                         size="sm"
                         disabled={ocrLoading}
-                        onClick={() => setGeminiConsentOpen(true)}
+                        onClick={() => {
+                          setPendingGeminiOcrScope(doc.pages.length > 1 ? 'all' : 'current');
+                          setGeminiConsentOpen(true);
+                        }}
                       >
                         <Sparkles className="w-3.5 h-3.5 text-[#287FF5]" />
                         Analisis AI Gemini
@@ -1335,7 +1355,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       size="sm"
                       onClick={() => {
                         setGeminiConsentOpen(false);
-                        void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current', 'gemini-ai');
+                        void handleRunOcr(pendingGeminiOcrScope, 'gemini-ai');
                       }}
                     >
                       <Sparkles className="w-3.5 h-3.5" />
@@ -2042,7 +2062,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           <button
             type="button"
             disabled={ocrLoading || doc.pages.length === 0}
-            onClick={() => void handleRunOcr('current')}
+            onClick={() => requestRunOcr('current')}
             className="btn-press flex flex-col items-center justify-center gap-1 text-[#287FF5] disabled:opacity-40 min-h-[44px]"
           >
             {ocrLoading ? (

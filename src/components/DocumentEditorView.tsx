@@ -169,6 +169,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const [editorOcrEngine, setEditorOcrEngine] = useState<OcrEnginePreference>('auto');
   const [editorOcrLoading, setEditorOcrLoading] = useState(false);
   const [editorOcrStage, setEditorOcrStage] = useState('');
+  const [editorGeminiConsentOpen, setEditorGeminiConsentOpen] = useState(false);
   const editorOcrAbortRef = useRef<AbortController | null>(null);
   const localMlKitAvailable = ocrService.isLocalMlKitAvailable();
 
@@ -1579,111 +1580,152 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                 </div>
               );
             })()}
-            {editorTab === 'ocr' && currentDraft && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-[#172033]">
-                    OCR Halaman {activeIndex + 1}
-                  </p>
-                  <span
-                    className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
-                      localMlKitAvailable
-                        ? 'bg-[#EAF8F1] text-[#25855A]'
-                        : 'bg-[#EAF3FF] text-[#287FF5]'
-                    }`}
-                  >
-                    {localMlKitAvailable ? 'ML Kit Offline Siap' : 'Gemini AI'}
-                  </span>
-                </div>
-
-                {localMlKitAvailable && (
-                  <select
-                    aria-label="Pilih mesin OCR di Editor"
-                    value={editorOcrEngine}
-                    disabled={editorOcrLoading}
-                    onChange={(e) => setEditorOcrEngine(e.target.value as OcrEnginePreference)}
-                    className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#172033] min-h-[38px]"
-                  >
-                    <option value="auto">Otomatis (ML Kit Lokal + Fallback AI)</option>
-                    <option value="local-mlkit">ML Kit Lokal (100% Offline)</option>
-                    <option value="gemini-ai">Gemini AI (Online)</option>
-                  </select>
-                )}
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={editorOcrLoading}
-                    onClick={async () => {
-                      editorOcrAbortRef.current?.abort();
-                      const controller = new AbortController();
-                      editorOcrAbortRef.current = controller;
-                      setEditorOcrLoading(true);
-                      setEditorOcrStage('Memulai pembacaan teks...');
-                      try {
-                        const targetSrc = previewUrl || currentDraft.originalImage;
-                        const result = await ocrService.extractTextFromPage(
-                          targetSrc,
-                          activeIndex + 1,
-                          {
-                            engine: editorOcrEngine,
-                            signal: controller.signal,
-                            onProgress: (stage) => setEditorOcrStage(stage),
-                          }
-                        );
-                        if (controller.signal.aborted) {
-                          return;
-                        }
-                        setPageOcrResults((prev) => ({ ...prev, [currentDraft.id]: result }));
-                        onToast(
-                          result.engineUsed === 'mlkit-local'
-                            ? 'Teks halaman berhasil dibaca dengan ML Kit Lokal (Offline).'
-                            : 'Teks halaman berhasil dibaca dengan OCR.',
-                          'success'
-                        );
-                      } catch (err) {
-                        if (isOcrCancelledError(err) || controller.signal.aborted) {
-                          onToast('Proses OCR dibatalkan.', 'info');
-                        } else {
-                          onToast(
-                            err instanceof Error ? err.message : 'Gagal menjalankan OCR.',
-                            'error'
-                          );
-                        }
-                      } finally {
-                        if (editorOcrAbortRef.current === controller) {
-                          editorOcrAbortRef.current = null;
-                        }
-                        setEditorOcrLoading(false);
-                        setEditorOcrStage('');
+            {editorTab === 'ocr' &&
+              currentDraft &&
+              (() => {
+                const runEditorOcr = async (engineOverride?: OcrEnginePreference) => {
+                  const targetEngine = engineOverride ?? editorOcrEngine;
+                  editorOcrAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  editorOcrAbortRef.current = controller;
+                  setEditorGeminiConsentOpen(false);
+                  setEditorOcrLoading(true);
+                  setEditorOcrStage('Memulai pembacaan teks...');
+                  try {
+                    const targetSrc = previewUrl || currentDraft.originalImage;
+                    const result = await ocrService.extractTextFromPage(
+                      targetSrc,
+                      activeIndex + 1,
+                      {
+                        engine: targetEngine,
+                        allowGeminiFallback: targetEngine === 'gemini-ai',
+                        signal: controller.signal,
+                        onProgress: (stage) => setEditorOcrStage(stage),
                       }
-                    }}
-                    className="btn-press flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] text-white px-3 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-50"
-                  >
-                    {editorOcrLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <ScanText className="w-4 h-4" />
-                    )}
-                    {currentPageOcr ? 'Baca Ulang Teks' : 'Baca Teks (OCR)'}
-                  </button>
-                  {editorOcrLoading && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        editorOcrAbortRef.current?.abort();
-                        void ocrService.cancelActiveLocalOcr();
-                      }}
-                      className="btn-press rounded-xl border border-[#EB6464]/30 bg-[#FDEFEF] px-3 py-2.5 text-xs font-semibold text-[#EB6464] min-h-[42px]"
-                    >
-                      Batal
-                    </button>
-                  )}
-                </div>
+                    );
+                    if (controller.signal.aborted) {
+                      return;
+                    }
+                    setPageOcrResults((prev) => ({ ...prev, [currentDraft.id]: result }));
+                    onToast(
+                      result.engineUsed === 'mlkit-local'
+                        ? 'Teks halaman berhasil dibaca dengan ML Kit Lokal (Offline).'
+                        : 'Teks halaman berhasil dibaca dengan Gemini AI.',
+                      'success'
+                    );
+                  } catch (err) {
+                    if (isOcrCancelledError(err) || controller.signal.aborted) {
+                      onToast('Proses OCR dibatalkan.', 'info');
+                    } else {
+                      onToast(
+                        err instanceof Error ? err.message : 'Gagal menjalankan OCR.',
+                        'error'
+                      );
+                    }
+                  } finally {
+                    if (editorOcrAbortRef.current === controller) {
+                      editorOcrAbortRef.current = null;
+                    }
+                    setEditorOcrLoading(false);
+                    setEditorOcrStage('');
+                  }
+                };
 
-                {editorOcrLoading && editorOcrStage && (
-                  <p className="text-[11px] text-[#287FF5] font-medium">{editorOcrStage}</p>
-                )}
+                return (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-[#172033]">
+                        OCR Halaman {activeIndex + 1}
+                      </p>
+                      <span
+                        className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
+                          localMlKitAvailable
+                            ? 'bg-[#EAF8F1] text-[#25855A]'
+                            : 'bg-[#EAF3FF] text-[#287FF5]'
+                        }`}
+                      >
+                        {localMlKitAvailable ? 'ML Kit Offline Siap' : 'Gemini AI (Atas Izin)'}
+                      </span>
+                    </div>
+
+                    {localMlKitAvailable && (
+                      <select
+                        aria-label="Pilih mesin OCR di Editor"
+                        value={editorOcrEngine}
+                        disabled={editorOcrLoading}
+                        onChange={(e) => setEditorOcrEngine(e.target.value as OcrEnginePreference)}
+                        className="w-full rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#172033] min-h-[38px]"
+                      >
+                        <option value="auto">Otomatis (ML Kit Lokal · AI Atas Izin)</option>
+                        <option value="local-mlkit">ML Kit Lokal (100% Offline)</option>
+                        <option value="gemini-ai">Gemini AI (Online)</option>
+                      </select>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={editorOcrLoading}
+                        onClick={() => {
+                          if (editorOcrEngine === 'gemini-ai' || !localMlKitAvailable) {
+                            setEditorGeminiConsentOpen(true);
+                            return;
+                          }
+                          void runEditorOcr('local-mlkit');
+                        }}
+                        className="btn-press flex-1 flex items-center justify-center gap-2 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] text-white px-3 py-2.5 text-xs font-semibold min-h-[42px] disabled:opacity-50"
+                      >
+                        {editorOcrLoading ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <ScanText className="w-4 h-4" />
+                        )}
+                        {currentPageOcr ? 'Baca Ulang Teks' : 'Baca Teks (OCR)'}
+                      </button>
+                      {editorOcrLoading && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            editorOcrAbortRef.current?.abort();
+                            void ocrService.cancelActiveLocalOcr();
+                          }}
+                          className="btn-press rounded-xl border border-[#EB6464]/30 bg-[#FDEFEF] px-3 py-2.5 text-xs font-semibold text-[#EB6464] min-h-[42px]"
+                        >
+                          Batal
+                        </button>
+                      )}
+                    </div>
+
+                    {editorGeminiConsentOpen && !editorOcrLoading && (
+                      <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] p-3 space-y-2 text-xs text-[#172033]">
+                        <p className="font-semibold">Konfirmasi Kirim ke Gemini AI (Online)</p>
+                        <p className="text-[11px] text-[#4B5565] leading-relaxed">
+                          Gambar halaman ini akan dikirim ke layanan Gemini AI secara online untuk
+                          pembacaan OCR. Tidak ada data yang dikirim sebelum Anda menyetujui.
+                        </p>
+                        <div className="flex items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => void runEditorOcr('gemini-ai')}
+                            className="btn-press inline-flex items-center gap-1.5 rounded-xl bg-[#287FF5] hover:bg-[#1C6FE0] text-white px-3 py-1.5 text-[11px] font-semibold min-h-[34px]"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Setuju &amp; Kirim ke Gemini
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditorGeminiConsentOpen(false)}
+                            className="btn-press rounded-xl border border-[#E8EDF4] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#4B5565] min-h-[34px]"
+                          >
+                            Batal
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {editorOcrLoading && editorOcrStage && (
+                      <p className="text-[11px] text-[#287FF5] font-medium">{editorOcrStage}</p>
+                    )}
 
                 {currentPageOcr && (
                   <div className="space-y-2 pt-1">
@@ -1730,8 +1772,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                     </p>
                   </div>
                 )}
-              </div>
-            )}
+                    </div>
+                  );
+                })()}
           </div>
 
           {/* 7-Tool Bottom Navigation Bar (Crop / Rotate / Filters / Adjust / Enhance / TTD / OCR) */}

@@ -228,6 +228,7 @@ export function normalizeDocumentRecord(raw: ScannedDocument): ScannedDocument {
     isTrashed: Boolean(raw.isTrashed),
     pageCount: resolvedPageCount,
     pages,
+    ocrText: typeof raw.ocrText === 'string' ? raw.ocrText : '',
     ocrStatus: derivedOcrStatus,
     fileSizeBytes: raw.fileSizeBytes || estimateDocumentBytes({ ...raw, pages }),
     pdfMetadata: {

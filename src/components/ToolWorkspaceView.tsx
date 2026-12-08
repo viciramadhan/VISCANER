@@ -420,6 +420,7 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
   const [ocrCopied, setOcrCopied] = useState(false);
   const [ocrEnginePref, setOcrEnginePref] = useState<OcrEnginePreference>('auto');
   const [ocrLastEngineLabel, setOcrLastEngineLabel] = useState<string>('');
+  const [ocrGeminiConsentOpen, setOcrGeminiConsentOpen] = useState(false);
   const ocrWorkspaceAbortRef = useRef<AbortController | null>(null);
   const localMlKitAvailable = ocrService.isLocalMlKitAvailable();
   const [docxResult, setDocxResult] = useState<{
@@ -1098,8 +1099,10 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
     };
   }, []);
 
-  const handleRunOcrExtraction = async () => {
+  const handleRunOcrExtraction = async (engineOverride?: OcrEnginePreference) => {
     if (busy || !ocrSourceImage) return;
+    const effectiveEngine = engineOverride ?? ocrEnginePref;
+    setOcrGeminiConsentOpen(false);
     ocrWorkspaceAbortRef.current?.abort();
     const controller = new AbortController();
     ocrWorkspaceAbortRef.current = controller;
@@ -1120,7 +1123,8 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
         setStatusMessage(`Membaca teks halaman ${i + 1} dari ${images.length}...`);
         setProgressPct(Math.round(15 + ((i + 0.5) / images.length) * 75));
         const res = await ocrService.extractTextFromPage(images[i], i + 1, {
-          engine: ocrEnginePref,
+          engine: effectiveEngine,
+          allowGeminiFallback: effectiveEngine === 'gemini-ai',
           signal: controller.signal,
           onProgress: (stage) => {
             if (!controller.signal.aborted) setStatusMessage(stage);
@@ -1168,6 +1172,15 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
       setBusy(false);
       setStatusMessage('');
     }
+  };
+
+  const requestRunOcrExtraction = () => {
+    if (busy || !ocrSourceImage) return;
+    if (ocrEnginePref === 'gemini-ai' || !localMlKitAvailable) {
+      setOcrGeminiConsentOpen(true);
+      return;
+    }
+    void handleRunOcrExtraction('local-mlkit');
   };
 
   const handleBuildDocx = async () => {
@@ -2656,15 +2669,15 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
                         onChange={(e) => setOcrEnginePref(e.target.value as OcrEnginePreference)}
                         className="rounded-xl border border-[#E8EDF4] bg-white px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
                       >
-                        <option value="auto">Otomatis (Lokal + AI)</option>
+                        <option value="auto">Otomatis (Lokal · AI Atas Izin)</option>
                         <option value="local-mlkit">ML Kit Lokal (Offline)</option>
-                        <option value="gemini-ai">Gemini AI</option>
+                        <option value="gemini-ai">Gemini AI (Online)</option>
                       </select>
                     )}
                     <PrimaryButton
                       size="sm"
                       loading={busy}
-                      onClick={() => void handleRunOcrExtraction()}
+                      onClick={requestRunOcrExtraction}
                     >
                       <ScanText className="w-4 h-4" />
                       {localMlKitAvailable && ocrEnginePref !== 'gemini-ai'
@@ -2680,6 +2693,30 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
                         Batalkan
                       </button>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {ocrGeminiConsentOpen && !busy && ocrSourceImage && (
+                <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+                  <p className="font-semibold text-[#172033]">
+                    Konfirmasi Kirim Dokumen ke Gemini AI (Online)
+                  </p>
+                  <p className="text-[#4B5565] leading-relaxed">
+                    Gambar dokumen akan dikirim ke layanan Gemini AI melalui internet untuk
+                    ekstraksi teks. Tidak ada data yang dikirim sebelum Anda menekan tombol setuju.
+                  </p>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <PrimaryButton
+                      size="sm"
+                      onClick={() => void handleRunOcrExtraction('gemini-ai')}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Setuju &amp; Jalankan Gemini AI
+                    </PrimaryButton>
+                    <SecondaryButton size="sm" onClick={() => setOcrGeminiConsentOpen(false)}>
+                      Batal
+                    </SecondaryButton>
                   </div>
                 </div>
               )}

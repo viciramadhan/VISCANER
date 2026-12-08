@@ -24,9 +24,10 @@ const TOTAL_LABEL_REGEX =
   /\b(?:grand\s*total|total\s*(?:bayar|tagihan|pembayaran|harga|akhir)?|jumlah\s*(?:total|bayar)?|subtotal|amount\s*due)\b/i;
 
 const NPWP_REGEX = /\b\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}\b/;
+const NPWP_DIGITS_REGEX = /\bNPWP\s*[:#-]?\s*(\d{15,16})\b/i;
 
 const AMBIGUOUS_NOMINAL_REGEX =
-  /(?:Rp\.?\s*|IDR\s*|USD\s*|\$\s*)[0-9.,]*[OlI][0-9.,]+|\b\d{1,3}[.,]\d*[OlI]\d+\b/;
+  /(?:Rp\.?\s*|IDR\s*|USD\s*|\$\s*)(?:[0-9.,]*[OlI]+[0-9.,]+|\d[0-9.,]*[OlI]+\b)|\b\d{1,3}[.,]\d*[OlI]+[0-9.,]*\d\b/;
 
 const UNREADABLE_MARKER_REGEX = /\[(?:TIDAK TERBACA|UNREADABLE|ILLEGIBLE|\?\?\?)\]|\?{3,}/i;
 
@@ -65,7 +66,7 @@ export const DOCUMENT_TYPE_LABELS_ID: Record<string, string> = {
 export function getActiveDocumentOcrText(
   doc: Pick<ScannedDocument, 'ocrText' | 'editedOcrText' | 'rawOcrText'>
 ): string {
-  if (typeof doc.editedOcrText === 'string') {
+  if (typeof doc.editedOcrText === 'string' && doc.editedOcrText.trim().length > 0) {
     return doc.editedOcrText;
   }
   return doc.ocrText || doc.rawOcrText || '';
@@ -77,7 +78,7 @@ export function getActiveDocumentOcrText(
 export function hasUserOcrEdits(
   doc: Pick<ScannedDocument, 'ocrText' | 'editedOcrText'>
 ): boolean {
-  if (typeof doc.editedOcrText !== 'string') return false;
+  if (typeof doc.editedOcrText !== 'string' || doc.editedOcrText.trim().length === 0) return false;
   return doc.editedOcrText.trim() !== (doc.ocrText || '').trim();
 }
 
@@ -128,6 +129,9 @@ function classifyDocumentOffline(
   ]);
   if (
     lower.includes('kartu tanda penduduk') ||
+    lower.includes('surat izin mengemudi') ||
+    lower.includes('paspor') ||
+    lower.includes('passport') ||
     (lower.includes('nik') && (lower.includes('provinsi') || lower.includes('tempat/tgl lahir'))) ||
     identityHits >= 3
   ) {
@@ -198,12 +202,18 @@ function classifyDocumentOffline(
     'nota',
     'receipt',
     'telah terima dari',
+    'sudah terima dari',
     'kembalian',
     'tunai',
     'kasir',
     'lunas',
   ]);
-  if (receiptHits >= 2 || lower.includes('kuitansi') || lower.includes('kwitansi') || lower.includes('struk')) {
+  if (
+    receiptHits >= 2 ||
+    lower.includes('kuitansi') ||
+    lower.includes('kwitansi') ||
+    lower.includes('struk')
+  ) {
     return {
       classifiedType: 'Receipt',
       suggestedCategory: 'Receipt',
@@ -221,11 +231,15 @@ function classifyDocumentOffline(
     'bank transfer',
     'virtual account',
   ]);
-  if (bankHits >= 2) {
+  if (
+    bankHits >= 2 ||
+    lower.includes('bukti transfer') ||
+    lower.includes('mutasi rekening')
+  ) {
     return {
       classifiedType: 'Bank',
       suggestedCategory: 'Business',
-      confidence: 'High',
+      confidence: bankHits >= 2 ? 'High' : 'Medium',
       reason: 'Terdeteksi penanda bukti transfer atau dokumen perbankan.',
     };
   }
@@ -241,7 +255,13 @@ function classifyDocumentOffline(
     'memorandum of understanding',
     'kesepakatan bersama',
   ]);
-  if (contractHits >= 2 || lower.includes('perjanjian') || lower.includes('pihak pertama')) {
+  if (
+    contractHits >= 2 ||
+    lower.includes('perjanjian') ||
+    lower.includes('kontrak') ||
+    lower.includes('pihak pertama') ||
+    lower.includes('memorandum of understanding')
+  ) {
     return {
       classifiedType: 'Contract',
       suggestedCategory: 'Contract',
@@ -260,11 +280,16 @@ function classifyDocumentOffline(
     'mahasiswa',
     'certificate',
   ]);
-  if (academicHits >= 2) {
+  if (
+    academicHits >= 2 ||
+    lower.includes('ijazah') ||
+    lower.includes('transkrip') ||
+    lower.includes('sertifikat')
+  ) {
     return {
       classifiedType: 'Academic',
       suggestedCategory: 'Personal',
-      confidence: 'Medium',
+      confidence: academicHits >= 2 ? 'High' : 'Medium',
       reason: 'Terdeteksi penanda sertifikat atau dokumen akademik.',
     };
   }
@@ -319,13 +344,60 @@ function classifyDocumentOffline(
   };
 }
 
+function extractEntitiesFromText(source: string): DocumentIntelligenceEntities {
+  const out: DocumentIntelligenceEntities = {};
+  if (!source.trim()) return out;
+
+  const docNoMatch = source.match(DOC_NO_REGEX);
+  if (docNoMatch?.[1]) out.documentNumber = docNoMatch[1].trim();
+
+  const dateMatch = source.match(DATE_REGEX);
+  if (dateMatch?.[0]) out.date = dateMatch[0].trim();
+
+  const dueMatch = source.match(DUE_DATE_REGEX);
+  if (dueMatch?.[1]) out.dueDate = dueMatch[1].trim();
+
+  const companyMatch = source.match(COMPANY_REGEX);
+  if (companyMatch?.[0]) out.companyName = companyMatch[0].trim();
+
+  const npwpMatch = source.match(NPWP_REGEX) || source.match(NPWP_DIGITS_REGEX);
+  if (npwpMatch) out.taxId = (npwpMatch[1] || npwpMatch[0]).trim();
+
+  const lines = source.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (TOTAL_LABEL_REGEX.test(lines[i])) {
+      const matches = lines[i].match(MONEY_REGEX);
+      if (matches && matches.length > 0) {
+        out.total = matches[matches.length - 1].trim();
+        break;
+      }
+    }
+  }
+  if (out.total) {
+    out.amount = out.total;
+  } else {
+    const allMoney = source.match(MONEY_REGEX);
+    if (allMoney && allMoney.length > 0) {
+      out.amount = allMoney[allMoney.length - 1].trim();
+    }
+  }
+
+  return out;
+}
+
 function extractVerbatimEntities(
   doc: Pick<ScannedDocument, 'pages' | 'ocrText' | 'rawOcrText' | 'editedOcrText'>
 ): DocumentIntelligenceEntities {
   const orderedPages = [...(doc.pages || [])].sort((a, b) => a.order - b.order);
   const entities: DocumentIntelligenceEntities = {};
+  const edited = hasUserOcrEdits(doc);
 
-  // 1. Aggregate smartFields & keyFields already extracted on each page (verbatim)
+  // If user manually corrected OCR text, respect corrected verbatim entities first
+  if (edited && doc.editedOcrText) {
+    Object.assign(entities, extractEntitiesFromText(doc.editedOcrText));
+  }
+
+  // Aggregate smartFields & keyFields already extracted on each page (verbatim)
   for (const pg of orderedPages) {
     const sf = pg.ocr?.structuredContent?.smartFields;
     if (sf) {
@@ -366,65 +438,40 @@ function extractVerbatimEntities(
       if (!entities.taxId && /npwp|tax\s*id/i.test(label)) {
         entities.taxId = value;
       }
-      if (!entities.documentNumber && /^(?:no\.?|nomor)(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po))?$/i.test(label)) {
+      if (
+        !entities.documentNumber &&
+        /^(?:no\.?|nomor)(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po))?$/i.test(
+          label
+        )
+      ) {
         entities.documentNumber = value;
       }
-      if (!entities.companyName && /(?:perusahaan|instansi|vendor|supplier|penerbit|company)/i.test(label)) {
+      if (
+        !entities.companyName &&
+        /(?:perusahaan|instansi|vendor|supplier|penerbit|company)/i.test(label)
+      ) {
         entities.companyName = value;
       }
     }
   }
 
-  // 2. Fallback regex extraction strictly verbatim from active/raw text
+  // Fallback regex extraction strictly verbatim from active/original/raw text
   const combinedSource = [
     getActiveDocumentOcrText(doc),
+    doc.ocrText || '',
     doc.rawOcrText || '',
   ]
     .filter(Boolean)
     .join('\n');
 
-  if (!entities.documentNumber) {
-    const m = combinedSource.match(DOC_NO_REGEX);
-    if (m?.[1]) entities.documentNumber = m[1].trim();
-  }
-  if (!entities.date) {
-    const m = combinedSource.match(DATE_REGEX);
-    if (m?.[0]) entities.date = m[0].trim();
-  }
-  if (!entities.dueDate) {
-    const m = combinedSource.match(DUE_DATE_REGEX);
-    if (m?.[1]) entities.dueDate = m[1].trim();
-  }
-  if (!entities.companyName) {
-    const m = combinedSource.match(COMPANY_REGEX);
-    if (m?.[0]) entities.companyName = m[0].trim();
-  }
-  if (!entities.taxId) {
-    const m = combinedSource.match(NPWP_REGEX);
-    if (m?.[0]) entities.taxId = m[0].trim();
-  }
-  if (!entities.total) {
-    const lines = combinedSource.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (TOTAL_LABEL_REGEX.test(lines[i])) {
-        const matches = lines[i].match(MONEY_REGEX);
-        if (matches && matches.length > 0) {
-          entities.total = matches[matches.length - 1].trim();
-          break;
-        }
-      }
-    }
-  }
-  if (!entities.amount) {
-    if (entities.total) {
-      entities.amount = entities.total;
-    } else {
-      const allMoney = combinedSource.match(MONEY_REGEX);
-      if (allMoney && allMoney.length > 0) {
-        entities.amount = allMoney[allMoney.length - 1].trim();
-      }
-    }
-  }
+  const fallback = extractEntitiesFromText(combinedSource);
+  if (!entities.documentNumber && fallback.documentNumber) entities.documentNumber = fallback.documentNumber;
+  if (!entities.date && fallback.date) entities.date = fallback.date;
+  if (!entities.dueDate && fallback.dueDate) entities.dueDate = fallback.dueDate;
+  if (!entities.companyName && fallback.companyName) entities.companyName = fallback.companyName;
+  if (!entities.taxId && fallback.taxId) entities.taxId = fallback.taxId;
+  if (!entities.total && fallback.total) entities.total = fallback.total;
+  if (!entities.amount && fallback.amount) entities.amount = fallback.amount;
 
   return entities;
 }
@@ -501,44 +548,52 @@ function buildReviewFlags(
     }
 
     // Check unreadable markers or ambiguous OCR characters inside numbers
-    const lines = textToInspect.split(/\r?\n/);
-    let unreadableFound = false;
-    let ambiguousNumFound = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (!unreadableFound && UNREADABLE_MARKER_REGEX.test(trimmed)) {
-        unreadableFound = true;
-        flags.push({
-          id: `unreadable_p${pageNumber}`,
-          pageNumber,
-          severity: 'warning',
-          category: 'unreadable',
-          title: `Ada bagian tidak terbaca di Halaman ${pageNumber}`,
-          detail: 'Teks tidak dikarang otomatis — silakan lengkapi manual sesuai dokumen fisik.',
-          excerpt: trimmed.slice(0, 90),
-        });
-      }
-      if (!ambiguousNumFound && AMBIGUOUS_NOMINAL_REGEX.test(trimmed)) {
-        ambiguousNumFound = true;
-        flags.push({
-          id: `ambignum_p${pageNumber}`,
-          pageNumber,
-          severity: 'warning',
-          category: 'ambiguous-number',
-          title: `Periksa angka/nominal pada Halaman ${pageNumber}`,
-          detail:
-            'Terdeteksi huruf mirip angka (O/l/I) di dalam nominal. Verifikasi digit asli sebelum ekspor.',
-          excerpt: trimmed.slice(0, 90),
-        });
+    // When the user has manually edited OCR text, evaluate these markers on edited text instead
+    if (!hasUserOcrEdits(doc)) {
+      const lines = textToInspect.split(/\r?\n/);
+      let unreadableFound = false;
+      let ambiguousNumFound = false;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (!unreadableFound && UNREADABLE_MARKER_REGEX.test(trimmed)) {
+          unreadableFound = true;
+          flags.push({
+            id: `unreadable_p${pageNumber}`,
+            pageNumber,
+            severity: 'warning',
+            category: 'unreadable',
+            title: `Ada bagian tidak terbaca di Halaman ${pageNumber}`,
+            detail: 'Teks tidak dikarang otomatis — silakan lengkapi manual sesuai dokumen fisik.',
+            excerpt: trimmed.slice(0, 90),
+          });
+        }
+        if (!ambiguousNumFound && AMBIGUOUS_NOMINAL_REGEX.test(trimmed)) {
+          ambiguousNumFound = true;
+          flags.push({
+            id: `ambignum_p${pageNumber}`,
+            pageNumber,
+            severity: 'warning',
+            category: 'ambiguous-number',
+            title: `Periksa angka/nominal pada Halaman ${pageNumber}`,
+            detail:
+              'Terdeteksi huruf mirip angka (O/l/I) di dalam nominal. Verifikasi digit asli sebelum ekspor.',
+            excerpt: trimmed.slice(0, 90),
+          });
+        }
       }
     }
   });
 
-  // Document-level unreadable/ambiguous check when OCR text exists without page.ocr detail
-  if (flags.length === 0) {
+  // Document-level unreadable/ambiguous check when edited by user OR when page.ocr lacks detail
+  const hasPageUnreadable = flags.some((f) => f.category === 'unreadable');
+  const hasPageAmbiguous = flags.some((f) => f.category === 'ambiguous-number');
+  if (hasUserOcrEdits(doc) || (!hasPageUnreadable && !hasPageAmbiguous)) {
     const activeText = getActiveDocumentOcrText(doc);
-    if (activeText && UNREADABLE_MARKER_REGEX.test(activeText)) {
+    if (!hasPageUnreadable && activeText && UNREADABLE_MARKER_REGEX.test(activeText)) {
+      const sampleLine = activeText
+        .split(/\r?\n/)
+        .find((l) => UNREADABLE_MARKER_REGEX.test(l));
       flags.push({
         id: 'unreadable_doc',
         pageNumber: 1,
@@ -546,9 +601,10 @@ function buildReviewFlags(
         category: 'unreadable',
         title: 'Ada bagian tidak terbaca pada teks OCR',
         detail: 'Periksa bagian bertanda tidak terbaca dan koreksi sesuai dokumen asli.',
+        excerpt: sampleLine?.trim().slice(0, 90),
       });
     }
-    if (activeText && AMBIGUOUS_NOMINAL_REGEX.test(activeText)) {
+    if (!hasPageAmbiguous && activeText && AMBIGUOUS_NOMINAL_REGEX.test(activeText)) {
       const sampleLine = activeText
         .split(/\r?\n/)
         .find((l) => AMBIGUOUS_NOMINAL_REGEX.test(l));
@@ -810,11 +866,14 @@ export function searchDocumentsSmart(
     const intel = doc.intelligence ?? analyzeDocumentIntelligence(doc);
     const entities = intel.entities;
     const folderName = doc.folderId ? options?.folderMap?.get(doc.folderId) ?? '' : '';
-    const activeOcr = getActiveDocumentOcrText(doc);
-    const rawOcr = doc.rawOcrText || '';
-    const combinedOcr = activeOcr && rawOcr && activeOcr !== rawOcr
-      ? `${activeOcr}\n${rawOcr}`
-      : activeOcr || rawOcr;
+    const ocrLayers = Array.from(
+      new Set(
+        [doc.editedOcrText, doc.ocrText, doc.rawOcrText]
+          .map((t) => (typeof t === 'string' ? t.trim() : ''))
+          .filter(Boolean)
+      )
+    );
+    const combinedOcr = ocrLayers.join('\n');
 
     const searchableBuckets: Array<{
       field: SmartSearchMatchField['field'];

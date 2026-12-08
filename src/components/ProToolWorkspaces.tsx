@@ -34,6 +34,10 @@ import {
   processUploadedImageFile,
 } from '../services/cameraService';
 import { generateId } from '../services/dbService';
+import {
+  collectDocumentTables,
+  getActiveDocumentOcrText,
+} from '../services/documentIntelligenceService';
 import { exportTextAsDocx } from '../services/docxService';
 import {
   EXPORT_RESOLUTION_PRESETS,
@@ -347,12 +351,14 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
   const [excelHeaders, setExcelHeaders] = useState<string[]>([]);
   const [excelRows, setExcelRows] = useState<string[][]>([]);
   const [excelNotes, setExcelNotes] = useState('');
+  const [excelAiConsentOpen, setExcelAiConsentOpen] = useState(false);
 
   const handleExtractExcel = async () => {
     if (!excelSrc) {
       onToast('Pilih gambar tabel, nota, atau laporan terlebih dahulu.', 'error');
       return;
     }
+    setExcelAiConsentOpen(false);
     setBusy(true);
     try {
       const res = await ocrService.extractTableForExcel(excelSrc);
@@ -381,12 +387,14 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
     originalText: string;
     translatedText: string;
   } | null>(null);
+  const [translateAiConsentOpen, setTranslateAiConsentOpen] = useState(false);
 
   const handleRunTranslate = async () => {
     if (!translateSrcImage && !translateSrcText.trim()) {
       onToast('Pilih halaman dokumen atau ketik/tempel teks terlebih dahulu.', 'error');
       return;
     }
+    setTranslateAiConsentOpen(false);
     setBusy(true);
     try {
       const res = await ocrService.translateDocument({
@@ -1354,7 +1362,28 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
             </SecondaryButton>
           </div>
 
-          {renderArchivePicker((dataUrl) => setExcelSrc(dataUrl))}
+          {renderArchivePicker((dataUrl, name, doc) => {
+            setExcelSrc(dataUrl);
+            setExcelAiConsentOpen(false);
+            const detectedTables = collectDocumentTables(doc);
+            if (detectedTables.length > 0 && detectedTables[0].table.rows.length > 0) {
+              const firstTable = detectedTables[0].table;
+              const headerRow = firstTable.rows[0];
+              const bodyRows = firstTable.rows.slice(1);
+              setExcelSheetName(firstTable.title || name || 'Tabel VISCANER');
+              setExcelHeaders(headerRow);
+              setExcelRows(
+                bodyRows.length > 0 ? bodyRows : [new Array(headerRow.length).fill('')]
+              );
+              setExcelNotes(
+                `Dimuat langsung dari tabel hasil OCR lokal (${detectedTables.length} tabel terdeteksi, 100% offline).`
+              );
+              onToast(
+                `Tabel lokal dari "${doc.name}" siap diedit & diekspor ke Excel (offline).`,
+                'success'
+              );
+            }
+          })}
 
           {excelSrc && (
             <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-3 flex justify-center">
@@ -1362,10 +1391,35 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
             </div>
           )}
 
-          <PrimaryButton loading={busy} disabled={!excelSrc} onClick={() => void handleExtractExcel()}>
+          <PrimaryButton
+            loading={busy}
+            disabled={!excelSrc}
+            onClick={() => setExcelAiConsentOpen(true)}
+          >
             <Sparkles className="w-4 h-4" />
             Kenali Tabel dengan AI
           </PrimaryButton>
+
+          {excelAiConsentOpen && !busy && (
+            <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+              <p className="font-semibold text-[#172033]">
+                Konfirmasi Analisis Tabel via Gemini AI (Online)
+              </p>
+              <p className="text-[#4B5565] leading-relaxed">
+                Gambar tabel akan dikirim ke layanan Gemini AI melalui internet untuk ekstraksi
+                baris dan kolom otomatis. Pilih Batal jika hanya ingin memakai tabel OCR lokal.
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <PrimaryButton size="sm" onClick={() => void handleExtractExcel()}>
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Setuju &amp; Analisis AI
+                </PrimaryButton>
+                <SecondaryButton size="sm" onClick={() => setExcelAiConsentOpen(false)}>
+                  Batal
+                </SecondaryButton>
+              </div>
+            </div>
+          )}
         </section>
 
         {excelHeaders.length > 0 && (
@@ -1521,8 +1575,10 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
 
           {renderArchivePicker((dataUrl, _name, doc) => {
             setTranslateSrcImage(dataUrl);
-            if (doc.ocrText?.trim()) {
-              setTranslateSrcText(doc.ocrText);
+            setTranslateAiConsentOpen(false);
+            const activeText = getActiveDocumentOcrText(doc);
+            if (activeText.trim()) {
+              setTranslateSrcText(activeText);
             }
           })}
 
@@ -1568,11 +1624,32 @@ export const ProToolWorkspaces: React.FC<ProToolWorkspacesProps> = ({
           <PrimaryButton
             loading={busy}
             disabled={!translateSrcImage && !translateSrcText.trim()}
-            onClick={() => void handleRunTranslate()}
+            onClick={() => setTranslateAiConsentOpen(true)}
           >
             <Languages className="w-4 h-4" />
             Terjemahkan Sekarang
           </PrimaryButton>
+
+          {translateAiConsentOpen && !busy && (
+            <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+              <p className="font-semibold text-[#172033]">
+                Konfirmasi Terjemahan via Gemini AI (Online)
+              </p>
+              <p className="text-[#4B5565] leading-relaxed">
+                Gambar atau teks dokumen akan dikirim ke layanan Gemini AI melalui internet untuk
+                diterjemahkan ke {targetLang}. Tidak ada data yang dikirim sebelum Anda menyetujui.
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <PrimaryButton size="sm" onClick={() => void handleRunTranslate()}>
+                  <Languages className="w-3.5 h-3.5" />
+                  Setuju &amp; Terjemahkan
+                </PrimaryButton>
+                <SecondaryButton size="sm" onClick={() => setTranslateAiConsentOpen(false)}>
+                  Batal
+                </SecondaryButton>
+              </div>
+            </div>
+          )}
         </section>
 
         {translateResult && (
