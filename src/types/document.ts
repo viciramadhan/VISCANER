@@ -167,6 +167,80 @@ export interface PlacedSignature {
   opacity: number; // 0.3..1.0
 }
 
+export interface DewarpSettings {
+  enabled: boolean;
+  mode: 'auto' | 'manual' | 'off';
+  strength: number; // 0..100 (default 100)
+  manualTopBow?: number; // -0.10..0.10 normalized vertical bow at page center
+  manualBottomBow?: number; // -0.10..0.10 normalized vertical bow at page center
+}
+
+export interface SmartCropInsets {
+  top: number; // 0..0.35 normalized inset from top edge
+  right: number; // 0..0.35 normalized inset from right edge
+  bottom: number; // 0..0.35 normalized inset from bottom edge
+  left: number; // 0..0.35 normalized inset from left edge
+}
+
+export interface SmartCropSettings {
+  enabled: boolean;
+  marginPct: number; // 1..6 (% safety margin preserved around detected content, default 2.5)
+  manualInsets?: SmartCropInsets;
+}
+
+export interface CurvatureAnalysisResult {
+  detected: boolean;
+  status: 'flat' | 'curved' | 'folded' | 'fallback_unsafe';
+  curvatureScore: number; // 0..1 normalized severity
+  maxDisplacementRatio: number; // max vertical curve offset relative to height
+  spineShadowStrength: number; // 0..1 book gutter / fold shading indicator
+  confidence: number; // 0..1
+  topCurve: number[]; // 17 normalized vertical displacement samples across x in [0,1]
+  bottomCurve: number[]; // 17 normalized vertical displacement samples across x in [0,1]
+  horizontalCompensation: number; // 0..1 arc-length stretch factor
+  reason: string;
+}
+
+export interface OrientationEstimateResult {
+  fineSkewDeg: number; // -12..+12 degrees fine deskew suggestion
+  suggestedRotation90: 0 | 90 | 270;
+  confidence: number; // 0..1
+  textLineStrength: number; // 0..1
+  reason: string;
+}
+
+export interface SmartCropAnalysisResult {
+  applied: boolean;
+  insets: SmartCropInsets;
+  contentBounds: {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  };
+  protectedMarginPct: number;
+  trimmedAreaRatio: number; // fraction of frame trimmed away
+  contentProtected: boolean;
+  reason: string;
+}
+
+export interface GeometryReconstructionReport {
+  perspectiveApplied: boolean;
+  dewarpApplied: boolean;
+  dewarpStatus: 'off' | 'flat' | 'dewarped' | 'fallback_unsafe';
+  dewarpReason: string;
+  dewarpCurvatureScore: number;
+  smartCropApplied: boolean;
+  smartCropInsets: SmartCropInsets;
+  smartCropReason: string;
+  contentProtected: boolean;
+  sourceWidth: number;
+  sourceHeight: number;
+  outputWidth: number;
+  outputHeight: number;
+  elapsedMs: number;
+}
+
 export interface PageEditSettings {
   corners: CornerPoints;
   applyPerspective: boolean;
@@ -177,6 +251,8 @@ export interface PageEditSettings {
   adjustments: ImageAdjustments;
   adaptiveParams?: AdaptiveCvParams;
   signatures?: PlacedSignature[];
+  dewarp?: DewarpSettings;
+  smartCrop?: SmartCropSettings;
 }
 
 export interface ImageQualityReport {

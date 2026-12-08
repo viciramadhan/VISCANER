@@ -30,13 +30,18 @@ import {
   loadImageElement,
 } from '../services/cameraService';
 import { generateDefaultDocName, generateId } from '../services/dbService';
+import { detectPageOrientationFromCanvas } from '../services/documentGeometryService';
 import {
   runHybridDocumentScan,
   type HybridProgressUpdate,
 } from '../services/hybridScanOrchestrator';
 import { renderProcessedDocument } from '../services/imageProcessor';
 import { isOcrCancelledError, ocrService } from '../services/ocrService';
-import { detectDocumentCorners, validateQuadCorners } from '../services/visionService';
+import {
+  detectDocumentCorners,
+  validateQuadCorners,
+  warpPerspectiveDocument,
+} from '../services/visionService';
 import {
   createDefaultPageSettings,
   DEFAULT_ADJUSTMENTS,
@@ -45,6 +50,7 @@ import {
   type DocumentPage,
   type DraftCapturePage,
   type FilterMode,
+  type GeometryReconstructionReport,
   type HybridScanResult,
   type ImageQualityReport,
   type OcrEnginePreference,
@@ -82,6 +88,13 @@ function cloneSettings(s: PageEditSettings): PageEditSettings {
     adjustments: { ...s.adjustments },
     adaptiveParams: s.adaptiveParams ? { ...s.adaptiveParams } : undefined,
     signatures: s.signatures ? s.signatures.map((sig) => ({ ...sig })) : undefined,
+    dewarp: s.dewarp ? { ...s.dewarp } : undefined,
+    smartCrop: s.smartCrop
+      ? {
+          ...s.smartCrop,
+          manualInsets: s.smartCrop.manualInsets ? { ...s.smartCrop.manualInsets } : undefined,
+        }
+      : undefined,
   };
 }
 
@@ -141,6 +154,10 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const [detecting, setDetecting] = useState(false);
   const [detectionNote, setDetectionNote] = useState<string>('');
   const [qualityReports, setQualityReports] = useState<Record<string, ImageQualityReport>>({});
+  const [geometryReports, setGeometryReports] = useState<
+    Record<string, GeometryReconstructionReport>
+  >({});
+  const [deskewing, setDeskewing] = useState(false);
   const [hybridResults, setHybridResults] = useState<Record<string, HybridScanResult>>({});
   const [hybridRunning, setHybridRunning] = useState(false);
   const [hybridProgress, setHybridProgress] = useState<HybridProgressUpdate | null>(null);
@@ -186,6 +203,7 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
   const currentDraft = draftPages[activeIndex];
   const currentSettings = settingsList[activeIndex];
   const currentQuality = currentDraft ? qualityReports[currentDraft.id] : undefined;
+  const currentGeometry = currentDraft ? geometryReports[currentDraft.id] : undefined;
   const currentHybrid = currentDraft ? hybridResults[currentDraft.id] : undefined;
   const currentPageOcr = currentDraft ? pageOcrResults[currentDraft.id] : undefined;
   const quadValidation = currentSettings
@@ -332,7 +350,15 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           safeSettings,
           { maxSide: 1200, quality: 0.86 }
         );
-        if (!cancelled) setPreviewUrl(rendered.dataUrl);
+        if (!cancelled) {
+          setPreviewUrl(rendered.dataUrl);
+          if (rendered.geometryReport) {
+            setGeometryReports((prev) => ({
+              ...prev,
+              [currentDraft.id]: rendered.geometryReport!,
+            }));
+          }
+        }
 
         if (compareMode !== 'processed') {
           const baseline = await renderProcessedDocument(
@@ -341,6 +367,9 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               ...safeSettings,
               filter: 'original',
               adjustments: { ...DEFAULT_ADJUSTMENTS },
+              adaptiveParams: undefined,
+              dewarp: undefined,
+              smartCrop: undefined,
             },
             { maxSide: 1200, quality: 0.84 }
           );
@@ -484,16 +513,71 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
     };
   };
 
+  const handleAutoDeskewOrientation = async () => {
+    if (!currentDraft || !currentSettings || deskewing) return;
+    setDeskewing(true);
+    try {
+      const img = await loadImageElement(currentDraft.originalImage);
+      const scale = Math.min(1, 720 / Math.max(img.naturalWidth, img.naturalHeight));
+      const baseCanvas = document.createElement('canvas');
+      baseCanvas.width = Math.max(32, Math.round(img.naturalWidth * scale));
+      baseCanvas.height = Math.max(32, Math.round(img.naturalHeight * scale));
+      const ctx = baseCanvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, baseCanvas.width, baseCanvas.height);
+
+      let targetCanvas = baseCanvas;
+      try {
+        if (currentSettings.applyPerspective && validateQuadCorners(currentSettings.corners).valid) {
+          targetCanvas = warpPerspectiveDocument(baseCanvas, currentSettings.corners, 720);
+        }
+        const est = detectPageOrientationFromCanvas(targetCanvas);
+        if (est.suggestedRotation90 !== 0) {
+          updateCurrentSettings((prev) => ({
+            ...prev,
+            rotation: (prev.rotation + est.suggestedRotation90) % 360,
+          }));
+          onToast('Orientasi teks vertikal terdeteksi — halaman diputar 90° otomatis.', 'success');
+        } else if (Math.abs(est.fineSkewDeg) >= 0.4) {
+          const clampedSkew = Math.max(-15, Math.min(15, Number(est.fineSkewDeg.toFixed(1))));
+          updateCurrentSettings((prev) => ({
+            ...prev,
+            fineRotation: clampedSkew,
+          }));
+          onToast(
+            `Kemiringan diluruskan otomatis (${clampedSkew > 0 ? '+' : ''}${clampedSkew}°).`,
+            'success'
+          );
+        } else {
+          onToast(est.reason || 'Halaman sudah lurus.', 'info');
+        }
+      } finally {
+        if (targetCanvas !== baseCanvas) {
+          targetCanvas.width = 0;
+          targetCanvas.height = 0;
+        }
+        baseCanvas.width = 0;
+        baseCanvas.height = 0;
+      }
+    } catch {
+      onToast('Gagal menganalisis kemiringan halaman.', 'error');
+    } finally {
+      setDeskewing(false);
+    }
+  };
+
   const handleResetActiveTool = () => {
     if (editorTab === 'crop') {
       updateCurrentSettings((prev) => ({
         ...prev,
         corners: { ...FULL_FRAME_CORNERS },
         applyPerspective: false,
+        dewarp: undefined,
+        smartCrop: undefined,
       }));
       setZoomScale(1);
       setPanOffset({ x: 0, y: 0 });
-      setDetectionNote('Crop direset ke batas penuh.');
+      setDetectionNote('Crop, dewarping, dan smart crop direset ke batas penuh original.');
     } else if (editorTab === 'rotate') {
       updateCurrentSettings((prev) => ({
         ...prev,
@@ -1098,28 +1182,278 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
           {/* Active Tool Panel Content */}
           <div className="p-4 sm:p-5 space-y-4 overflow-y-auto max-h-[34vh] lg:max-h-none flex-1">
             {editorTab === 'crop' && (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 <p className="text-xs text-[#7A8495] leading-relaxed">
-                  Geser keempat titik biru tepat ke sudut kertas untuk meluruskan perspektif dokumen secara otomatis.
+                  Geser keempat titik biru tepat ke sudut kertas untuk meluruskan perspektif,
+                  lalu aktifkan Dewarp atau Smart Auto-Crop bila diperlukan.
                 </p>
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     disabled={detecting}
                     onClick={() => void runAutoCornerDetection(activeIndex, false)}
-                    className="btn-press flex items-center justify-center gap-2 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
+                    className="btn-press flex items-center justify-center gap-1.5 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
                   >
                     <Scan className="w-4 h-4" />
-                    Deteksi Otomatis
+                    Deteksi Sudut
                   </button>
                   <button
                     type="button"
-                    onClick={handleResetActiveTool}
-                    className="btn-press flex items-center justify-center gap-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2.5 text-xs font-medium text-[#172033] min-h-[42px]"
+                    onClick={() => {
+                      setCompareMode('split');
+                      setEditorTab('filters');
+                    }}
+                    className="btn-press flex items-center justify-center gap-1.5 rounded-xl border border-[#287FF5]/25 bg-white hover:bg-[#F4F8FF] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[42px]"
                   >
-                    Reset Crop
+                    <Columns2 className="w-4 h-4" />
+                    Pratinjau Hasil
                   </button>
                 </div>
+
+                {/* WP-05: Real Non-Linear Curved Page Dewarping */}
+                <div className="rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#172033]">
+                      Luruskan Lengkungan (Dewarp)
+                    </span>
+                    <span className="rounded-lg bg-white border border-[#E8EDF4] px-2 py-0.5 text-[10px] font-semibold text-[#287FF5]">
+                      {currentSettings.dewarp?.enabled
+                        ? currentSettings.dewarp.mode === 'manual'
+                          ? 'Manual'
+                          : 'Otomatis'
+                        : 'Nonaktif'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ['off', 'Nonaktif'],
+                        ['auto', 'Otomatis'],
+                        ['manual', 'Manual'],
+                      ] as const
+                    ).map(([modeId, label]) => {
+                      const active =
+                        modeId === 'off'
+                          ? !currentSettings.dewarp?.enabled
+                          : Boolean(currentSettings.dewarp?.enabled) &&
+                            currentSettings.dewarp?.mode === modeId;
+                      return (
+                        <button
+                          key={modeId}
+                          type="button"
+                          onClick={() =>
+                            updateCurrentSettings((prev) => ({
+                              ...prev,
+                              dewarp:
+                                modeId === 'off'
+                                  ? { enabled: false, mode: 'off', strength: 100 }
+                                  : {
+                                      enabled: true,
+                                      mode: modeId,
+                                      strength: prev.dewarp?.strength ?? 100,
+                                      manualTopBow: prev.dewarp?.manualTopBow ?? 0.03,
+                                      manualBottomBow: prev.dewarp?.manualBottomBow ?? -0.02,
+                                    },
+                            }))
+                          }
+                          className={`btn-press rounded-xl py-1.5 text-[11px] font-semibold border transition-colors ${
+                            active
+                              ? 'border-[#287FF5] bg-[#287FF5] text-white'
+                              : 'border-[#E8EDF4] bg-white text-[#4B5565] hover:border-[#287FF5]/40'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {currentSettings.dewarp?.enabled && (
+                    <div className="space-y-2 pt-1">
+                      <label className="block space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-[#7A8495]">Kekuatan Dewarp</span>
+                          <span className="font-mono font-semibold text-[#172033]">
+                            {currentSettings.dewarp.strength}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={20}
+                          max={100}
+                          step={5}
+                          value={currentSettings.dewarp.strength}
+                          onChange={(e) =>
+                            updateCurrentSettings(
+                              (prev) => ({
+                                ...prev,
+                                dewarp: {
+                                  ...(prev.dewarp ?? { enabled: true, mode: 'auto', strength: 100 }),
+                                  strength: Number(e.target.value),
+                                },
+                              }),
+                              false
+                            )
+                          }
+                          className="w-full accent-[#287FF5]"
+                        />
+                      </label>
+
+                      {currentSettings.dewarp.mode === 'manual' && (
+                        <>
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-[#7A8495]">Lengkungan Atas</span>
+                              <span className="font-mono font-semibold text-[#172033]">
+                                {Math.round((currentSettings.dewarp.manualTopBow ?? 0) * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-10}
+                              max={10}
+                              step={1}
+                              value={Math.round((currentSettings.dewarp.manualTopBow ?? 0) * 100)}
+                              onChange={(e) =>
+                                updateCurrentSettings(
+                                  (prev) => ({
+                                    ...prev,
+                                    dewarp: {
+                                      ...(prev.dewarp ?? {
+                                        enabled: true,
+                                        mode: 'manual',
+                                        strength: 100,
+                                      }),
+                                      manualTopBow: Number(e.target.value) / 100,
+                                    },
+                                  }),
+                                  false
+                                )
+                              }
+                              className="w-full accent-[#287FF5]"
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-[11px]">
+                              <span className="text-[#7A8495]">Lengkungan Bawah</span>
+                              <span className="font-mono font-semibold text-[#172033]">
+                                {Math.round((currentSettings.dewarp.manualBottomBow ?? 0) * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-10}
+                              max={10}
+                              step={1}
+                              value={Math.round((currentSettings.dewarp.manualBottomBow ?? 0) * 100)}
+                              onChange={(e) =>
+                                updateCurrentSettings(
+                                  (prev) => ({
+                                    ...prev,
+                                    dewarp: {
+                                      ...(prev.dewarp ?? {
+                                        enabled: true,
+                                        mode: 'manual',
+                                        strength: 100,
+                                      }),
+                                      manualBottomBow: Number(e.target.value) / 100,
+                                    },
+                                  }),
+                                  false
+                                )
+                              }
+                              className="w-full accent-[#287FF5]"
+                            />
+                          </label>
+                        </>
+                      )}
+
+                      {currentGeometry && currentGeometry.dewarpStatus !== 'off' && (
+                        <p className="text-[11px] text-[#4B5565] leading-snug">
+                          {currentGeometry.dewarpReason}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* WP-07: Content-Safe Smart Auto-Crop */}
+                <div className="rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#172033]">
+                      Smart Auto-Crop (Anti Potong Isi)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCurrentSettings((prev) => ({
+                          ...prev,
+                          smartCrop: prev.smartCrop?.enabled
+                            ? { ...prev.smartCrop, enabled: false }
+                            : {
+                                enabled: true,
+                                marginPct: prev.smartCrop?.marginPct ?? 2.5,
+                                manualInsets: prev.smartCrop?.manualInsets,
+                              },
+                        }))
+                      }
+                      className={`btn-press rounded-lg px-2.5 py-1 text-[11px] font-semibold border ${
+                        currentSettings.smartCrop?.enabled
+                          ? 'border-[#25855A]/30 bg-[#EAF8F1] text-[#25855A]'
+                          : 'border-[#E8EDF4] bg-white text-[#7A8495]'
+                      }`}
+                    >
+                      {currentSettings.smartCrop?.enabled ? 'Aktif' : 'Nonaktif'}
+                    </button>
+                  </div>
+
+                  {currentSettings.smartCrop?.enabled && (
+                    <div className="space-y-2">
+                      <label className="block space-y-1">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-[#7A8495]">Margin Pelindung Teks/TTD</span>
+                          <span className="font-mono font-semibold text-[#172033]">
+                            {(currentSettings.smartCrop.marginPct ?? 2.5).toFixed(1)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.5}
+                          max={6}
+                          step={0.5}
+                          value={currentSettings.smartCrop.marginPct ?? 2.5}
+                          onChange={(e) =>
+                            updateCurrentSettings(
+                              (prev) => ({
+                                ...prev,
+                                smartCrop: {
+                                  ...(prev.smartCrop ?? { enabled: true, marginPct: 2.5 }),
+                                  marginPct: Number(e.target.value),
+                                },
+                              }),
+                              false
+                            )
+                          }
+                          className="w-full accent-[#287FF5]"
+                        />
+                      </label>
+                      {currentGeometry?.smartCropReason && (
+                        <p className="text-[11px] text-[#4B5565] leading-snug">
+                          {currentGeometry.smartCropReason}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleResetActiveTool}
+                  className="btn-press w-full flex items-center justify-center gap-2 rounded-xl border border-[#E8EDF4] bg-white hover:bg-[#F7F9FC] px-3 py-2 text-xs font-medium text-[#172033] min-h-[38px]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#7A8495]" />
+                  Pulihkan Batas Original
+                </button>
               </div>
             )}
 
@@ -1170,6 +1504,20 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
                     Flip H
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={deskewing}
+                  onClick={() => void handleAutoDeskewOrientation()}
+                  className="btn-press w-full flex items-center justify-center gap-2 rounded-xl bg-[#EAF3FF] hover:bg-[#dcebff] px-3 py-2.5 text-xs font-semibold text-[#287FF5] min-h-[40px] disabled:opacity-50"
+                >
+                  {deskewing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-4 h-4" />
+                  )}
+                  Luruskan Kemiringan Otomatis
+                </button>
 
                 <label className="block space-y-1.5">
                   <div className="flex items-center justify-between text-xs">

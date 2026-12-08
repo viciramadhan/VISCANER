@@ -2,10 +2,12 @@ import {
   DEFAULT_ADJUSTMENTS,
   type AdaptiveCvParams,
   type FilterMode,
+  type GeometryReconstructionReport,
   type ImageAdjustments,
   type PageEditSettings,
 } from '../types/document';
 import { loadImageElement } from './cameraService';
+import { applySmartCropCanvas, dewarpDocumentCanvas } from './documentGeometryService';
 import {
   applyAdaptiveRestorationPipeline,
   processDocumentPixels,
@@ -221,21 +223,25 @@ export interface RenderPageResult {
   dataUrl: string;
   width: number;
   height: number;
+  geometryReport?: GeometryReconstructionReport;
 }
 
 /**
- * Full professional non-destructive document rendering pipeline:
- * 1. Controlled downscale to safe maxSide
- * 2. 4-corner homography perspective warp (inverse bilinear mapping)
- * 3. Rotation, fine deskew & horizontal flip
- * 4. Off-main-thread Web Worker pixel scan engine (6 scan modes OR adaptive Hybrid restoration)
- * 5. High-quality JPEG export + immediate canvas memory release
+ * Full professional non-destructive document rendering pipeline (WP-02..WP-07):
+ * 1. Controlled downscale to safe maxSide (never artificially upscales)
+ * 2. WP-06: 4-corner homography perspective warp (Zhang-He ratio recovery + sharp sampling)
+ * 3. WP-06: Rotation, fine deskew & horizontal flip
+ * 4. WP-05: Real non-linear curved/folded page dewarping with honest fallback verification
+ * 5. WP-07: Content-safe smart auto-crop with hard margin protection for text/stamps/signatures
+ * 6. Off-main-thread Web Worker pixel scan engine (6 scan modes OR adaptive Hybrid restoration)
+ * 7. Digital signature baking + high-quality JPEG export + immediate canvas memory release
  */
 export async function renderProcessedDocument(
   originalImageSrc: string,
   settings: PageEditSettings,
   options: { maxSide?: number; quality?: number } = {}
 ): Promise<RenderPageResult> {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const { maxSide = 2100, quality = 0.91 } = options;
   const img = await loadImageElement(originalImageSrc);
 
@@ -243,6 +249,8 @@ export async function renderProcessedDocument(
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = Math.max(1, Math.round(img.naturalWidth * srcScale));
   srcCanvas.height = Math.max(1, Math.round(img.naturalHeight * srcScale));
+  const sourceWidth = srcCanvas.width;
+  const sourceHeight = srcCanvas.height;
   const srcCtx = srcCanvas.getContext('2d');
   if (!srcCtx) {
     throw new Error('Gagal menginisialisasi Canvas pemrosesan gambar.');
@@ -252,12 +260,14 @@ export async function renderProcessedDocument(
   srcCtx.drawImage(img, 0, 0, srcCanvas.width, srcCanvas.height);
 
   let working: HTMLCanvasElement = srcCanvas;
+  let perspectiveApplied = false;
   try {
     if (settings.applyPerspective) {
       const warped = warpPerspectiveDocument(srcCanvas, settings.corners, maxSide);
       srcCanvas.width = 0;
       srcCanvas.height = 0;
       working = warped;
+      perspectiveApplied = true;
     }
 
     const transformed = rotateAndFlipCanvas(
@@ -270,6 +280,22 @@ export async function renderProcessedDocument(
       working.width = 0;
       working.height = 0;
       working = transformed;
+    }
+
+    // WP-05: Real non-linear curved/folded page dewarping
+    const dewarpOut = dewarpDocumentCanvas(working, settings.dewarp);
+    if (dewarpOut.canvas !== working) {
+      working.width = 0;
+      working.height = 0;
+      working = dewarpOut.canvas;
+    }
+
+    // WP-07: Content-safe smart auto-crop & margin protection
+    const cropOut = applySmartCropCanvas(working, settings.smartCrop);
+    if (cropOut.canvas !== working) {
+      working.width = 0;
+      working.height = 0;
+      working = cropOut.canvas;
     }
 
     await applyDocumentFilterAsync(
@@ -286,8 +312,28 @@ export async function renderProcessedDocument(
     const width = working.width;
     const height = working.height;
     const dataUrl = working.toDataURL('image/jpeg', quality);
+    const elapsedMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0
+    );
 
-    return { dataUrl, width, height };
+    const geometryReport: GeometryReconstructionReport = {
+      perspectiveApplied,
+      dewarpApplied: dewarpOut.result.applied,
+      dewarpStatus: dewarpOut.result.status,
+      dewarpReason: dewarpOut.result.reason,
+      dewarpCurvatureScore: dewarpOut.result.beforeCurvature.curvatureScore,
+      smartCropApplied: cropOut.analysis.applied,
+      smartCropInsets: cropOut.analysis.insets,
+      smartCropReason: cropOut.analysis.reason,
+      contentProtected: cropOut.analysis.contentProtected,
+      sourceWidth,
+      sourceHeight,
+      outputWidth: width,
+      outputHeight: height,
+      elapsedMs,
+    };
+
+    return { dataUrl, width, height, geometryReport };
   } finally {
     working.width = 0;
     working.height = 0;

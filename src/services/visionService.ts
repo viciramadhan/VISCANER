@@ -165,8 +165,8 @@ export function evaluateDocumentQuadPlausibility(corners: CornerPoints): QuadPla
     }
     const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (len1 * len2)));
     const deg = (Math.acos(cos) * 180) / Math.PI;
-    // Allow steeper side-angle perspective trapezoids (34..146 deg) while blocking acute slivers
-    if (deg < 34 || deg > 146) {
+    // Allow steep side-angle perspective trapezoids (28..152 deg) while blocking acute slivers
+    if (deg < 28 || deg > 152) {
       return { valid: false, score: 0, area, reason: 'Sudut terlalu ekstrem dan berisiko memotong isi.' };
     }
     anglePenalty += Math.abs(90 - deg) / 90;
@@ -179,7 +179,7 @@ export function evaluateDocumentQuadPlausibility(corners: CornerPoints): QuadPla
   const leftLen = sideLengths[3];
   const horizRatio = Math.max(topLen, bottomLen) / Math.max(1e-4, Math.min(topLen, bottomLen));
   const vertRatio = Math.max(leftLen, rightLen) / Math.max(1e-4, Math.min(leftLen, rightLen));
-  if (horizRatio > 2.6 || vertRatio > 2.6) {
+  if (horizRatio > 3.0 || vertRatio > 3.0) {
     return { valid: false, score: 0, area, reason: 'Rasio sisi berhadapan tidak proporsional.' };
   }
 
@@ -1617,6 +1617,172 @@ export function estimateRectifiedDimensions(
   };
 }
 
+function cubicCatmullRomWeights(t: number): [number, number, number, number] {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return [
+    -0.5 * t + t2 - 0.5 * t3,
+    1 - 2.5 * t2 + 1.5 * t3,
+    0.5 * t + 2 * t2 - 1.5 * t3,
+    -0.5 * t2 + 0.5 * t3,
+  ];
+}
+
+/**
+ * Pure RGBA homography perspective rectification (WP-06):
+ * - Preserves true document aspect ratio via Zhang-He (2007) projective recovery
+ * - Uses clamped Catmull-Rom bicubic sampling for sharp small text/tables (<= 2.6MP)
+ *   and fast bilinear sampling on ultra-high-resolution captures to keep Android RAM/CPU bounded
+ * - Never artificially upscales resolution beyond native source edge pixel density
+ */
+export function warpPerspectiveRgba(
+  srcData: Uint8ClampedArray,
+  sw: number,
+  sh: number,
+  corners: CornerPoints,
+  maxOutputSide = 2200
+): {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+  aspectRatio: number;
+  usedProjectiveRecovery: boolean;
+  interpolation: 'bicubic' | 'bilinear';
+} {
+  const check = validateQuadCorners(corners);
+  if (!check.valid) {
+    throw new Error(check.reason || 'Koordinat sudut tidak valid untuk koreksi perspektif.');
+  }
+
+  const tl: [number, number] = [corners.topLeft.x * sw, corners.topLeft.y * sh];
+  const tr: [number, number] = [corners.topRight.x * sw, corners.topRight.y * sh];
+  const br: [number, number] = [corners.bottomRight.x * sw, corners.bottomRight.y * sh];
+  const bl: [number, number] = [corners.bottomLeft.x * sw, corners.bottomLeft.y * sh];
+
+  const dims = estimateRectifiedDimensions(corners, sw, sh, maxOutputSide);
+  const { outW, outH } = dims;
+  const dstData = new Uint8ClampedArray(outW * outH * 4);
+
+  const H = computeHomography(
+    [tl, tr, br, bl],
+    [
+      [0, 0],
+      [outW - 1, 0],
+      [outW - 1, outH - 1],
+      [0, outH - 1],
+    ]
+  );
+
+  const h0 = H[0],
+    h1 = H[1],
+    h2 = H[2];
+  const h3 = H[3],
+    h4 = H[4],
+    h5 = H[5];
+  const h6 = H[6],
+    h7 = H[7];
+
+  const maxSx = sw - 1.0001;
+  const maxSy = sh - 1.0001;
+  const useBicubic = outW * outH <= 2_600_000 && sw >= 8 && sh >= 8;
+
+  if (useBicubic) {
+    const swM1 = sw - 1;
+    const shM1 = sh - 1;
+    for (let y = 0; y < outH; y++) {
+      const rowOffset = y * outW;
+      for (let x = 0; x < outW; x++) {
+        const denom = h6 * x + h7 * y + 1;
+        const rawSx = (h0 * x + h1 * y + h2) / denom;
+        const rawSy = (h3 * x + h4 * y + h5) / denom;
+
+        const sx = rawSx < 0 ? 0 : rawSx > maxSx ? maxSx : rawSx;
+        const sy = rawSy < 0 ? 0 : rawSy > maxSy ? maxSy : rawSy;
+
+        const ix = sx | 0;
+        const iy = sy | 0;
+        const wx = cubicCatmullRomWeights(sx - ix);
+        const wy = cubicCatmullRomWeights(sy - iy);
+
+        let r = 0;
+        let g = 0;
+        let b = 0;
+        for (let m = -1; m <= 2; m++) {
+          const py = iy + m;
+          const cy = py < 0 ? 0 : py > shM1 ? shM1 : py;
+          const wyM = wy[m + 1];
+          const srcRow = cy * sw;
+          for (let n = -1; n <= 2; n++) {
+            const px = ix + n;
+            const cx = px < 0 ? 0 : px > swM1 ? swM1 : px;
+            const w = wyM * wx[n + 1];
+            const idx = (srcRow + cx) * 4;
+            r += srcData[idx] * w;
+            g += srcData[idx + 1] * w;
+            b += srcData[idx + 2] * w;
+          }
+        }
+
+        const dstIdx = (rowOffset + x) * 4;
+        dstData[dstIdx] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
+        dstData[dstIdx + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
+        dstData[dstIdx + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+        dstData[dstIdx + 3] = 255;
+      }
+    }
+  } else {
+    for (let y = 0; y < outH; y++) {
+      for (let x = 0; x < outW; x++) {
+        const denom = h6 * x + h7 * y + 1;
+        const rawSx = (h0 * x + h1 * y + h2) / denom;
+        const rawSy = (h3 * x + h4 * y + h5) / denom;
+
+        // BORDER_REPLICATE clamping avoids thin artificial white halo seams at paper edges
+        const sx = rawSx < 0 ? 0 : rawSx > maxSx ? maxSx : rawSx;
+        const sy = rawSy < 0 ? 0 : rawSy > maxSy ? maxSy : rawSy;
+
+        const dstIdx = (y * outW + x) * 4;
+        const x0 = sx | 0;
+        const y0 = sy | 0;
+        const fx = sx - x0;
+        const fy = sy - y0;
+        const w00 = (1 - fx) * (1 - fy);
+        const w10 = fx * (1 - fy);
+        const w01 = (1 - fx) * fy;
+        const w11 = fx * fy;
+
+        const i00 = (y0 * sw + x0) * 4;
+        const i10 = i00 + 4;
+        const i01 = i00 + sw * 4;
+        const i11 = i01 + 4;
+
+        dstData[dstIdx] =
+          srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
+        dstData[dstIdx + 1] =
+          srcData[i00 + 1] * w00 +
+          srcData[i10 + 1] * w10 +
+          srcData[i01 + 1] * w01 +
+          srcData[i11 + 1] * w11;
+        dstData[dstIdx + 2] =
+          srcData[i00 + 2] * w00 +
+          srcData[i10 + 2] * w10 +
+          srcData[i01 + 2] * w01 +
+          srcData[i11 + 2] * w11;
+        dstData[dstIdx + 3] = 255;
+      }
+    }
+  }
+
+  return {
+    data: dstData,
+    width: outW,
+    height: outH,
+    aspectRatio: dims.aspectRatio,
+    usedProjectiveRecovery: dims.usedProjectiveRecovery,
+    interpolation: useBicubic ? 'bicubic' : 'bilinear',
+  };
+}
+
 export function warpPerspectiveDocument(
   sourceCanvas: HTMLCanvasElement,
   corners: CornerPoints,
@@ -1691,72 +1857,9 @@ export function warpPerspectiveDocument(
   if (!srcCtx || !dstCtx) return outCanvas;
 
   const srcData = srcCtx.getImageData(0, 0, sw, sh).data;
-  const dstImg = dstCtx.createImageData(outW, outH);
-  const dstData = dstImg.data;
-
-  const H = computeHomography(
-    [tl, tr, br, bl],
-    [
-      [0, 0],
-      [outW - 1, 0],
-      [outW - 1, outH - 1],
-      [0, outH - 1],
-    ]
-  );
-
-  const h0 = H[0],
-    h1 = H[1],
-    h2 = H[2];
-  const h3 = H[3],
-    h4 = H[4],
-    h5 = H[5];
-  const h6 = H[6],
-    h7 = H[7];
-
-  const maxSx = sw - 1.0001;
-  const maxSy = sh - 1.0001;
-
-  for (let y = 0; y < outH; y++) {
-    for (let x = 0; x < outW; x++) {
-      const denom = h6 * x + h7 * y + 1;
-      const rawSx = (h0 * x + h1 * y + h2) / denom;
-      const rawSy = (h3 * x + h4 * y + h5) / denom;
-
-      // BORDER_REPLICATE clamping avoids thin artificial white halo seams at paper edges
-      const sx = rawSx < 0 ? 0 : rawSx > maxSx ? maxSx : rawSx;
-      const sy = rawSy < 0 ? 0 : rawSy > maxSy ? maxSy : rawSy;
-
-      const dstIdx = (y * outW + x) * 4;
-      const x0 = sx | 0;
-      const y0 = sy | 0;
-      const fx = sx - x0;
-      const fy = sy - y0;
-      const w00 = (1 - fx) * (1 - fy);
-      const w10 = fx * (1 - fy);
-      const w01 = (1 - fx) * fy;
-      const w11 = fx * fy;
-
-      const i00 = (y0 * sw + x0) * 4;
-      const i10 = i00 + 4;
-      const i01 = i00 + sw * 4;
-      const i11 = i01 + 4;
-
-      dstData[dstIdx] =
-        srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
-      dstData[dstIdx + 1] =
-        srcData[i00 + 1] * w00 +
-        srcData[i10 + 1] * w10 +
-        srcData[i01 + 1] * w01 +
-        srcData[i11 + 1] * w11;
-      dstData[dstIdx + 2] =
-        srcData[i00 + 2] * w00 +
-        srcData[i10 + 2] * w10 +
-        srcData[i01 + 2] * w01 +
-        srcData[i11 + 2] * w11;
-      dstData[dstIdx + 3] = 255;
-    }
-  }
-
+  const warped = warpPerspectiveRgba(srcData, sw, sh, corners, maxOutputSide);
+  const dstImg = dstCtx.createImageData(warped.width, warped.height);
+  dstImg.data.set(warped.data);
   dstCtx.putImageData(dstImg, 0, 0);
   return outCanvas;
 }
