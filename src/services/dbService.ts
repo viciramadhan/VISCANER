@@ -160,10 +160,16 @@ export function resolveSuggestedDocumentName(
 
 export function estimateDocumentBytes(
   doc: Pick<ScannedDocument, 'pages' | 'ocrText' | 'name'> & {
+    editedOcrText?: string;
+    rawOcrText?: string;
     pdfMetadata?: { importedPdfDataUrl?: string };
   }
 ): number {
-  let bytes = (doc.name?.length ?? 0) * 2 + (doc.ocrText?.length ?? 0) * 2;
+  let bytes =
+    (doc.name?.length ?? 0) * 2 +
+    (doc.ocrText?.length ?? 0) * 2 +
+    (doc.editedOcrText?.length ?? 0) * 2 +
+    (doc.rawOcrText?.length ?? 0) * 2;
   for (const p of doc.pages) {
     // Base64 strings represent ~0.75 bytes per char
     bytes += Math.round((p.originalImage?.length ?? 0) * 0.75);
@@ -178,6 +184,7 @@ export function estimateDocumentBytes(
 
 /**
  * Ensures documents saved under V1.0 schema are seamlessly hydrated with V2.0 defaults.
+ * Preserves WP-04 non-destructive fields (editedOcrText, rawOcrText, ocrReviewedAt, intelligence).
  */
 export function normalizeDocumentRecord(raw: ScannedDocument): ScannedDocument {
   const pages = Array.isArray(raw.pages)
@@ -195,10 +202,11 @@ export function normalizeDocumentRecord(raw: ScannedDocument): ScannedDocument {
       }))
     : [];
 
+  const activeOcrSample = (raw.editedOcrText || raw.ocrText || raw.rawOcrText || '').trim();
   const derivedOcrStatus =
     raw.ocrStatus ??
-    (raw.ocrText?.trim()
-      ? raw.ocrText.includes('[TIDAK TERBACA]') || raw.ocrText.includes('[tidak terbaca]')
+    (activeOcrSample
+      ? activeOcrSample.includes('[TIDAK TERBACA]') || activeOcrSample.includes('[tidak terbaca]')
         ? 'Partially Readable'
         : 'Completed'
       : 'Not Run');

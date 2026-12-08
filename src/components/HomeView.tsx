@@ -14,6 +14,7 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
+import { searchDocumentsSmart } from '../services/documentIntelligenceService';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import type {
   DocumentFolder,
@@ -94,19 +95,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
     return map;
   }, [folders]);
 
-  const filteredDocs = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = activeDocuments.filter((doc) => {
-      if (!q) return true;
-      return (
-        doc.name.toLowerCase().includes(q) ||
-        doc.ocrText.toLowerCase().includes(q) ||
-        doc.category.toLowerCase().includes(q) ||
-        doc.tags.some((t) => t.toLowerCase().includes(q))
-      );
-    });
-    return [...list].sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [activeDocuments, query]);
+  const { filteredDocs, matchHintMap } = useMemo(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      return {
+        filteredDocs: [...activeDocuments].sort((a, b) => b.updatedAt - a.updatedAt),
+        matchHintMap: new Map<string, string>(),
+      };
+    }
+    const results = searchDocumentsSmart(activeDocuments, trimmed, { folderMap });
+    const hints = new Map<string, string>();
+    for (const res of results) {
+      const firstMatch = res.matchedFields[0];
+      if (firstMatch) {
+        hints.set(res.doc.id, `Cocok (${firstMatch.label}): ${firstMatch.snippet}`);
+      }
+    }
+    return {
+      filteredDocs: results.map((r) => r.doc),
+      matchHintMap: hints,
+    };
+  }, [activeDocuments, folderMap, query]);
 
   const groupedDocs = useMemo(() => groupDocumentsByDate(filteredDocs), [filteredDocs]);
 
@@ -229,7 +238,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           value={query}
           onChange={setQuery}
           inputRef={searchInputRef}
-          placeholder={t.searchPlaceholder}
+          placeholder="Cari nama, no. dokumen, perusahaan, tanggal, atau teks OCR..."
           className="w-full lg:max-w-sm"
         />
       </div>
@@ -338,6 +347,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         key={doc.id}
                         doc={doc}
                         folderName={doc.folderId ? folderMap.get(doc.folderId) : undefined}
+                        searchMatchHint={matchHintMap.get(doc.id)}
                         onOpen={onOpenDocument}
                         onRename={onRenameDocument}
                         onDuplicate={onDuplicateDocument}
@@ -355,6 +365,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         doc={doc}
                         viewMode="grid"
                         folderName={doc.folderId ? folderMap.get(doc.folderId) : undefined}
+                        searchMatchHint={matchHintMap.get(doc.id)}
                         onOpen={onOpenDocument}
                         onRename={onRenameDocument}
                         onDuplicate={onDuplicateDocument}

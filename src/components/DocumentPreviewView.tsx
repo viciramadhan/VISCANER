@@ -6,12 +6,14 @@ import {
   ArrowUp,
   Camera,
   Check,
+  CheckCircle2,
   Copy,
   CopyPlus,
   Download,
   Eraser,
   Eye,
   FileDown,
+  FileSpreadsheet,
   FileText,
   FileType2,
   Image as ImageIcon,
@@ -24,10 +26,12 @@ import {
   Plus,
   Printer,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScanText,
   Search,
   Share2,
+  ShieldCheck,
   Sparkles,
   Stamp,
   Star,
@@ -39,6 +43,14 @@ import {
 } from 'lucide-react';
 import { createThumbnailDataUrl } from '../services/cameraService';
 import { generateId, mapDocTypeToCategory } from '../services/dbService';
+import {
+  analyzeDocumentIntelligence,
+  collectDocumentTables,
+  DOCUMENT_TYPE_LABELS_ID,
+  ENTITY_LABELS_ID,
+  getActiveDocumentOcrText,
+  hasUserOcrEdits,
+} from '../services/documentIntelligenceService';
 import { renderProcessedDocument } from '../services/imageProcessor';
 import {
   EXPORT_RESOLUTION_PRESETS,
@@ -131,10 +143,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [rotatingPageId, setRotatingPageId] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
 
-  // OCR & AI state (WP-03 Hybrid ML Kit Local + Gemini AI)
-  const [ocrViewMode, setOcrViewMode] = useState<'structured' | 'raw'>('structured');
+  // OCR & Document Intelligence state (WP-03 Hybrid + WP-04 Non-Destructive Review)
+  const [ocrViewMode, setOcrViewMode] = useState<'edited' | 'original' | 'raw'>('edited');
   const [ocrEnginePref, setOcrEnginePref] = useState<OcrEnginePreference>('auto');
-  const [ocrEditDraft, setOcrEditDraft] = useState(doc.ocrText);
+  const [ocrEditDraft, setOcrEditDraft] = useState(() => getActiveDocumentOcrText(doc));
   const [ocrSavePending, setOcrSavePending] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrProgressLabel, setOcrProgressLabel] = useState('');
@@ -145,7 +157,10 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   const [cleanupLoading, setCleanupLoading] = useState(false);
   const [ocrSearchQuery, setOcrSearchQuery] = useState('');
   const [copiedText, setCopiedText] = useState(false);
+  const [copiedFieldKey, setCopiedFieldKey] = useState<string | null>(null);
   const [geminiConsentOpen, setGeminiConsentOpen] = useState(false);
+  const [cleanupConsentOpen, setCleanupConsentOpen] = useState(false);
+  const [summaryConsentOpen, setSummaryConsentOpen] = useState(false);
   const localMlKitReady = ocrService.isLocalMlKitAvailable();
 
   const ocrAbortRef = useRef<AbortController | null>(null);
@@ -206,6 +221,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     [profile.customCategories]
   );
 
+  const persistEditedOcr = useCallback(
+    (nextText: string) => {
+      const current = latestDocRef.current;
+      const matchesOriginal = nextText === (current.ocrText || '');
+      const nextDoc: ScannedDocument = {
+        ...current,
+        editedOcrText: matchesOriginal ? undefined : nextText,
+        ocrEditedAt: matchesOriginal ? undefined : Date.now(),
+      };
+      nextDoc.intelligence = analyzeDocumentIntelligence(nextDoc);
+      void onUpdateDocument(nextDoc);
+    },
+    [onUpdateDocument]
+  );
+
   const flushOcrDraft = useCallback(() => {
     if (ocrDebounceRef.current !== null) {
       window.clearTimeout(ocrDebounceRef.current);
@@ -215,19 +245,21 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     if (pending !== null) {
       pendingOcrDraftRef.current = null;
       setOcrSavePending(false);
-      if (pending !== latestDocRef.current.ocrText) {
-        void onUpdateDocument({ ...latestDocRef.current, ocrText: pending });
+      if (pending !== getActiveDocumentOcrText(latestDocRef.current)) {
+        persistEditedOcr(pending);
       }
     }
-  }, [onUpdateDocument]);
+  }, [persistEditedOcr]);
+
+  const activeDocOcrText = getActiveDocumentOcrText(doc);
 
   useEffect(() => {
-    if (pendingOcrDraftRef.current === null || doc.ocrText === pendingOcrDraftRef.current) {
-      setOcrEditDraft(doc.ocrText);
+    if (pendingOcrDraftRef.current === null || activeDocOcrText === pendingOcrDraftRef.current) {
+      setOcrEditDraft(activeDocOcrText);
       pendingOcrDraftRef.current = null;
       setOcrSavePending(false);
     }
-  }, [doc.id, doc.ocrText]);
+  }, [doc.id, activeDocOcrText]);
 
   useEffect(() => {
     return () => {
@@ -236,12 +268,12 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         ocrDebounceRef.current = null;
       }
       const pending = pendingOcrDraftRef.current;
-      if (pending !== null && pending !== latestDocRef.current.ocrText) {
+      if (pending !== null && pending !== getActiveDocumentOcrText(latestDocRef.current)) {
         pendingOcrDraftRef.current = null;
-        void onUpdateDocument({ ...latestDocRef.current, ocrText: pending });
+        persistEditedOcr(pending);
       }
     };
-  }, [onUpdateDocument]);
+  }, [persistEditedOcr]);
 
   useEffect(() => {
     return () => {
@@ -442,18 +474,29 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
             ? 'Completed'
             : 'Failed';
 
-      await onUpdateDocument({
+      const nextDocBase: ScannedDocument = {
         ...latestDocRef.current,
         pages: updatedPages,
         ocrText: combinedStructured,
         rawOcrText: combinedRaw,
+        editedOcrText: undefined,
+        ocrEditedAt: undefined,
+        ocrReviewedAt: undefined,
         ocrStatus: overallOcrStatus,
         documentType: detectedType,
+      };
+      const localIntelligence = analyzeDocumentIntelligence(nextDocBase);
+      const nextDoc: ScannedDocument = {
+        ...nextDocBase,
+        documentType: detectedType || localIntelligence.classifiedType,
         category:
           doc.category === 'Personal' || doc.category === 'Other'
-            ? mapDocTypeToCategory(detectedType)
+            ? mapDocTypeToCategory(detectedType || localIntelligence.classifiedType)
             : doc.category,
-      });
+        intelligence: localIntelligence,
+      };
+
+      await onUpdateDocument(nextDoc);
 
       if (!mountedRef.current) return;
       setOcrProgressPct(100);
@@ -499,21 +542,28 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   };
 
   const handleRunSummary = async () => {
-    const sourceText = doc.ocrText?.trim() || doc.rawOcrText?.trim();
+    flushOcrDraft();
+    const sourceText = getActiveDocumentOcrText(latestDocRef.current).trim();
     if (!sourceText) {
-      onToast('Jalankan AI OCR terlebih dahulu sebelum membuat ringkasan.', 'info');
+      onToast('Jalankan OCR terlebih dahulu sebelum membuat ringkasan AI.', 'info');
       return;
     }
+    setSummaryConsentOpen(false);
     setSummaryLoading(true);
     setActiveTab('summary');
     try {
-      const result = await ocrService.summarizeDocument(sourceText, doc.name, doc.documentType);
+      const current = latestDocRef.current;
+      const result = await ocrService.summarizeDocument(
+        sourceText,
+        current.name,
+        current.documentType || intelligence.classifiedType
+      );
       await onUpdateDocument({
-        ...doc,
+        ...current,
         aiSummary: result,
-        documentType: result.documentType || doc.documentType,
+        documentType: result.documentType || current.documentType,
       });
-      onToast('Ringkasan AI berhasil dibuat.', 'success');
+      onToast('Ringkasan AI Gemini berhasil dibuat.', 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Gagal membuat ringkasan AI.', 'error');
     } finally {
@@ -522,16 +572,25 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
   };
 
   const handleRunCleanup = async () => {
-    const sourceText = ocrEditDraft.trim() || doc.ocrText?.trim();
+    const sourceText = ocrEditDraft.trim() || getActiveDocumentOcrText(doc).trim();
     if (!sourceText) return;
+    setCleanupConsentOpen(false);
     flushOcrDraft();
     setCleanupLoading(true);
     try {
       const cleaned = await ocrService.cleanupOcrText(sourceText);
       setOcrEditDraft(cleaned);
       pendingOcrDraftRef.current = null;
-      await onUpdateDocument({ ...doc, ocrText: cleaned });
-      onToast('Teks OCR berhasil dirapikan.', 'success');
+      setOcrViewMode('edited');
+      const current = latestDocRef.current;
+      const updatedDoc: ScannedDocument = {
+        ...current,
+        editedOcrText: cleaned,
+        ocrEditedAt: Date.now(),
+      };
+      updatedDoc.intelligence = analyzeDocumentIntelligence(updatedDoc);
+      await onUpdateDocument(updatedDoc);
+      onToast('Teks hasil edit dirapikan (teks OCR asli & RAW tetap utuh).', 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Gagal merapikan teks OCR.', 'error');
     } finally {
@@ -539,8 +598,61 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     }
   };
 
+  const handleRevertOcrEdits = async () => {
+    if (ocrDebounceRef.current !== null) {
+      window.clearTimeout(ocrDebounceRef.current);
+      ocrDebounceRef.current = null;
+    }
+    pendingOcrDraftRef.current = null;
+    setOcrSavePending(false);
+    const originalText = doc.ocrText || doc.rawOcrText || '';
+    setOcrEditDraft(originalText);
+    const nextDoc: ScannedDocument = {
+      ...latestDocRef.current,
+      editedOcrText: undefined,
+      ocrEditedAt: undefined,
+    };
+    nextDoc.intelligence = analyzeDocumentIntelligence(nextDoc);
+    await onUpdateDocument(nextDoc);
+    onToast('Dikembalikan ke teks asli hasil OCR.', 'success');
+  };
+
+  const handleMarkOcrReviewed = async () => {
+    flushOcrDraft();
+    const current = latestDocRef.current;
+    const nextDoc: ScannedDocument = {
+      ...current,
+      ocrReviewedAt: Date.now(),
+    };
+    nextDoc.intelligence = analyzeDocumentIntelligence(nextDoc);
+    await onUpdateDocument(nextDoc);
+    onToast('Hasil OCR ditandai sudah diperiksa.', 'success');
+  };
+
+  const handleApplySuggestedMetadata = async () => {
+    const current = latestDocRef.current;
+    const mergedTags = Array.from(
+      new Set([...current.tags, ...intelligence.suggestedTags])
+    ).slice(0, 10);
+    await onUpdateDocument({
+      ...current,
+      category: intelligence.suggestedCategory || current.category,
+      documentType: intelligence.classifiedType,
+      tags: mergedTags,
+      intelligence,
+    });
+    onToast(
+      `Kategori "${intelligence.suggestedCategory}" & tag lokal diterapkan.`,
+      'success'
+    );
+  };
+
   const activeDisplayedText =
-    ocrViewMode === 'raw' ? doc.rawOcrText || ocrEditDraft : ocrEditDraft;
+    ocrViewMode === 'raw'
+      ? doc.rawOcrText || doc.ocrText || ocrEditDraft
+      : ocrViewMode === 'original'
+        ? doc.ocrText || doc.rawOcrText || ''
+        : ocrEditDraft;
 
   const handleCopyText = async () => {
     if (!activeDisplayedText?.trim()) return;
@@ -551,6 +663,17 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
       window.setTimeout(() => setCopiedText(false), 1800);
     } catch {
       onToast('Tidak dapat menyalin teks di browser ini.', 'error');
+    }
+  };
+
+  const handleCopyEntityValue = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedFieldKey(key);
+      onToast('Nilai berhasil disalin.', 'success');
+      window.setTimeout(() => setCopiedFieldKey(null), 1500);
+    } catch {
+      onToast('Tidak dapat menyalin nilai di browser ini.', 'error');
     }
   };
 
@@ -738,7 +861,25 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
     }
   };
 
-  const smartFields = currentPage?.ocr?.structuredContent?.smartFields;
+  const intelligence = useMemo(
+    () => doc.intelligence ?? analyzeDocumentIntelligence(doc),
+    [doc]
+  );
+  const detectedTables = useMemo(() => collectDocumentTables(doc), [doc]);
+  const isOcrEditedByUser = hasUserOcrEdits(doc);
+  const hasAnyOcrText = Boolean(
+    ocrEditDraft.trim() || doc.ocrText?.trim() || doc.rawOcrText?.trim()
+  );
+  const entityEntries = useMemo(
+    () =>
+      (
+        Object.entries(intelligence.entities) as Array<
+          [keyof typeof ENTITY_LABELS_ID, string | undefined]
+        >
+      ).filter(([, val]) => Boolean(val && val.trim())),
+    [intelligence.entities]
+  );
+
   const searchMatchCount = useMemo(() => {
     const q = ocrSearchQuery.trim().toLowerCase();
     if (!q || !activeDisplayedText) return 0;
@@ -861,14 +1002,19 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
         </div>
       </header>
 
-      {/* Clean 3-Tab Switcher (Document | Extracted Text | AI Summary) */}
+      {/* Clean 3-Tab Switcher (Dokumen | Smart OCR | Inteligensi) */}
       <div className="bg-white border-b border-[#E8EDF4] px-4 py-2">
         <div className="max-w-3xl mx-auto grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#F2F5FA]">
           {(
             [
-              ['document', 'Document'],
-              ['text', 'Extracted Text'],
-              ['summary', 'AI Summary'],
+              ['document', 'Dokumen'],
+              [
+                'text',
+                intelligence.needsReview && !doc.ocrReviewedAt && hasAnyOcrText
+                  ? 'Smart OCR · Cek'
+                  : 'Smart OCR',
+              ],
+              ['summary', 'Inteligensi'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -1068,50 +1214,55 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: EXTRACTED TEXT (OCR) */}
+        {/* TAB 2: SMART OCR REVIEW (WP-04) */}
         {activeTab === 'text' && (
           <div className="space-y-4 animate-view-in max-w-3xl mx-auto">
             <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
                   <h2 className="font-display text-base font-bold text-[#172033]">
-                    Teks Hasil AI OCR
+                    Smart OCR Review
                   </h2>
-                  <p className="text-xs text-[#7A8495] flex flex-wrap items-center gap-1.5">
+                  <p className="text-xs text-[#7A8495] flex flex-wrap items-center gap-x-1.5 gap-y-1">
                     <span>
                       Status: <strong className="text-[#172033]">{doc.ocrStatus}</strong>
                     </span>
-                    {doc.documentType && (
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={
+                        isOcrEditedByUser ? 'font-semibold text-[#287FF5]' : 'text-[#4B5565]'
+                      }
+                    >
+                      {isOcrEditedByUser ? 'Diedit Pengguna' : 'Asli Hasil OCR'}
+                    </span>
+                    {doc.ocrReviewedAt && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span>{doc.documentType}</span>
+                        <span className="font-semibold text-[#25855A]">Terverifikasi</span>
                       </>
                     )}
                     {currentPage?.ocr?.engineUsed && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span
-                          className={`inline-flex items-center rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
-                            currentPage.ocr.engineUsed === 'mlkit-local'
-                              ? 'bg-[#EAF8F1] text-[#25855A]'
-                              : 'bg-[#EAF3FF] text-[#287FF5]'
-                          }`}
-                        >
+                        <span className="font-medium text-[#172033]">
                           {currentPage.ocr.engineUsed === 'mlkit-local'
                             ? 'ML Kit Lokal (Offline)'
                             : currentPage.ocr.engineUsed === 'mlkit+gemini'
                               ? 'ML Kit + Gemini AI'
-                              : 'Gemini AI'}
+                              : 'Gemini AI (Online)'}
                         </span>
                       </>
                     )}
                     {currentPage?.ocr?.confidence && (
-                      <span className="inline-flex items-center rounded-lg bg-[#F2F5FA] px-2 py-0.5 text-[10px] font-mono text-[#172033]">
-                        Mutu: {currentPage.ocr.confidence}
-                        {typeof currentPage.ocr.confidenceScore === 'number'
-                          ? ` (${Math.round(currentPage.ocr.confidenceScore * 100)}%)`
-                          : ''}
-                      </span>
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-[#4B5565]">
+                          Mutu {currentPage.ocr.confidence}
+                          {typeof currentPage.ocr.confidenceScore === 'number'
+                            ? ` (${Math.round(currentPage.ocr.confidenceScore * 100)}%)`
+                            : ''}
+                        </span>
+                      </>
                     )}
                   </p>
                 </div>
@@ -1123,7 +1274,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       value={ocrEnginePref}
                       disabled={ocrLoading}
                       onChange={(e) => setOcrEnginePref(e.target.value as OcrEnginePreference)}
-                      className="rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[36px]"
+                      className="rounded-xl border border-[#E8EDF4] bg-[#F7F9FC] px-2.5 py-2 text-xs font-semibold text-[#172033] min-h-[38px]"
                     >
                       <option value="auto">Otomatis (ML Kit + AI)</option>
                       <option value="local-mlkit">ML Kit Lokal (Offline)</option>
@@ -1137,35 +1288,38 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     onClick={() => void handleRunOcr(doc.pages.length > 1 ? 'all' : 'current')}
                   >
                     <ScanText className="w-3.5 h-3.5" />
-                    {doc.ocrText
+                    {hasAnyOcrText
                       ? 'Scan Ulang OCR'
                       : localMlKitReady && ocrEnginePref !== 'gemini-ai'
                         ? 'Jalankan OCR Lokal'
                         : 'Jalankan OCR'}
                   </PrimaryButton>
-                  {localMlKitReady && doc.ocrText && currentPage?.ocr?.engineUsed === 'mlkit-local' && (
-                    <SecondaryButton
-                      size="sm"
-                      disabled={ocrLoading}
-                      onClick={() => setGeminiConsentOpen(true)}
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-[#287FF5]" />
-                      Analisis AI Gemini
-                    </SecondaryButton>
-                  )}
-                  {doc.ocrText && (
+                  {localMlKitReady &&
+                    hasAnyOcrText &&
+                    currentPage?.ocr?.engineUsed === 'mlkit-local' && (
+                      <SecondaryButton
+                        size="sm"
+                        disabled={ocrLoading}
+                        onClick={() => setGeminiConsentOpen(true)}
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#287FF5]" />
+                        Analisis AI Gemini
+                      </SecondaryButton>
+                    )}
+                  {hasAnyOcrText && (
                     <SecondaryButton
                       size="sm"
                       loading={cleanupLoading}
-                      onClick={() => void handleRunCleanup()}
+                      onClick={() => setCleanupConsentOpen(true)}
                     >
                       <Wand2 className="w-3.5 h-3.5 text-[#287FF5]" />
-                      Rapikan Teks
+                      Rapikan AI
                     </SecondaryButton>
                   )}
                 </div>
               </div>
 
+              {/* Explicit Consent: Gemini AI Vision OCR */}
               {geminiConsentOpen && !ocrLoading && (
                 <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
                   <p className="font-semibold text-[#172033]">
@@ -1188,6 +1342,29 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       Setuju &amp; Analisis Gemini
                     </PrimaryButton>
                     <SecondaryButton size="sm" onClick={() => setGeminiConsentOpen(false)}>
+                      Batal
+                    </SecondaryButton>
+                  </div>
+                </div>
+              )}
+
+              {/* Explicit Consent: Gemini AI Text Cleanup */}
+              {cleanupConsentOpen && !cleanupLoading && (
+                <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+                  <p className="font-semibold text-[#172033]">
+                    Konfirmasi Rapikan Teks via Gemini AI (Online)
+                  </p>
+                  <p className="text-[#4B5565] leading-relaxed">
+                    Teks OCR akan dikirim ke Gemini AI secara online untuk merapikan pemenggalan
+                    paragraf tanpa mengubah angka/fakta. Hasilnya disimpan sebagai{' '}
+                    <strong>Edit Pengguna</strong> sehingga teks OCR asli &amp; RAW tetap utuh.
+                  </p>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <PrimaryButton size="sm" onClick={() => void handleRunCleanup()}>
+                      <Wand2 className="w-3.5 h-3.5" />
+                      Setuju &amp; Rapikan
+                    </PrimaryButton>
+                    <SecondaryButton size="sm" onClick={() => setCleanupConsentOpen(false)}>
                       Batal
                     </SecondaryButton>
                   </div>
@@ -1229,7 +1406,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#EB6464]" />
                     <div className="space-y-1 flex-1">
                       <p className="font-semibold text-[#7F1D1D]">
-                        AI OCR tidak dapat diproses saat ini
+                        OCR tidak dapat diproses saat ini
                       </p>
                       <p className="leading-relaxed">{ocrError}</p>
                       <p className="text-[11px] text-[#7F1D1D]/80">
@@ -1249,7 +1426,7 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                 </div>
               )}
 
-              {ocrEmptyNotice && !activeDisplayedText && !ocrLoading && !ocrError && (
+              {ocrEmptyNotice && !hasAnyOcrText && !ocrLoading && !ocrError && (
                 <div className="rounded-2xl bg-[#FFF8EB] border border-[#F5D08A] px-4 py-3 text-xs text-[#9A630A] space-y-1">
                   <p className="font-semibold">Tidak ada teks yang terdeteksi pada halaman ini.</p>
                   <p>
@@ -1259,25 +1436,81 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                 </div>
               )}
 
-              {/* RAW vs Structured Switch + Search + Copy/Export Actions */}
-              {activeDisplayedText && (
+              {/* WP-04 Review Flags: Parts that need user re-checking */}
+              {hasAnyOcrText && intelligence.reviewFlags.length > 0 && (
+                <div className="rounded-2xl border border-[#F5D08A]/80 bg-[#FFFBF2] px-4 py-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#8A5600]">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-[#D9822B]" />
+                      <span>
+                        Bagian Perlu Diperiksa Ulang ({intelligence.reviewFlags.length})
+                      </span>
+                    </div>
+                    {!doc.ocrReviewedAt && (
+                      <button
+                        type="button"
+                        onClick={() => void handleMarkOcrReviewed()}
+                        className="btn-press inline-flex items-center gap-1 rounded-xl border border-[#38B87C]/35 bg-white hover:bg-[#EAF8F1] px-2.5 py-1 text-[11px] font-semibold text-[#25855A] min-h-[32px]"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Tandai Sudah Diperiksa
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-[#7A6238] leading-relaxed">
+                    Bagian tidak terbaca atau berisiko salah baca tidak diubah secara otomatis.
+                    Periksa langsung pada kotak teks di bawah ini.
+                  </p>
+                  <ul className="space-y-1.5">
+                    {intelligence.reviewFlags.slice(0, 6).map((flag) => (
+                      <li
+                        key={flag.id}
+                        className="rounded-xl bg-white/90 border border-[#F5D08A]/50 px-3 py-2 text-xs space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#172033]">
+                            {flag.title}
+                            {flag.pageNumber ? ` (Hal. ${flag.pageNumber})` : ''}
+                          </span>
+                          <span className="font-mono text-[10px] text-[#9A630A]">
+                            {flag.severity === 'warning' ? 'Periksa' : 'Info'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#4B5565]">{flag.detail}</p>
+                        {flag.excerpt && (
+                          <p className="font-mono text-[11px] text-[#8A5600] bg-[#FFF8EB] rounded-lg px-2 py-1 truncate">
+                            {flag.excerpt}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Non-Destructive 3-Way Switch: User Edit vs Original Auto-OCR vs RAW Verbatim */}
+              {hasAnyOcrText && (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
                     <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#F2F5FA]">
                       {(
                         [
-                          ['structured', 'Structured'],
+                          ['edited', isOcrEditedByUser ? 'Edit Pengguna' : 'Teks Review'],
+                          ['original', 'OCR Asli'],
                           ['raw', 'RAW Verbatim'],
                         ] as const
                       ).map(([mode, label]) => (
                         <button
                           key={mode}
                           type="button"
-                          onClick={() => setOcrViewMode(mode)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-semibold min-h-[32px] ${
+                          onClick={() => {
+                            if (ocrViewMode === 'edited') flushOcrDraft();
+                            setOcrViewMode(mode);
+                          }}
+                          className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold min-h-[32px] whitespace-nowrap ${
                             ocrViewMode === mode
                               ? 'bg-white text-[#287FF5] shadow-xs'
-                              : 'text-[#7A8495]'
+                              : 'text-[#7A8495] hover:text-[#172033]'
                           }`}
                         >
                           {label}
@@ -1304,9 +1537,16 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
 
                   <textarea
                     value={activeDisplayedText}
-                    readOnly={ocrViewMode === 'raw'}
+                    readOnly={ocrViewMode !== 'edited'}
+                    aria-label={
+                      ocrViewMode === 'edited'
+                        ? 'Editor teks review OCR pengguna'
+                        : ocrViewMode === 'original'
+                          ? 'Teks asli hasil OCR (hanya baca)'
+                          : 'Teks RAW verbatim OCR (hanya baca)'
+                    }
                     onChange={(e) => {
-                      if (ocrViewMode === 'structured') {
+                      if (ocrViewMode === 'edited') {
                         const nextVal = e.target.value;
                         setOcrEditDraft(nextVal);
                         pendingOcrDraftRef.current = nextVal;
@@ -1320,29 +1560,63 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       }
                     }}
                     onBlur={() => {
-                      if (ocrViewMode === 'structured') {
+                      if (ocrViewMode === 'edited') {
                         flushOcrDraft();
                       }
                     }}
                     rows={12}
-                    className="w-full rounded-2xl border border-[#E8EDF4] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5] p-4 text-sm text-[#172033] leading-relaxed focus:outline-none"
+                    className={`w-full rounded-2xl border p-4 text-sm text-[#172033] leading-relaxed focus:outline-none ${
+                      ocrViewMode === 'edited'
+                        ? 'border-[#E8EDF4] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5]'
+                        : 'border-[#E8EDF4] bg-[#F2F5FA]/70 text-[#334155]'
+                    }`}
                   />
-                  {ocrViewMode === 'structured' && (
-                    <p className="text-[11px] text-[#7A8495]">
-                      {ocrSavePending
-                        ? 'Menyimpan perubahan teks OCR...'
-                        : 'Perubahan teks tersimpan otomatis di perangkat (teks RAW & gambar asli tetap utuh).'}
-                    </p>
-                  )}
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7A8495]">
+                    <span>
+                      {ocrViewMode === 'edited'
+                        ? ocrSavePending
+                          ? 'Menyimpan koreksi pengguna secara lokal...'
+                          : isOcrEditedByUser
+                            ? 'Koreksi pengguna tersimpan terpisah (teks OCR asli, RAW & gambar pindaian tetap utuh).'
+                            : 'Edit langsung di sini bila perlu koreksi — teks OCR asli tetap tersimpan terpisah.'
+                        : ocrViewMode === 'original'
+                          ? 'Hanya baca: teks asli hasil ekstraksi otomatis OCR sebelum diedit pengguna.'
+                          : 'Hanya baca: keluaran RAW verbatim langsung dari mesin OCR.'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {isOcrEditedByUser && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevertOcrEdits()}
+                          className="inline-flex items-center gap-1 font-semibold text-[#EB6464] hover:underline"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Pulihkan OCR Asli
+                        </button>
+                      )}
+                      {!doc.ocrReviewedAt && intelligence.reviewFlags.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleMarkOcrReviewed()}
+                          className="inline-flex items-center gap-1 font-semibold text-[#25855A] hover:underline"
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          Tandai Terverifikasi
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Seamless Document Workflow Actions */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
                     <SecondaryButton size="sm" onClick={() => void handleCopyText()}>
                       {copiedText ? (
                         <Check className="w-3.5 h-3.5 text-[#38B87C]" />
                       ) : (
                         <Copy className="w-3.5 h-3.5 text-[#287FF5]" />
                       )}
-                      {copiedText ? 'Tersalin' : 'Copy Text'}
+                      {copiedText ? 'Tersalin' : 'Salin Teks'}
                     </SecondaryButton>
                     <SecondaryButton
                       size="sm"
@@ -1351,7 +1625,9 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                           .then(() => onToast('Dokumen Word (.docx) berhasil disimpan.', 'success'))
                           .catch((err) =>
                             onToast(
-                              err instanceof Error ? err.message : 'Gagal menyimpan file Word (.docx).',
+                              err instanceof Error
+                                ? err.message
+                                : 'Gagal menyimpan file Word (.docx).',
                               'error'
                             )
                           );
@@ -1376,38 +1652,126 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                       <Download className="w-3.5 h-3.5 text-[#7A8495]" />
                       Unduh .TXT
                     </SecondaryButton>
+                    <SecondaryButton size="sm" onClick={() => setPdfModalOpen(true)}>
+                      <FileDown className="w-3.5 h-3.5 text-[#287FF5]" />
+                      Ekspor PDF
+                    </SecondaryButton>
                   </div>
                 </>
               )}
 
-              {!activeDisplayedText && !ocrLoading && (
+              {!hasAnyOcrText && !ocrLoading && (
                 <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-8 text-center space-y-2">
                   <ScanText className="w-8 h-8 text-[#287FF5] mx-auto" />
                   <p className="text-sm font-semibold text-[#172033]">
                     Belum ada teks yang diekstrak
                   </p>
                   <p className="text-xs text-[#7A8495]">
-                    Ketuk &ldquo;Jalankan AI OCR&rdquo; untuk membaca teks cetak, tabel, maupun struk pada dokumen ini.
+                    Ketuk &ldquo;Jalankan OCR&rdquo; untuk membaca teks cetak, tabel, maupun struk
+                    pada dokumen ini secara lokal maupun hybrid.
                   </p>
                 </div>
               )}
 
-              {/* Smart Extracted Fields if available */}
-              {smartFields && Object.values(smartFields).some(Boolean) && (
-                <div className="pt-3 border-t border-[#E8EDF4] space-y-2">
-                  <h3 className="text-xs font-semibold text-[#7A8495]">Informasi Terdeteksi</h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                    {Object.entries(smartFields)
-                      .filter(([, val]) => Boolean(val))
-                      .map(([k, val]) => (
+              {/* WP-04 Recognized Key Entities (Verbatim, Indonesian Labels, 1-Tap Copy) */}
+              {hasAnyOcrText && (
+                <div className="pt-4 border-t border-[#E8EDF4] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-[#172033]">
+                      Informasi Penting Terdeteksi (Ekstraksi Lokal)
+                    </h3>
+                    <span className="text-[11px] font-medium text-[#7A8495]">
+                      Jenis: <strong className="text-[#172033]">{DOCUMENT_TYPE_LABELS_ID[intelligence.classifiedType]}</strong>
+                    </span>
+                  </div>
+                  {entityEntries.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      {entityEntries.map(([key, val]) => (
                         <div
-                          key={k}
-                          className="rounded-xl bg-[#F7F9FC] border border-[#E8EDF4] px-3 py-2"
+                          key={key}
+                          className="rounded-xl bg-[#F7F9FC] border border-[#E8EDF4] px-3 py-2.5 flex items-start justify-between gap-2"
                         >
-                          <span className="text-[#7A8495] block capitalize">{k}</span>
-                          <span className="font-semibold text-[#172033]">{val}</span>
+                          <div className="min-w-0">
+                            <span className="text-[11px] text-[#7A8495] block">
+                              {ENTITY_LABELS_ID[key]}
+                            </span>
+                            <span className="font-semibold font-mono tabular-nums text-[#172033] break-words">
+                              {val}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyEntityValue(key, val || '')}
+                            aria-label={`Salin ${ENTITY_LABELS_ID[key]}`}
+                            className="shrink-0 p-1.5 rounded-lg text-[#7A8495] hover:text-[#287FF5] hover:bg-white"
+                          >
+                            {copiedFieldKey === key ? (
+                              <Check className="w-3.5 h-3.5 text-[#38B87C]" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                         </div>
                       ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#7A8495]">
+                      Belum ada nomor dokumen, tanggal, atau nominal terstruktur yang terdeteksi
+                      otomatis dari teks OCR.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* WP-04 Detected Tables Preview + Workflow to Scan to Excel */}
+              {detectedTables.length > 0 && (
+                <div className="pt-4 border-t border-[#E8EDF4] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-xs font-bold text-[#172033]">
+                      Tabel Terdeteksi ({detectedTables.length})
+                    </h3>
+                    {onOpenToolWorkspace && (
+                      <SecondaryButton
+                        size="sm"
+                        onClick={() => onOpenToolWorkspace('scan-to-excel')}
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-[#25855A]" />
+                        Olah di Scan ke Excel
+                      </SecondaryButton>
+                    )}
+                  </div>
+                  <div className="space-y-3">
+                    {detectedTables.slice(0, 3).map((tbl, tIdx) => (
+                      <div
+                        key={tIdx}
+                        className="rounded-2xl border border-[#E8EDF4] overflow-x-auto bg-[#F7F9FC]"
+                      >
+                        <div className="px-3 py-1.5 text-[11px] font-semibold text-[#7A8495] border-b border-[#E8EDF4]">
+                          Halaman {tbl.pageNumber}
+                          {tbl.table.title ? ` · ${tbl.table.title}` : ''} · {tbl.table.rows.length}{' '}
+                          baris
+                        </div>
+                        <table className="w-full text-xs border-collapse bg-white">
+                          <tbody>
+                            {tbl.table.rows.slice(0, 8).map((row, rIdx) => (
+                              <tr
+                                key={rIdx}
+                                className={rIdx === 0 ? 'bg-[#F2F5FA] font-semibold' : 'border-t border-[#E8EDF4]'}
+                              >
+                                {row.map((cell, cIdx) => (
+                                  <td
+                                    key={cIdx}
+                                    className="px-3 py-2 text-[#172033] font-mono tabular-nums whitespace-nowrap"
+                                  >
+                                    {cell}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
@@ -1415,38 +1779,196 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
           </div>
         )}
 
-        {/* TAB 3: AI SUMMARY */}
+        {/* TAB 3: DOCUMENT INTELLIGENCE (OFFLINE LOCAL) + AI SUMMARY (ONLINE WITH CONSENT) */}
         {activeTab === 'summary' && (
           <div className="space-y-4 animate-view-in max-w-3xl mx-auto">
-            <div className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-bold text-[#172033]">
-                    Ringkasan AI & Tindak Lanjut
-                  </h2>
+            {/* SECTION 1: LOCAL OFFLINE DOCUMENT INTELLIGENCE */}
+            <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#25855A] shrink-0" />
+                    <h2 className="font-display text-base font-bold text-[#172033]">
+                      Ekstraksi Otomatis Lokal
+                    </h2>
+                  </div>
                   <p className="text-xs text-[#7A8495]">
-                    Ringkasan otomatis poin penting, tanggal kunci, dan action items dari teks OCR.
+                    Offline di perangkat · Klasifikasi dokumen, informasi penting, dan struktur
+                    bacaan tanpa mengubah teks asli.
+                  </p>
+                </div>
+                {hasAnyOcrText && (
+                  <SecondaryButton size="sm" onClick={() => void handleApplySuggestedMetadata()}>
+                    <Tag className="w-3.5 h-3.5 text-[#287FF5]" />
+                    Terapkan Kategori &amp; Tag
+                  </SecondaryButton>
+                )}
+              </div>
+
+              {hasAnyOcrText ? (
+                <div className="space-y-4 text-sm">
+                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-4 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#172033]">
+                        Jenis Dokumen: {DOCUMENT_TYPE_LABELS_ID[intelligence.classifiedType]}
+                      </span>
+                      <span className="font-mono text-[11px] text-[#7A8495] tabular-nums">
+                        Keyakinan{' '}
+                        {intelligence.classificationConfidence === 'High'
+                          ? 'Tinggi'
+                          : intelligence.classificationConfidence === 'Medium'
+                            ? 'Sedang'
+                            : 'Rendah'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#4B5565] leading-relaxed">
+                      {intelligence.localSummary}
+                    </p>
+                    <p className="text-[11px] text-[#7A8495]">
+                      Dasar klasifikasi: {intelligence.classificationReason}
+                    </p>
+                  </div>
+
+                  {intelligence.keyFacts.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#7A8495]">
+                        Informasi Kunci Terdeteksi
+                      </h3>
+                      <ul className="space-y-1.5 text-xs text-[#172033] list-disc list-inside">
+                        {intelligence.keyFacts.map((fact, idx) => (
+                          <li key={idx} className="leading-relaxed">
+                            {fact}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {intelligence.headings.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#7A8495]">
+                        Struktur Judul &amp; Bagian
+                      </h3>
+                      <ul className="space-y-1 text-xs text-[#172033]">
+                        {intelligence.headings.map((h, idx) => (
+                          <li
+                            key={idx}
+                            className="rounded-xl bg-[#F7F9FC] border border-[#E8EDF4] px-3 py-1.5 font-medium"
+                          >
+                            {h}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {intelligence.listItems.length > 0 && (
+                    <div className="space-y-1.5">
+                      <h3 className="text-xs font-semibold text-[#7A8495]">
+                        Butir Daftar Terdeteksi ({intelligence.listItems.length})
+                      </h3>
+                      <ul className="space-y-1 text-xs text-[#4B5565] list-disc list-inside">
+                        {intelligence.listItems.slice(0, 6).map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-[#E8EDF4] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7A8495]">
+                    <span>
+                      Saran kategori:{' '}
+                      <strong className="text-[#172033]">{intelligence.suggestedCategory}</strong>
+                      {intelligence.suggestedTags.length > 0 && (
+                        <>
+                          {' '}· Saran tag:{' '}
+                          <span className="text-[#172033]">
+                            {intelligence.suggestedTags.map((t) => `#${t}`).join(' ')}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      {activeDocOcrText.trim()
+                        ? activeDocOcrText.trim().split(/\s+/).length
+                        : 0}{' '}
+                      kata · {intelligence.tableCount} tabel
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-6 text-center space-y-2">
+                  <ScanText className="w-7 h-7 text-[#287FF5] mx-auto" />
+                  <p className="text-sm font-semibold text-[#172033]">
+                    Jalankan OCR untuk mengaktifkan Ekstraksi Lokal
+                  </p>
+                  <p className="text-xs text-[#7A8495]">
+                    Klasifikasi jenis dokumen, nomor dokumen, tanggal, dan nominal bekerja 100%
+                    offline setelah teks OCR tersedia.
+                  </p>
+                </div>
+              )}
+            </section>
+
+            {/* SECTION 2: OPTIONAL ONLINE GEMINI AI ANALYSIS (EXPLICIT USER CONSENT) */}
+            <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-[#287FF5] shrink-0" />
+                    <h2 className="font-display text-base font-bold text-[#172033]">
+                      Analisis AI Gemini (Online)
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#7A8495]">
+                    Opsional · Hanya dijalankan atas persetujuan Anda untuk ringkasan mendalam &amp;
+                    daftar tindak lanjut.
                   </p>
                 </div>
                 <PrimaryButton
                   size="sm"
                   loading={summaryLoading}
-                  onClick={() => void handleRunSummary()}
+                  disabled={!hasAnyOcrText}
+                  onClick={() => setSummaryConsentOpen(true)}
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  {doc.aiSummary ? 'Perbarui Ringkasan' : 'Buat Ringkasan AI'}
+                  {doc.aiSummary ? 'Perbarui Analisis AI' : 'Buat Ringkasan AI'}
                 </PrimaryButton>
               </div>
 
+              {summaryConsentOpen && !summaryLoading && (
+                <div className="rounded-2xl border border-[#287FF5]/25 bg-[#F4F8FF] px-4 py-3 space-y-2.5 text-xs text-[#172033]">
+                  <p className="font-semibold text-[#172033]">
+                    Konfirmasi Kirim Teks ke Gemini AI (Online)
+                  </p>
+                  <p className="text-[#4B5565] leading-relaxed">
+                    Teks OCR dokumen akan dikirim ke layanan AI Gemini melalui internet untuk
+                    membuat ringkasan &amp; tindak lanjut. Dokumen asli, teks OCR, dan hasil
+                    ekstraksi lokal Anda tidak diubah.
+                  </p>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <PrimaryButton size="sm" onClick={() => void handleRunSummary()}>
+                      <Sparkles className="w-3.5 h-3.5" />
+                      Setuju &amp; Analisis Gemini
+                    </PrimaryButton>
+                    <SecondaryButton size="sm" onClick={() => setSummaryConsentOpen(false)}>
+                      Batal
+                    </SecondaryButton>
+                  </div>
+                </div>
+              )}
+
               {doc.aiSummary ? (
                 <div className="space-y-4 text-sm">
-                  <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-4 leading-relaxed text-[#172033]">
+                  <div className="rounded-2xl bg-[#F4F8FF] border border-[#287FF5]/20 p-4 leading-relaxed text-[#172033]">
                     {doc.aiSummary.summary}
                   </div>
 
                   {doc.aiSummary.keyPoints.length > 0 && (
                     <div className="space-y-1.5">
-                      <h3 className="text-xs font-semibold text-[#7A8495]">Poin Utama</h3>
+                      <h3 className="text-xs font-semibold text-[#7A8495]">
+                        Poin Utama (Gemini AI)
+                      </h3>
                       <ul className="space-y-1.5 text-sm text-[#172033] list-disc list-inside">
                         {doc.aiSummary.keyPoints.map((pt, idx) => (
                           <li key={idx}>{pt}</li>
@@ -1469,24 +1991,28 @@ export const DocumentPreviewView: React.FC<DocumentPreviewViewProps> = ({
                   {doc.aiSummary.detectedDates && doc.aiSummary.detectedDates.length > 0 && (
                     <div className="text-xs text-[#7A8495]">
                       <span className="font-semibold text-[#172033]">Tanggal Terdeteksi: </span>
-                      {doc.aiSummary.detectedDates.join(' · ')}
+                      <span className="font-mono tabular-nums">
+                        {doc.aiSummary.detectedDates.join(' · ')}
+                      </span>
                     </div>
                   )}
 
                   <p className="text-[11px] text-[#7A8495]">
-                    Dibuat {formatDocumentDate(doc.aiSummary.generatedAt)}
+                    Analisis AI Gemini · Dibuat {formatDocumentDate(doc.aiSummary.generatedAt)}
                   </p>
                 </div>
               ) : (
-                <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-8 text-center space-y-2">
-                  <Sparkles className="w-8 h-8 text-[#287FF5] mx-auto" />
-                  <p className="text-sm font-semibold text-[#172033]">Belum ada ringkasan AI</p>
+                <div className="rounded-2xl bg-[#F7F9FC] border border-[#E8EDF4] p-6 text-center space-y-1.5">
+                  <p className="text-xs font-semibold text-[#172033]">
+                    Belum ada analisis AI Gemini
+                  </p>
                   <p className="text-xs text-[#7A8495]">
-                    Pastikan AI OCR sudah dijalankan, lalu ketuk &ldquo;Buat Ringkasan AI&rdquo;.
+                    Anda tetap dapat menggunakan Ekstraksi Otomatis Lokal di atas secara offline,
+                    atau ketuk &ldquo;Buat Ringkasan AI&rdquo; bila membutuhkan ringkasan online.
                   </p>
                 </div>
               )}
-            </div>
+            </section>
           </div>
         )}
       </main>

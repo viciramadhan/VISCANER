@@ -301,6 +301,56 @@ export interface DocumentAiSummary {
   generatedAt: number;
 }
 
+export type OcrReviewSeverity = 'warning' | 'info';
+
+export type OcrReviewFlagCategory =
+  | 'low-confidence'
+  | 'unreadable'
+  | 'ambiguous-number'
+  | 'missing-field'
+  | 'partial-read';
+
+export interface OcrReviewFlag {
+  id: string;
+  pageNumber: number;
+  severity: OcrReviewSeverity;
+  category: OcrReviewFlagCategory;
+  title: string;
+  detail: string;
+  excerpt?: string;
+}
+
+export interface DocumentIntelligenceEntities {
+  documentNumber?: string;
+  referenceNumber?: string;
+  date?: string;
+  dueDate?: string;
+  companyName?: string;
+  amount?: string;
+  total?: string;
+  name?: string;
+  address?: string;
+  taxId?: string;
+}
+
+export interface DocumentIntelligence {
+  source: 'local-extraction';
+  classifiedType: string;
+  suggestedCategory: string;
+  classificationConfidence: 'High' | 'Medium' | 'Low';
+  classificationReason: string;
+  entities: DocumentIntelligenceEntities;
+  keyFacts: string[];
+  localSummary: string;
+  headings: string[];
+  listItems: string[];
+  tableCount: number;
+  reviewFlags: OcrReviewFlag[];
+  needsReview: boolean;
+  suggestedTags: string[];
+  analyzedAt: number;
+}
+
 export type PdfPageSize = 'a4' | 'a5' | 'letter' | 'legal' | 'original';
 export type PdfOrientation = 'portrait' | 'landscape' | 'auto';
 export type PdfQualityPreset = 'high' | 'standard' | 'compressed';
@@ -361,10 +411,14 @@ export interface ScannedDocument {
   fileSizeBytes: number;
   pages: DocumentPage[];
   ocrStatus: OcrStatus;
-  ocrText: string; // Combined editable OCR text across pages
+  ocrText: string; // Auto-extracted structured OCR text across pages (preserved intact)
+  editedOcrText?: string; // Non-destructive user-corrected OCR text (separate from auto OCR & raw OCR)
+  ocrEditedAt?: number; // Timestamp of latest user OCR correction
+  ocrReviewedAt?: number; // Timestamp when user marked OCR review as verified
   rawOcrText?: string; // Untouched verbatim RAW OCR text
   documentType?: string;
-  aiSummary?: DocumentAiSummary;
+  intelligence?: DocumentIntelligence; // Offline deterministic Document Intelligence (distinct from online aiSummary)
+  aiSummary?: DocumentAiSummary; // Online Gemini AI analysis (explicit user-triggered)
   pdfMetadata: PdfMetadata;
   fingerprint?: string; // Duplicate prevention hash
 }

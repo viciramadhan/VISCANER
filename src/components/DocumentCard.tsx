@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { getActiveDocumentOcrText } from '../services/documentIntelligenceService';
 import type { ScannedDocument } from '../types/document';
 import { formatBytes, formatDocumentDate } from '../utils/formatters';
 import { BottomSheet } from './ui/DesignPrimitives';
@@ -20,6 +21,7 @@ export interface DocumentCardProps {
   doc: ScannedDocument;
   viewMode?: 'grid' | 'list';
   folderName?: string;
+  searchMatchHint?: string;
   onOpen: (doc: ScannedDocument) => void;
   onRename: (id: string, newName: string) => Promise<void>;
   onDuplicate: (doc: ScannedDocument) => Promise<void>;
@@ -36,6 +38,7 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
   doc,
   viewMode = 'grid',
   folderName,
+  searchMatchHint,
   onOpen,
   onRename,
   onDuplicate,
@@ -53,7 +56,8 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
   const [busyShare, setBusyShare] = useState(false);
 
   const thumb = doc.pages[0]?.thumbnailImage || doc.pages[0]?.processedImage;
-  const hasOcr = Boolean(doc.ocrText && doc.ocrText.trim().length > 0);
+  const hasOcr = Boolean(getActiveDocumentOcrText(doc).trim().length > 0);
+  const needsReview = Boolean(doc.intelligence?.needsReview && !doc.ocrReviewedAt && hasOcr);
 
   const handleRenameSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -297,7 +301,18 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
                       <span className="text-[#287FF5] font-medium">OCR</span>
                     </>
                   )}
+                  {needsReview && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#B4690E] font-medium">Perlu Cek</span>
+                    </>
+                  )}
                 </div>
+                {searchMatchHint && (
+                  <p className="mt-1 text-[11px] text-[#287FF5] font-medium truncate">
+                    {searchMatchHint}
+                  </p>
+                )}
               </button>
             )}
           </div>
@@ -453,10 +468,21 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
                       <span className="text-[#287FF5] font-medium">OCR</span>
                     </>
                   )}
+                  {needsReview && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-[#B4690E] font-medium">Cek</span>
+                    </>
+                  )}
                 </div>
                 <p className="mt-0.5 text-[11px] text-[#7A8495] truncate">
                   {formatDocumentDate(doc.updatedAt || doc.createdAt)}
                 </p>
+                {searchMatchHint && (
+                  <p className="mt-1 text-[11px] text-[#287FF5] font-medium truncate">
+                    {searchMatchHint}
+                  </p>
+                )}
               </button>
             )}
           </div>

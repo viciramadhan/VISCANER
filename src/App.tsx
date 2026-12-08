@@ -22,6 +22,7 @@ import {
   generateId,
   resolveSuggestedDocumentName,
 } from './services/dbService';
+import { analyzeDocumentIntelligence } from './services/documentIntelligenceService';
 import {
   inspectUploadedPdfFile,
   shareDocumentFile,
@@ -459,6 +460,9 @@ export default function App() {
         },
         fingerprint,
       };
+      if (anyPageOcr || combinedStructured || combinedRaw) {
+        newDoc.intelligence = analyzeDocumentIntelligence(newDoc);
+      }
 
       try {
         const saved = await trackPersistence(() => dbService.saveDocument(newDoc));

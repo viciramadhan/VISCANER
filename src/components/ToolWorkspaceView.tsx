@@ -45,6 +45,10 @@ import {
   processUploadedImageFile,
 } from '../services/cameraService';
 import { generateId } from '../services/dbService';
+import {
+  getActiveDocumentOcrText,
+  hasUserOcrEdits,
+} from '../services/documentIntelligenceService';
 import { createDocxBytes, validateDocxBytes } from '../services/docxService';
 import {
   isNativeAndroid,
@@ -1064,12 +1068,18 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
         pageImages: doc.pages.map((p) => p.processedImage),
       });
     }
-    if (doc.ocrText.trim()) {
-      setOcrText(doc.ocrText);
-      onToast(`Teks OCR tersimpan dari "${doc.name}" dimuat.`, 'success');
+    const activeText = getActiveDocumentOcrText(doc);
+    if (activeText.trim()) {
+      setOcrText(activeText);
+      onToast(
+        hasUserOcrEdits(doc)
+          ? `Teks OCR hasil edit pengguna dari "${doc.name}" dimuat.`
+          : `Teks OCR tersimpan dari "${doc.name}" dimuat.`,
+        'success'
+      );
     } else {
       setOcrText('');
-      onToast(`"${doc.name}" dipilih — ketuk Jalankan AI OCR untuk mengekstrak teks.`, 'info');
+      onToast(`"${doc.name}" dipilih — ketuk Jalankan OCR untuk mengekstrak teks.`, 'info');
     }
   };
 
@@ -2605,7 +2615,11 @@ export const ToolWorkspaceView: React.FC<ToolWorkspaceViewProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-[#172033] truncate">{doc.name}</p>
                         <p className="text-[10px] text-[#7A8495]">
-                          {doc.ocrText.trim() ? 'OCR Tersedia' : `${doc.pages.length} hal`}
+                          {hasUserOcrEdits(doc)
+                            ? 'OCR Diedit'
+                            : getActiveDocumentOcrText(doc).trim()
+                              ? 'OCR Tersedia'
+                              : `${doc.pages.length} hal`}
                         </p>
                       </div>
                     </button>

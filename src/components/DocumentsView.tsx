@@ -13,6 +13,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import {
+  analyzeDocumentIntelligence,
+  getActiveDocumentOcrText,
+  searchDocumentsSmart,
+} from '../services/documentIntelligenceService';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
 import {
   DEFAULT_CATEGORIES,
@@ -50,7 +55,7 @@ interface DocumentsViewProps {
   onImportPdf: (file: File) => void;
 }
 
-type DocScope = 'all' | 'recent' | 'favorites' | 'with-ocr' | 'trash';
+type DocScope = 'all' | 'recent' | 'favorites' | 'with-ocr' | 'needs-review' | 'trash';
 type SortBy = 'newest' | 'opened' | 'name' | 'pages' | 'size';
 
 export const DocumentsView: React.FC<DocumentsViewProps> = ({
@@ -115,6 +120,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     let active = 0;
     let favorites = 0;
     let withOcr = 0;
+    let needsReview = 0;
     let trash = 0;
     for (const d of documents) {
       if (d.isTrashed) {
@@ -122,15 +128,21 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       } else {
         active++;
         if (d.isFavorite) favorites++;
-        if (d.ocrText.trim()) withOcr++;
+        const hasOcr = Boolean(getActiveDocumentOcrText(d).trim());
+        if (hasOcr) {
+          withOcr++;
+          const intel = d.intelligence ?? analyzeDocumentIntelligence(d);
+          if (intel.needsReview && !d.ocrReviewedAt) {
+            needsReview++;
+          }
+        }
       }
     }
-    return { active, favorites, withOcr, trash };
+    return { active, favorites, withOcr, needsReview, trash };
   }, [documents]);
 
-  const visibleDocs = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = documents.filter((doc) => {
+  const { visibleDocs, matchHintMap } = useMemo(() => {
+    const scopedList = documents.filter((doc) => {
       if (favoritesOnly) {
         if (doc.isTrashed || !doc.isFavorite) return false;
       } else if (scope === 'trash') {
@@ -138,7 +150,13 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       } else {
         if (doc.isTrashed) return false;
         if (scope === 'favorites' && !doc.isFavorite) return false;
-        if (scope === 'with-ocr' && !doc.ocrText.trim()) return false;
+        if (scope === 'with-ocr' && !getActiveDocumentOcrText(doc).trim()) return false;
+        if (scope === 'needs-review') {
+          const hasOcr = Boolean(getActiveDocumentOcrText(doc).trim());
+          if (!hasOcr || doc.ocrReviewedAt) return false;
+          const intel = doc.intelligence ?? analyzeDocumentIntelligence(doc);
+          if (!intel.needsReview) return false;
+        }
       }
 
       if (!favoritesOnly && scope !== 'trash') {
@@ -149,17 +167,26 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
         }
       }
 
-      if (!q) return true;
-      return (
-        doc.name.toLowerCase().includes(q) ||
-        doc.ocrText.toLowerCase().includes(q) ||
-        doc.category.toLowerCase().includes(q) ||
-        (doc.documentType ?? '').toLowerCase().includes(q) ||
-        doc.tags.some((t) => t.toLowerCase().includes(q))
-      );
+      return true;
     });
 
-    return [...list].sort((a, b) => {
+    const trimmedQuery = query.trim();
+    if (trimmedQuery) {
+      const results = searchDocumentsSmart(scopedList, trimmedQuery, { folderMap });
+      const hints = new Map<string, string>();
+      for (const res of results) {
+        const firstMatch = res.matchedFields[0];
+        if (firstMatch) {
+          hints.set(res.doc.id, `Cocok (${firstMatch.label}): ${firstMatch.snippet}`);
+        }
+      }
+      return {
+        visibleDocs: results.map((r) => r.doc),
+        matchHintMap: hints,
+      };
+    }
+
+    const sorted = [...scopedList].sort((a, b) => {
       if (scope === 'recent' || sortBy === 'opened') {
         return (b.lastOpenedAt || b.updatedAt) - (a.lastOpenedAt || a.updatedAt);
       }
@@ -168,7 +195,12 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       if (sortBy === 'size') return (b.fileSizeBytes || 0) - (a.fileSizeBytes || 0);
       return b.updatedAt - a.updatedAt;
     });
-  }, [categoryFilter, documents, favoritesOnly, folderFilter, query, scope, sortBy]);
+
+    return {
+      visibleDocs: sorted,
+      matchHintMap: new Map<string, string>(),
+    };
+  }, [categoryFilter, documents, favoritesOnly, folderFilter, folderMap, query, scope, sortBy]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => {
@@ -297,6 +329,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
                 ['recent', 'Terbaru'],
                 ['favorites', `Favorit (${counts.favorites})`],
                 ['with-ocr', `OCR (${counts.withOcr})`],
+                ['needs-review', `Perlu Cek (${counts.needsReview})`],
                 ['trash', `Sampah (${counts.trash})`],
               ] as const
             ).map(([val, label]) => (
@@ -509,7 +542,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
           value={query}
           onChange={setQuery}
           inputRef={searchInputRef}
-          placeholder="Cari nama, tag, kategori, atau isi teks OCR..."
+          placeholder="Cari nama, no. dokumen, perusahaan, tanggal, nominal, tag, atau isi OCR..."
           className="flex-1 md:max-w-md"
         />
 
@@ -613,6 +646,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
               key={doc.id}
               doc={doc}
               folderName={doc.folderId ? folderMap.get(doc.folderId) : undefined}
+              searchMatchHint={matchHintMap.get(doc.id)}
               onOpen={onOpenDocument}
               onRename={onRenameDocument}
               onDuplicate={onDuplicateDocument}
@@ -634,6 +668,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
               doc={doc}
               viewMode="grid"
               folderName={doc.folderId ? folderMap.get(doc.folderId) : undefined}
+              searchMatchHint={matchHintMap.get(doc.id)}
               onOpen={onOpenDocument}
               onRename={onRenameDocument}
               onDuplicate={onDuplicateDocument}
