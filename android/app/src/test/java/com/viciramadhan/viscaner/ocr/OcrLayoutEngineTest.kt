@@ -119,4 +119,30 @@ class OcrLayoutEngineTest {
         assertEquals("Rp 12.450.000", result.smartFields.amount)
         assertTrue(result.smartFields.companyName?.contains("PT NUSANTARA MAJU") == true)
     }
+
+    @Test
+    fun avoidsFalseDocumentNumberOnWordsStartingWithNoAndPreservesStackedSmallText() {
+        val lines = listOf(
+            OcrLineInput("PT TEKNOLOGI NUSANTARA", OcrRect(180, 40, 820, 88), 0.95f, "id"),
+            OcrLineInput("Tanggal: 07 November 2026", OcrRect(80, 120, 520, 148), 0.94f, "id"),
+            OcrLineInput("Nominal: Rp 2.500.000", OcrRect(80, 156, 500, 184), 0.95f, "id"),
+            OcrLineInput("Nomor Surat: 019/DIR-TN/XI/2026", OcrRect(80, 192, 620, 220), 0.96f, "id"),
+            // Closely stacked small-font footnotes (h=12, gap=3px) must stay on separate lines
+            OcrLineInput("Catatan kecil baris pertama.", OcrRect(80, 290, 420, 302), 0.90f, "id"),
+            OcrLineInput("Catatan kecil baris kedua.", OcrRect(80, 305, 410, 317), 0.91f, "id")
+        )
+
+        val result = OcrLayoutEngine.analyze(
+            listOf(OcrBlockInput("doc", OcrRect(60, 40, 860, 340), lines)),
+            1000,
+            1400
+        )
+
+        assertEquals("019/DIR-TN/XI/2026", result.smartFields.documentNumber)
+        assertEquals("07 November 2026", result.smartFields.date)
+        assertEquals("Rp 2.500.000", result.smartFields.amount)
+        assertEquals("PT TEKNOLOGI NUSANTARA", result.smartFields.companyName)
+        assertTrue(result.rawText.contains("Catatan kecil baris pertama.\nCatatan kecil baris kedua."))
+    }
 }
+

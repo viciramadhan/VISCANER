@@ -82,13 +82,13 @@ object OcrLayoutEngine {
         RegexOption.IGNORE_CASE
     )
     private val DOC_NO_REGEX = Regex(
-        """(?i)(?:no\.?\s*(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref)?|invoice\s*#|nomor)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/\-._]{2,32})"""
+        """(?i)\b(?:nomor(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s+)|no\.(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s*)|no(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s+)|(?:invoice|faktur|ref(?:erence)?)\s*(?:#\s*|no\.?\s*[:#-]?\s*))(?=[A-Z0-9/\-._]*\d)([A-Z0-9][A-Z0-9/\-._]{2,32})"""
     )
     private val TOTAL_LABEL_REGEX = Regex(
         """(?i)\b(?:grand\s*total|total\s*(?:bayar|tagihan|pembayaran|harga|akhir)?|jumlah\s*(?:total|bayar)?|subtotal|amount\s*due)\b"""
     )
     private val COMPANY_REGEX = Regex(
-        """(?i)\b(?:PT\.?|CV\.?|UD\.?|KOPERASI|YAYASAN|DINAS|KEMENTERIAN|PEMERINTAH|UNIVERSITAS|RSUD|BANK)\s+[A-Z0-9][A-Za-z0-9.,&\-\s]{2,55}"""
+        """(?i)\b(?:PT\.?|CV\.?|UD\.?|KOPERASI|YAYASAN|DINAS|KEMENTERIAN|PEMERINTAH|UNIVERSITAS|RSUD|BANK)[ \t]+[A-Z0-9][A-Za-z0-9.,&\- \t]{2,55}"""
     )
 
     /**
@@ -135,7 +135,6 @@ object OcrLayoutEngine {
 
         val heights = allLines.map { max(1, it.box.height) }.sorted()
         val medianHeight = heights[heights.size / 2].toDouble().coerceAtLeast(10.0)
-        val rowTolerance = max(8.0, medianHeight * 0.58)
 
         // 1. Group lines into visual horizontal rows using Y-center proximity, then sort L->R
         val sortedByTop = allLines.sortedWith(
@@ -144,13 +143,16 @@ object OcrLayoutEngine {
 
         val visualRows = mutableListOf<MutableList<OcrLineInput>>()
         for (line in sortedByTop) {
+            val lineH = max(1, line.box.height).toDouble()
             val matchingRow = visualRows.lastOrNull { row ->
                 val rowCenterY = row.map { it.box.centerY }.average()
+                val rowAvgH = row.map { max(1, it.box.height) }.average()
+                val localTol = max(4.0, min(medianHeight, max(rowAvgH, lineH)) * 0.58)
                 val verticalOverlap =
                     min(row.maxOf { it.box.bottom }, line.box.bottom) -
                         max(row.minOf { it.box.top }, line.box.top)
-                abs(line.box.centerY - rowCenterY) <= rowTolerance ||
-                    verticalOverlap >= min(medianHeight, line.box.height.toDouble()) * 0.45
+                abs(line.box.centerY - rowCenterY) <= localTol ||
+                    verticalOverlap >= min(rowAvgH, lineH) * 0.45
             }
             if (matchingRow != null) {
                 matchingRow.add(line)

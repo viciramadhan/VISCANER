@@ -898,5 +898,88 @@ describe('WP-03 — Native ML Kit Text Recognition & Hybrid OCR Engine', () => {
     expect(editorTsx).toContain('editorOcrAbortRef.current.abort()');
     expect(workspaceTsx).toContain('ocrWorkspaceAbortRef.current.abort()');
   });
+
+  // Scenario 16 (WP-03.9 Regression): Exact reproduction of OcrLayoutEngineTest.kt:53 + stacked small-text & false-'no' guards
+  it('16. Extracts exact Nomor/Nomor Surat without matching "Nomor"->"mor" or "November"/"Nominal"/"Teknologi", and separates stacked small text', () => {
+    // Exact block geometry from OcrLayoutEngineTest.ordersBlocksAndPreservesParagraphBreaksAndSmallText
+    const exactKotlinTestBlocks: OcrTextBlock[] = [
+      {
+        text: 'Paragraf kedua berisi keterangan rinci.',
+        boundingBox: { left: 80, top: 320, right: 900, bottom: 352 },
+        lines: [
+          {
+            text: 'Paragraf kedua berisi keterangan rinci.',
+            boundingBox: { left: 80, top: 320, right: 900, bottom: 352 },
+            confidence: 0.91,
+            language: 'id',
+          },
+        ],
+      },
+      {
+        text: 'SURAT KETERANGAN RESMI',
+        boundingBox: { left: 240, top: 60, right: 760, bottom: 110 },
+        lines: [
+          {
+            text: 'SURAT KETERANGAN RESMI',
+            boundingBox: { left: 240, top: 60, right: 760, bottom: 110 },
+            confidence: 0.96,
+            language: 'id',
+          },
+        ],
+      },
+      {
+        text: 'Nomor: 421/SK-HRD/XII/2026',
+        boundingBox: { left: 80, top: 170, right: 540, bottom: 198 },
+        lines: [
+          {
+            text: 'Nomor: 421/SK-HRD/XII/2026',
+            boundingBox: { left: 80, top: 170, right: 540, bottom: 198 },
+            confidence: 0.92,
+            language: 'id',
+          },
+          {
+            text: 'Tanggal: 07 Desember 2026',
+            boundingBox: { left: 80, top: 206, right: 520, bottom: 234 },
+            confidence: 0.9,
+            language: 'id',
+          },
+        ],
+      },
+    ];
+
+    const res = structureRawOcrBlocksToPageResult(exactKotlinTestBlocks, 1000, 1400);
+    expect(res.ocrStatus).toBe('Completed');
+    expect(res.confidence).toBe('High');
+    expect(res.documentType).toBe('Letter');
+    expect(res.structuredContent.headings).toContain('SURAT KETERANGAN RESMI');
+    expect(res.structuredContent.smartFields?.documentNumber).toBe('421/SK-HRD/XII/2026');
+    expect(res.structuredContent.smartFields?.date).toBe('07 Desember 2026');
+    expect(res.structuredText).toContain('\n\nParagraf kedua');
+    expect(res.rawText.startsWith('SURAT KETERANGAN RESMI')).toBe(true);
+
+    // Additional regression: words containing/starting with "no" + closely stacked small text (h=12, gap=3px)
+    const trickyBlocks: OcrTextBlock[] = [
+      {
+        text: 'mixed',
+        boundingBox: { left: 60, top: 40, right: 860, bottom: 340 },
+        lines: [
+          { text: 'PT TEKNOLOGI NUSANTARA', boundingBox: { left: 180, top: 40, right: 820, bottom: 88 }, confidence: 0.95 },
+          { text: 'Tanggal: 07 November 2026', boundingBox: { left: 80, top: 120, right: 520, bottom: 148 }, confidence: 0.94 },
+          { text: 'Nominal: Rp 2.500.000', boundingBox: { left: 80, top: 156, right: 500, bottom: 184 }, confidence: 0.95 },
+          { text: 'Nomor Surat: 019/DIR-TN/XI/2026', boundingBox: { left: 80, top: 192, right: 620, bottom: 220 }, confidence: 0.96 },
+          { text: 'Catatan kecil baris pertama.', boundingBox: { left: 80, top: 290, right: 420, bottom: 302 }, confidence: 0.9 },
+          { text: 'Catatan kecil baris kedua.', boundingBox: { left: 80, top: 305, right: 410, bottom: 317 }, confidence: 0.91 },
+        ],
+      },
+    ];
+
+    const trickyRes = structureRawOcrBlocksToPageResult(trickyBlocks, 1000, 1400);
+    expect(trickyRes.structuredContent.smartFields?.documentNumber).toBe('019/DIR-TN/XI/2026');
+    expect(trickyRes.structuredContent.smartFields?.date).toBe('07 November 2026');
+    expect(trickyRes.structuredContent.smartFields?.amount).toBe('Rp 2.500.000');
+    expect(trickyRes.structuredContent.smartFields?.companyName).toBe('PT TEKNOLOGI NUSANTARA');
+    expect(trickyRes.rawText).toContain('Catatan kecil baris pertama.\nCatatan kecil baris kedua.');
+  });
 });
+
 

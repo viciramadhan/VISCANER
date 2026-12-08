@@ -187,11 +187,11 @@ const MONEY_REGEX = /(?:Rp\.?\s*|IDR\s*|USD\s*|\$\s*)?\d{1,3}(?:[.,]\d{3})+(?:[.
 const DATE_REGEX =
   /\b(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}|\d{1,2}\s+(?:Jan(?:uari)?|Feb(?:ruari)?|Mar(?:et)?|Apr(?:il)?|Mei|May|Jun(?:i)?|Jul(?:i)?|Agu(?:stus)?|Aug(?:ust)?|Sep(?:tember)?|Okt(?:ober)?|Oct(?:ober)?|Nov(?:ember)?|Des(?:ember)?|Dec(?:ember)?)\s+\d{2,4})\b/i;
 const DOC_NO_REGEX =
-  /(?:no\.?\s*(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref)?|invoice\s*#|nomor)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/\-._]{2,32})/i;
+  /\b(?:nomor(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s+)|no\.(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s*)|no(?:\s+(?:surat|faktur|invoice|nota|dokumen|kwitansi|kuitansi|po|ref(?:erensi)?))?(?:\s*[:#-]\s*|\s+)|(?:invoice|faktur|ref(?:erence)?)\s*(?:#\s*|no\.?\s*[:#-]?\s*))(?=[A-Z0-9/\-._]*\d)([A-Z0-9][A-Z0-9/\-._]{2,32})/i;
 const TOTAL_LABEL_REGEX =
   /\b(?:grand\s*total|total\s*(?:bayar|tagihan|pembayaran|harga|akhir)?|jumlah\s*(?:total|bayar)?|subtotal|amount\s*due)\b/i;
 const COMPANY_REGEX =
-  /\b(?:PT\.?|CV\.?|UD\.?|KOPERASI|YAYASAN|DINAS|KEMENTERIAN|PEMERINTAH|UNIVERSITAS|RSUD|BANK)\s+[A-Z0-9][A-Za-z0-9.,&\-\s]{2,55}/i;
+  /\b(?:PT\.?|CV\.?|UD\.?|KOPERASI|YAYASAN|DINAS|KEMENTERIAN|PEMERINTAH|UNIVERSITAS|RSUD|BANK)[ \t]+[A-Z0-9][A-Za-z0-9.,&\- \t]{2,55}/i;
 
 /**
  * Pure TypeScript layout reconstruction mirroring native `OcrLayoutEngine.kt`.
@@ -247,7 +247,6 @@ export function structureRawOcrBlocksToPageResult(
     .map((l) => Math.max(1, l.boundingBox.bottom - l.boundingBox.top))
     .sort((a, b) => a - b);
   const medianH = Math.max(10, heights[Math.floor(heights.length / 2)] || 18);
-  const rowTolerance = Math.max(8, medianH * 0.58);
 
   const sortedByTop = [...allLines].sort(
     (a, b) => a.boundingBox.top - b.boundingBox.top || a.boundingBox.left - b.boundingBox.left
@@ -262,10 +261,14 @@ export function structureRawOcrBlocksToPageResult(
       const rowCenterY =
         lastRow.reduce((sum, l) => sum + (l.boundingBox.top + l.boundingBox.bottom) / 2, 0) /
         lastRow.length;
+      const rowAvgH =
+        lastRow.reduce((sum, l) => sum + Math.max(1, l.boundingBox.bottom - l.boundingBox.top), 0) /
+        lastRow.length;
+      const localTol = Math.max(4, Math.min(medianH, Math.max(rowAvgH, lineH)) * 0.58);
       const rowTop = Math.min(...lastRow.map((l) => l.boundingBox.top));
       const rowBottom = Math.max(...lastRow.map((l) => l.boundingBox.bottom));
       const overlap = Math.min(rowBottom, line.boundingBox.bottom) - Math.max(rowTop, line.boundingBox.top);
-      if (Math.abs(lineCenterY - rowCenterY) <= rowTolerance || overlap >= Math.min(medianH, lineH) * 0.45) {
+      if (Math.abs(lineCenterY - rowCenterY) <= localTol || overlap >= Math.min(rowAvgH, lineH) * 0.45) {
         lastRow.push(line);
         continue;
       }
