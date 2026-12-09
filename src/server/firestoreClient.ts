@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import fs from 'fs';
+import { isPlaceholderValue } from './deployConfigValidator';
 
 const FIRESTORE_SCOPE = 'https://www.googleapis.com/auth/datastore';
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -60,6 +61,7 @@ type FirestoreValue =
   | { booleanValue: boolean }
   | { integerValue: string }
   | { doubleValue: number }
+  | { timestampValue: string }
   | { stringValue: string }
   | { arrayValue: { values?: FirestoreValue[] } }
   | { mapValue: { fields?: Record<string, FirestoreValue> } };
@@ -129,6 +131,12 @@ export function encodeFirestoreValue(value: unknown): FirestoreValue {
   if (value === null || value === undefined) {
     return { nullValue: null };
   }
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      return { nullValue: null };
+    }
+    return { timestampValue: value.toISOString() };
+  }
   if (typeof value === 'boolean') {
     return { booleanValue: value };
   }
@@ -169,6 +177,7 @@ export function decodeFirestoreValue(value: FirestoreValue | undefined): unknown
   if ('booleanValue' in value) return value.booleanValue;
   if ('integerValue' in value) return Number(value.integerValue);
   if ('doubleValue' in value) return Number(value.doubleValue);
+  if ('timestampValue' in value) return new Date(value.timestampValue);
   if ('stringValue' in value) return value.stringValue;
   if ('arrayValue' in value) {
     const arr = value.arrayValue?.values ?? [];
@@ -227,8 +236,10 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
 
   constructor(config: FirestoreClientConfig) {
     const cleanProject = config.projectId.trim();
-    if (!cleanProject || !/^[a-z0-9-]+$/i.test(cleanProject)) {
-      throw new Error('FIRESTORE_PROJECT_ID tidak valid.');
+    if (!cleanProject || isPlaceholderValue(cleanProject) || !/^[a-z0-9-]+$/i.test(cleanProject)) {
+      throw new Error(
+        'FIRESTORE_PROJECT_ID tidak valid atau masih berupa placeholder. Isi dengan Project ID Google Cloud asli.'
+      );
     }
     this.projectId = cleanProject;
     this.databaseId = (config.databaseId?.trim() || '(default)').replace(/^\/+|\/+$/g, '');
@@ -264,9 +275,9 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
     return `${this.documentsBaseUrl}/${col}/${id}`;
   }
 
-  private async getAccessToken(): Promise<string> {
+  private async getAccessToken(forceRefresh = false): Promise<string> {
     const nowMs = Date.now();
-    if (this.cachedToken && this.cachedToken.expiresAtMs - 60_000 > nowMs) {
+    if (!forceRefresh && this.cachedToken && this.cachedToken.expiresAtMs - 60_000 > nowMs) {
       return this.cachedToken.accessToken;
     }
 
@@ -354,23 +365,68 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
     }
   }
 
-  private async firestoreFetch(url: string, init: RequestInit): Promise<Response> {
-    const token = await this.getAccessToken();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12_000);
+  private async parseFirestoreErrorStatus(resp: Response): Promise<string | null> {
     try {
-      return await this.fetchFn(url, {
-        ...init,
-        headers: {
-          ...(init.headers || {}),
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
+      const raw = (await resp.clone().json()) as
+        | { error?: { status?: string } }
+        | Array<{ error?: { status?: string } }>;
+      if (Array.isArray(raw)) {
+        return typeof raw[0]?.error?.status === 'string' ? raw[0].error.status : null;
+      }
+      return typeof raw?.error?.status === 'string' ? raw.error.status : null;
+    } catch {
+      return null;
     }
+  }
+
+  private isRetryableTransactionError(httpStatus: number, grpcStatus: string | null): boolean {
+    if (
+      httpStatus === 409 ||
+      httpStatus === 429 ||
+      httpStatus === 500 ||
+      httpStatus === 503 ||
+      httpStatus === 504
+    ) {
+      return true;
+    }
+    if (httpStatus === 400) {
+      return grpcStatus === 'ABORTED' || grpcStatus === 'FAILED_PRECONDITION';
+    }
+    return (
+      grpcStatus === 'ABORTED' ||
+      grpcStatus === 'UNAVAILABLE' ||
+      grpcStatus === 'DEADLINE_EXCEEDED' ||
+      grpcStatus === 'RESOURCE_EXHAUSTED'
+    );
+  }
+
+  private async firestoreFetch(url: string, init: RequestInit): Promise<Response> {
+    const attemptFetch = async (forceRefresh: boolean): Promise<Response> => {
+      const token = await this.getAccessToken(forceRefresh);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        return await this.fetchFn(url, {
+          ...init,
+          headers: {
+            ...(init.headers || {}),
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    const firstResp = await attemptFetch(false);
+    if (firstResp.status === 401) {
+      // Cached ADC/OAuth token may have been invalidated early; refresh once and retry.
+      this.cachedToken = null;
+      return attemptFetch(true);
+    }
+    return firstResp;
   }
 
   public async getDocument<T extends FirestorePlainRecord = FirestorePlainRecord>(
@@ -418,22 +474,36 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
     maxRetries = 6
   ): Promise<R> {
     let lastError: unknown;
-    for (let attempt = 0; attempt < Math.max(1, maxRetries); attempt++) {
+    const totalAttempts = Math.max(1, maxRetries);
+
+    for (let attempt = 0; attempt < totalAttempts; attempt++) {
       const beginResp = await this.firestoreFetch(`${this.documentsBaseUrl}:beginTransaction`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ options: { readWrite: {} } }),
       });
       if (!beginResp.ok) {
-        throw new Error(`Firestore beginTransaction gagal (${beginResp.status}).`);
+        const grpcStatus = await this.parseFirestoreErrorStatus(beginResp);
+        const err = new Error(
+          `Firestore beginTransaction gagal (${beginResp.status}${grpcStatus ? ` ${grpcStatus}` : ''}).`
+        );
+        if (this.isRetryableTransactionError(beginResp.status, grpcStatus) && attempt + 1 < totalAttempts) {
+          lastError = err;
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.floor(Math.random() * 30)));
+          continue;
+        }
+        throw err;
       }
+
       const beginData = (await beginResp.json()) as { transaction?: string };
       const txId = beginData.transaction;
       if (!txId) {
         throw new Error('Firestore beginTransaction tidak mengembalikan transaction id.');
       }
 
-      const writes: Array<Record<string, unknown>> = [];
+      // Coalesce staged writes per document path (last write wins) so Firestore REST :commit
+      // never fails with INVALID_ARGUMENT on duplicate document writes in one transaction.
+      const stagedWrites = new Map<string, Record<string, unknown>>();
       const handle: FirestoreTransactionHandle = {
         get: async <T extends FirestorePlainRecord = FirestorePlainRecord>(
           collection: string,
@@ -443,32 +513,51 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
           const resp = await this.firestoreFetch(url, { method: 'GET' });
           if (resp.status === 404) return null;
           if (!resp.ok) {
-            const err = new Error(`Firestore tx.get gagal (${resp.status}).`) as Error & {
-              retryable?: boolean;
-            };
-            err.retryable = resp.status === 409 || resp.status === 503 || resp.status === 429;
+            const grpcStatus = await this.parseFirestoreErrorStatus(resp);
+            const err = new Error(
+              `Firestore tx.get gagal (${resp.status}${grpcStatus ? ` ${grpcStatus}` : ''}).`
+            ) as Error & { retryable?: boolean };
+            err.retryable = this.isRetryableTransactionError(resp.status, grpcStatus);
             throw err;
           }
           const raw = (await resp.json()) as FirestoreRawDocument;
           return decodeFirestoreDocument<T>(raw);
         },
         set: (collection: string, docId: string, data: FirestorePlainRecord) => {
-          writes.push({
+          const resourceName = this.buildDocumentResourceName(collection, docId);
+          stagedWrites.set(resourceName, {
             update: {
-              name: this.buildDocumentResourceName(collection, docId),
+              name: resourceName,
               fields: encodeFirestoreFields(data),
             },
           });
         },
         delete: (collection: string, docId: string) => {
-          writes.push({
-            delete: this.buildDocumentResourceName(collection, docId),
+          const resourceName = this.buildDocumentResourceName(collection, docId);
+          stagedWrites.set(resourceName, {
+            delete: resourceName,
           });
         },
       };
 
+      const rollbackBestEffort = async () => {
+        await this.firestoreFetch(`${this.documentsBaseUrl}:rollback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transaction: txId }),
+        }).catch(() => undefined);
+      };
+
       try {
         const result = await fn(handle);
+        const writes = Array.from(stagedWrites.values());
+
+        // Read-only early return (e.g. quota exceeded or duplicate nonce): release locks via rollback
+        if (writes.length === 0) {
+          await rollbackBestEffort();
+          return result;
+        }
+
         const commitResp = await this.firestoreFetch(`${this.documentsBaseUrl}:commit`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -479,24 +568,25 @@ export class GoogleCloudFirestoreClient implements FirestoreDocumentClient {
           return result;
         }
 
-        if (commitResp.status === 409 || commitResp.status === 400 || commitResp.status === 503) {
-          lastError = new Error(`Firestore transaction conflict (${commitResp.status}).`);
-          await new Promise((r) => setTimeout(r, 20 * (attempt + 1) + Math.floor(Math.random() * 25)));
+        const grpcStatus = await this.parseFirestoreErrorStatus(commitResp);
+        const commitErr = new Error(
+          `Firestore commit gagal (${commitResp.status}${grpcStatus ? ` ${grpcStatus}` : ''}).`
+        );
+        await rollbackBestEffort();
+
+        if (this.isRetryableTransactionError(commitResp.status, grpcStatus) && attempt + 1 < totalAttempts) {
+          lastError = commitErr;
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.floor(Math.random() * 35)));
           continue;
         }
 
-        throw new Error(`Firestore commit gagal (${commitResp.status}).`);
+        throw commitErr;
       } catch (err) {
-        // Best-effort rollback on failure
-        await this.firestoreFetch(`${this.documentsBaseUrl}:rollback`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transaction: txId }),
-        }).catch(() => undefined);
+        await rollbackBestEffort();
 
-        if ((err as { retryable?: boolean })?.retryable && attempt + 1 < maxRetries) {
+        if ((err as { retryable?: boolean })?.retryable && attempt + 1 < totalAttempts) {
           lastError = err;
-          await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.floor(Math.random() * 25)));
           continue;
         }
         throw err;

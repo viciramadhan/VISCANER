@@ -34,8 +34,10 @@ release-artifacts/
 *.apk
 *.aab
 
-# Tests & documentation
+# Tests, deployment templates, CLI scripts & documentation
 src/__tests__/
+deploy/
+scripts/
 docs/
 *.md
 public/assets/aistudio/

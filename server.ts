@@ -27,6 +27,7 @@ import {
   resolveStorageBackendFromEnv,
   type FirestoreDocumentClient,
 } from './src/server/firestoreClient';
+import { PubSubRtdnAuthenticator, type RtdnAuthConfig } from './src/server/rtdnAuth';
 import {
   SUBSCRIPTION_CONFIG,
   isProEntitlementActive,
@@ -119,6 +120,7 @@ export interface CreateAppOptions {
     expectedPackageName?: string;
     serviceAccountJson?: string;
     rtdnVerificationToken?: string;
+    rtdnAuth?: RtdnAuthConfig;
     verifierFn?: PlaySubscriptionVerifierFn;
     acknowledgeFn?: PlaySubscriptionAcknowledgeFn;
     nowFn?: () => number;
@@ -427,11 +429,11 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     acknowledgeFn: options.billing?.acknowledgeFn,
     nowFn: billingNowFn,
   });
-  const rtdnVerificationToken = (
-    options.billing?.rtdnVerificationToken ??
-    process.env.PLAY_RTDN_VERIFICATION_TOKEN ??
-    ''
-  ).trim();
+  const rtdnAuthenticator = new PubSubRtdnAuthenticator({
+    sharedVerificationToken: options.billing?.rtdnVerificationToken,
+    ...options.billing?.rtdnAuth,
+    nowFn: options.billing?.rtdnAuth?.nowFn ?? billingNowFn,
+  });
 
   // Lightweight Cloud Run startup/liveness/readiness probe (exempt from /api rate limits & CORS)
   app.get('/health', (_req, res) => {
@@ -643,7 +645,8 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       },
       monetization: {
         billingConfigured: billingVerifier.isConfigured(),
-        rtdnConfigured: Boolean(rtdnVerificationToken),
+        rtdnConfigured: rtdnAuthenticator.isConfigured(),
+        rtdnAuthMode: rtdnAuthenticator.getAuthMode(),
         subscriptionProductId: SUBSCRIPTION_CONFIG.productId,
         basePlans: [SUBSCRIPTION_CONFIG.basePlans.monthly, SUBSCRIPTION_CONFIG.basePlans.yearly],
       },
@@ -1983,49 +1986,68 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // Google Play Real-Time Developer Notifications (RTDN) Pub/Sub Push Webhook
-  // Requires PLAY_RTDN_VERIFICATION_TOKEN configured on server & Google Cloud Pub/Sub subscription.
+  // Primary production auth: Google Cloud Pub/Sub Push OIDC RS256 JWT
+  // (PLAY_RTDN_OIDC_AUDIENCE + PLAY_RTDN_OIDC_SERVICE_ACCOUNT_EMAIL).
+  // Optional dev/relay fallback: PLAY_RTDN_VERIFICATION_TOKEN (disabled in prod unless PLAY_RTDN_ALLOW_SHARED_TOKEN=true).
   app.post('/api/billing/rtdn', rtdnRateLimiter, async (req, res) => {
     try {
-      if (!rtdnVerificationToken) {
-        return res.status(503).json({
+      const authResult = await rtdnAuthenticator.verifyRequestHeaders({
+        authorization: req.headers.authorization,
+        'x-viscaner-rtdn-token': req.headers['x-viscaner-rtdn-token'],
+      });
+      if (!authResult.authenticated) {
+        const statusCode =
+          authResult.code === 'RTDN_NOT_CONFIGURED' ||
+          authResult.code === 'RTDN_OIDC_JWKS_UNAVAILABLE'
+            ? 503
+            : 401;
+        return res.status(statusCode).json({
           ok: false,
-          code: 'RTDN_NOT_CONFIGURED',
-          error: 'PLAY_RTDN_VERIFICATION_TOKEN belum dikonfigurasi pada server.',
+          code: authResult.code || 'RTDN_UNAUTHORIZED',
+          error: authResult.error || 'Token autentikasi webhook RTDN tidak valid.',
         });
       }
 
-      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
-      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
-        ? authHeader.slice(7).trim()
-        : '';
-      const altHeader =
-        typeof req.headers['x-viscaner-rtdn-token'] === 'string'
-          ? req.headers['x-viscaner-rtdn-token'].trim()
-          : '';
-      const providedToken = bearerToken || altHeader;
-
-      const expectedBuf = Buffer.from(rtdnVerificationToken, 'utf8');
-      const providedBuf = Buffer.from(providedToken, 'utf8');
-      if (
-        !providedToken ||
-        providedBuf.length !== expectedBuf.length ||
-        !crypto.timingSafeEqual(providedBuf, expectedBuf)
-      ) {
-        return res.status(401).json({
-          ok: false,
-          code: 'RTDN_UNAUTHORIZED',
-          error: 'Token autentikasi webhook RTDN tidak valid.',
-        });
-      }
-
-      const pubsubMessage = (req.body as { message?: { data?: unknown } })?.message;
+      const pubsubMessage = (
+        req.body as {
+          message?: {
+            data?: unknown;
+            messageId?: unknown;
+            message_id?: unknown;
+            publishTime?: unknown;
+          };
+        }
+      )?.message;
       const encodedData = typeof pubsubMessage?.data === 'string' ? pubsubMessage.data : '';
       if (!encodedData) {
         return res.status(400).json({ ok: false, code: 'INVALID_RTDN_PAYLOAD' });
       }
 
+      const messageId =
+        typeof pubsubMessage?.messageId === 'string' && pubsubMessage.messageId.trim()
+          ? pubsubMessage.messageId.trim()
+          : typeof pubsubMessage?.message_id === 'string' && pubsubMessage.message_id.trim()
+            ? pubsubMessage.message_id.trim()
+            : '';
+
+      const nowMs = billingNowFn();
+      if (messageId) {
+        const alreadyProcessed = await entitlementStore.isRtdnMessageProcessedAsync(
+          messageId,
+          nowMs
+        );
+        if (alreadyProcessed) {
+          return res.status(200).json({
+            ok: true,
+            handled: 'duplicate_ignored',
+            authMethod: authResult.method,
+          });
+        }
+      }
+
       let notification: {
         packageName?: string;
+        eventTimeMillis?: string | number;
         subscriptionNotification?: {
           notificationType?: number;
           purchaseToken?: string;
@@ -2041,15 +2063,26 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       }
 
       if (notification.testNotification) {
-        return res.status(200).json({ ok: true, handled: 'test_notification' });
+        return res.status(200).json({
+          ok: true,
+          handled: 'test_notification',
+          authMethod: authResult.method,
+        });
       }
 
       const subNotif = notification.subscriptionNotification;
       if (!subNotif?.purchaseToken || !notification.packageName) {
-        return res.status(200).json({ ok: true, handled: 'ignored_non_subscription' });
+        return res.status(200).json({
+          ok: true,
+          handled: 'ignored_non_subscription',
+          authMethod: authResult.method,
+        });
       }
 
-      const nowMs = billingNowFn();
+      const parsedEventTime = Number(notification.eventTimeMillis);
+      const eventTimeMillis =
+        Number.isFinite(parsedEventTime) && parsedEventTime > 0 ? Math.floor(parsedEventTime) : null;
+
       const verified = await billingVerifier.verifyAndAcknowledge({
         packageName: notification.packageName,
         productId: subNotif.subscriptionId || SUBSCRIPTION_CONFIG.productId,
@@ -2067,7 +2100,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           ? Math.min(verified.expiryTimeMillis ?? nowMs, nowMs)
           : verified.expiryTimeMillis;
 
-        await entitlementStore.upsertVerifiedEntitlementAsync({
+        const applied = await entitlementStore.applyRtdnEntitlementUpdateAsync({
           purchaseToken: subNotif.purchaseToken,
           packageName: verified.packageName,
           productId: verified.productId || SUBSCRIPTION_CONFIG.productId,
@@ -2078,12 +2111,29 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           acknowledged: verified.acknowledged,
           latestOrderId: verified.latestOrderId,
           nowMs,
+          messageId: messageId || undefined,
+          eventTimeMillis,
+          notificationType:
+            typeof subNotif.notificationType === 'number' ? subNotif.notificationType : null,
         });
+
+        if (!applied.applied) {
+          return res.status(200).json({
+            ok: true,
+            handled:
+              applied.reason === 'duplicate_message'
+                ? 'duplicate_ignored'
+                : 'stale_out_of_order_ignored',
+            status: applied.record?.status ?? effectiveStatus,
+            authMethod: authResult.method,
+          });
+        }
 
         return res.status(200).json({
           ok: true,
           handled: isImmediateRevoke ? 'subscription_revoked' : 'subscription_synced',
           status: effectiveStatus,
+          authMethod: authResult.method,
         });
       }
 
@@ -2092,6 +2142,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         handled: 'subscription_unverified',
         code: verified.code,
         status: verified.status,
+        authMethod: authResult.method,
       });
     } catch (err) {
       logStructured('ERROR', 'billing_rtdn_failed', { error: sanitizeLogError(err) });

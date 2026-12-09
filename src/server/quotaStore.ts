@@ -460,17 +460,21 @@ export class PersistentQuotaStore {
       };
       nextByEndpoint[input.endpoint] = Number(nextByEndpoint[input.endpoint] ?? 0) + 1;
 
+      const quotaExpireAt = new Date(nowMs + 14 * 24 * 60 * 60 * 1000);
+
       tx.set(COL_AI_QUOTA_GLOBAL, dayKey, {
         dayKey,
         count: usedGlobal + 1,
         byEndpoint: nextByEndpoint,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       tx.set(COL_AI_QUOTA_INSTALL, installDocId, {
         dayKey,
         count: usedInstall + 1,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       tx.set(COL_AI_QUOTA_IP, ipDocId, {
@@ -478,6 +482,7 @@ export class PersistentQuotaStore {
         count: usedIp + 1,
         unverifiedCount: input.integrityVerified ? usedUnverifiedIp : usedUnverifiedIp + 1,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       return {
@@ -529,8 +534,13 @@ export class PersistentQuotaStore {
       if (existing && Number(existing.expiresAtMs ?? 0) > nowMs) {
         return false;
       }
+      const expiresAtMs = nowMs + Math.max(60_000, ttlMs);
+      // Native Firestore Timestamp for TTL policy, placed strictly AFTER expiresAtMs
+      // so any replayed Play Integrity token is already expired before TTL deletion occurs.
+      const expireAt = new Date(expiresAtMs + 5 * 60 * 1000);
       tx.set(COL_REPLAY_NONCES, docId, {
-        expiresAtMs: nowMs + Math.max(60_000, ttlMs),
+        expiresAtMs,
+        expireAt,
         updatedAt: nowMs,
       });
       return true;

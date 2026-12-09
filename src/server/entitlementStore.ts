@@ -26,6 +26,7 @@ export interface StoredEntitlementRecord {
   firstVerifiedAt: number;
   lastVerifiedAt: number;
   verificationCount: number;
+  lastRtdnEventTimeMillis?: number | null;
 }
 
 export interface StoredQuotaReservation {
@@ -58,10 +59,15 @@ interface PersistedEntitlementFile {
   featureQuotaDays: Record<string, DailyFeatureUsageBucket>; // YYYY-MM-DD -> bucket
   processedRewardNonces: Record<string, number>; // nonce -> expiresAtMs
   quotaReservations: Record<string, StoredQuotaReservation>; // reservationId -> reservation
+  processedRtdnEvents?: Record<string, number>; // messageId -> expiresAtMs
 }
 
 const MAX_RETAINED_QUOTA_DAYS = 7;
 const MAX_RESERVATION_AGE_MS = 24 * 60 * 60 * 1000;
+const FIRESTORE_QUOTA_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14d (well past UTC day rollover)
+const FIRESTORE_RESERVATION_TTL_MS = 48 * 60 * 60 * 1000; // 48h (expired reservations reject refunds safely)
+const FIRESTORE_REWARD_NONCE_TTL_MS = 48 * 60 * 60 * 1000; // 48h (strictly longer than 24h UTC day)
+const FIRESTORE_RTDN_EVENT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14d (strictly longer than 7d Pub/Sub retention)
 const ENTITLEMENT_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30d signed lookup handle (expiryTimeMillis is always checked live)
 const ALL_FEATURE_KEYS = Object.keys(FEATURE_ACCESS_CONFIG) as MonetizedFeatureKey[];
 
@@ -69,6 +75,7 @@ const COL_ENTITLEMENTS = 'entitlements';
 const COL_FEATURE_QUOTAS = 'feature_quotas';
 const COL_QUOTA_RESERVATIONS = 'quota_reservations';
 const COL_REWARD_NONCES = 'reward_nonces';
+const COL_RTDN_EVENTS = 'rtdn_events';
 
 function getUtcDayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -82,6 +89,7 @@ function createEmptyStore(nowMs: number): PersistedEntitlementFile {
     featureQuotaDays: {},
     processedRewardNonces: {},
     quotaReservations: {},
+    processedRtdnEvents: {},
   };
 }
 
@@ -376,6 +384,10 @@ export class PersistentEntitlementStore {
       firstVerifiedAt: existing?.firstVerifiedAt ?? nowMs,
       lastVerifiedAt: nowMs,
       verificationCount: (existing?.verificationCount ?? 0) + 1,
+      lastRtdnEventTimeMillis:
+        typeof existing?.lastRtdnEventTimeMillis === 'number'
+          ? existing.lastRtdnEventTimeMillis
+          : null,
     };
   }
 
@@ -775,20 +787,234 @@ export class PersistentEntitlementStore {
       firstVerifiedAt: typeof raw.firstVerifiedAt === 'number' ? raw.firstVerifiedAt : nowMs,
       lastVerifiedAt: typeof raw.lastVerifiedAt === 'number' ? raw.lastVerifiedAt : nowMs,
       verificationCount: typeof raw.verificationCount === 'number' ? raw.verificationCount : 1,
+      lastRtdnEventTimeMillis:
+        typeof raw.lastRtdnEventTimeMillis === 'number' ? raw.lastRtdnEventTimeMillis : null,
     };
 
     const resolved = resolveEffectiveEntitlementStatus(record.status, record.expiryTimeMillis, nowMs);
     if (resolved !== record.status) {
-      record.status = resolved;
-      record.autoRenewing = false;
-      await this.firestore.setDocument(
-        COL_ENTITLEMENTS,
-        tokenHash,
-        record as unknown as Record<string, unknown>
-      );
+      // Transition expired entitlement atomically inside a transaction so a concurrent
+      // RTDN renewal can never be overwritten by a stale expiry read.
+      return this.firestore.runTransaction(async (tx) => {
+        const latest = await tx.get<StoredEntitlementRecord & Record<string, unknown>>(
+          COL_ENTITLEMENTS,
+          tokenHash
+        );
+        if (!latest) return null;
+        const latestExpiry =
+          typeof latest.expiryTimeMillis === 'number' ? latest.expiryTimeMillis : null;
+        const latestStatus = latest.status as EntitlementStatus;
+        const latestResolved = resolveEffectiveEntitlementStatus(latestStatus, latestExpiry, nowMs);
+        const merged: StoredEntitlementRecord = {
+          tokenHash: String(latest.tokenHash || tokenHash),
+          packageName: String(latest.packageName || ''),
+          productId: String(latest.productId || ''),
+          basePlanId: (latest.basePlanId === 'yearly' ? 'yearly' : 'monthly') as SubscriptionBasePlanId,
+          status: latestResolved,
+          expiryTimeMillis: latestExpiry,
+          autoRenewing: latestResolved === latestStatus ? Boolean(latest.autoRenewing) : false,
+          acknowledged: Boolean(latest.acknowledged),
+          latestOrderIdHash:
+            typeof latest.latestOrderIdHash === 'string' ? latest.latestOrderIdHash : null,
+          firstVerifiedAt:
+            typeof latest.firstVerifiedAt === 'number' ? latest.firstVerifiedAt : nowMs,
+          lastVerifiedAt: typeof latest.lastVerifiedAt === 'number' ? latest.lastVerifiedAt : nowMs,
+          verificationCount:
+            typeof latest.verificationCount === 'number' ? latest.verificationCount : 1,
+          lastRtdnEventTimeMillis:
+            typeof latest.lastRtdnEventTimeMillis === 'number'
+              ? latest.lastRtdnEventTimeMillis
+              : null,
+        };
+        if (latestResolved !== latestStatus) {
+          tx.set(COL_ENTITLEMENTS, tokenHash, merged as unknown as Record<string, unknown>);
+        }
+        return merged;
+      });
     }
 
     return record;
+  }
+
+  /**
+   * Fast pre-check to skip redundant Google Play API verification calls when
+   * Google Cloud Pub/Sub redelivers an already-processed `messageId`.
+   */
+  public async isRtdnMessageProcessedAsync(messageId: string, nowMs = Date.now()): Promise<boolean> {
+    const cleanId = messageId.trim();
+    if (!cleanId) return false;
+
+    if (!this.firestore) {
+      return this.runWithLocalMutex(() => {
+        const map = this.state.processedRtdnEvents ?? {};
+        return typeof map[cleanId] === 'number' && map[cleanId] > nowMs;
+      });
+    }
+
+    const docId = hashDocKey(cleanId);
+    const existing = await this.firestore.getDocument<{ expiresAtMs?: number }>(
+      COL_RTDN_EVENTS,
+      docId
+    );
+    return Boolean(existing && Number(existing.expiresAtMs ?? 0) > nowMs);
+  }
+
+  /**
+   * Atomically applies a verified RTDN entitlement update with:
+   * 1. Exact Pub/Sub `messageId` deduplication (at-least-once safe).
+   * 2. Monotonic `eventTimeMillis` guard (prevents stale out-of-order notifications
+   *    from regressing a newer renewal or status update).
+   * 3. Native Firestore Timestamp `expireAt` on `rtdn_events` for TTL cleanup.
+   */
+  public async applyRtdnEntitlementUpdateAsync(
+    input: UpsertEntitlementInput & {
+      messageId?: string;
+      eventTimeMillis?: number | null;
+      notificationType?: number | null;
+    }
+  ): Promise<{
+    applied: boolean;
+    reason: 'applied' | 'duplicate_message' | 'stale_out_of_order';
+    record: StoredEntitlementRecord | null;
+  }> {
+    const nowMs = input.nowMs ?? Date.now();
+    const tokenHash = hashPurchaseToken(input.purchaseToken);
+    const cleanMessageId = typeof input.messageId === 'string' ? input.messageId.trim() : '';
+    const incomingEventMs =
+      typeof input.eventTimeMillis === 'number' &&
+      Number.isFinite(input.eventTimeMillis) &&
+      input.eventTimeMillis > 0
+        ? Math.floor(input.eventTimeMillis)
+        : null;
+
+    if (!this.firestore) {
+      return this.runWithLocalMutex(() => {
+        if (!this.state.processedRtdnEvents) {
+          this.state.processedRtdnEvents = {};
+        }
+        // Prune expired local RTDN markers
+        for (const [mid, exp] of Object.entries(this.state.processedRtdnEvents)) {
+          if (exp <= nowMs) delete this.state.processedRtdnEvents[mid];
+        }
+
+        if (cleanMessageId && (this.state.processedRtdnEvents[cleanMessageId] ?? 0) > nowMs) {
+          return {
+            applied: false,
+            reason: 'duplicate_message' as const,
+            record: this.state.entitlements[tokenHash] ?? null,
+          };
+        }
+
+        const existing = this.state.entitlements[tokenHash] ?? null;
+        const lastEventMs = existing?.lastRtdnEventTimeMillis ?? null;
+        if (incomingEventMs !== null && lastEventMs !== null && incomingEventMs < lastEventMs) {
+          if (cleanMessageId) {
+            this.state.processedRtdnEvents[cleanMessageId] = nowMs + FIRESTORE_RTDN_EVENT_TTL_MS;
+            this.persistToDisk(nowMs);
+          }
+          return {
+            applied: false,
+            reason: 'stale_out_of_order' as const,
+            record: existing,
+          };
+        }
+
+        const updated = this.buildUpdatedRecord(tokenHash, existing, input, nowMs);
+        updated.lastRtdnEventTimeMillis =
+          incomingEventMs !== null
+            ? Math.max(lastEventMs ?? 0, incomingEventMs)
+            : (lastEventMs ?? null);
+        this.state.entitlements[tokenHash] = updated;
+        if (cleanMessageId) {
+          this.state.processedRtdnEvents[cleanMessageId] = nowMs + FIRESTORE_RTDN_EVENT_TTL_MS;
+        }
+        this.persistToDisk(nowMs);
+
+        return {
+          applied: true,
+          reason: 'applied' as const,
+          record: updated,
+        };
+      });
+    }
+
+    const rtdnDocId = cleanMessageId ? hashDocKey(cleanMessageId) : '';
+    const rtdnExpiresAtMs = nowMs + FIRESTORE_RTDN_EVENT_TTL_MS;
+    const rtdnExpireAt = new Date(rtdnExpiresAtMs);
+
+    const txResult = await this.firestore.runTransaction(async (tx) => {
+      if (rtdnDocId) {
+        const seen = await tx.get<{ expiresAtMs?: number }>(COL_RTDN_EVENTS, rtdnDocId);
+        if (seen && Number(seen.expiresAtMs ?? 0) > nowMs) {
+          return {
+            applied: false,
+            reason: 'duplicate_message' as const,
+            record: null as StoredEntitlementRecord | null,
+          };
+        }
+      }
+
+      const existing = await tx.get<StoredEntitlementRecord & Record<string, unknown>>(
+        COL_ENTITLEMENTS,
+        tokenHash
+      );
+      const lastEventMs =
+        typeof existing?.lastRtdnEventTimeMillis === 'number'
+          ? existing.lastRtdnEventTimeMillis
+          : null;
+
+      if (incomingEventMs !== null && lastEventMs !== null && incomingEventMs < lastEventMs) {
+        if (rtdnDocId) {
+          tx.set(COL_RTDN_EVENTS, rtdnDocId, {
+            messageIdHash: rtdnDocId,
+            tokenHash,
+            notificationType: input.notificationType ?? null,
+            eventTimeMillis: incomingEventMs,
+            outcome: 'stale_out_of_order',
+            processedAt: nowMs,
+            expiresAtMs: rtdnExpiresAtMs,
+            expireAt: rtdnExpireAt,
+          });
+        }
+        return {
+          applied: false,
+          reason: 'stale_out_of_order' as const,
+          record: existing ?? null,
+        };
+      }
+
+      const updated = this.buildUpdatedRecord(tokenHash, existing, input, nowMs);
+      updated.lastRtdnEventTimeMillis =
+        incomingEventMs !== null
+          ? Math.max(lastEventMs ?? 0, incomingEventMs)
+          : (lastEventMs ?? null);
+
+      tx.set(COL_ENTITLEMENTS, tokenHash, updated as unknown as Record<string, unknown>);
+      if (rtdnDocId) {
+        tx.set(COL_RTDN_EVENTS, rtdnDocId, {
+          messageIdHash: rtdnDocId,
+          tokenHash,
+          notificationType: input.notificationType ?? null,
+          eventTimeMillis: incomingEventMs,
+          outcome: 'applied',
+          processedAt: nowMs,
+          expiresAtMs: rtdnExpiresAtMs,
+          expireAt: rtdnExpireAt,
+        });
+      }
+
+      return {
+        applied: true,
+        reason: 'applied' as const,
+        record: updated,
+      };
+    });
+
+    if (txResult.applied && txResult.record) {
+      this.state.entitlements[tokenHash] = txResult.record;
+    }
+
+    return txResult;
   }
 
   public async getRecordBySignedTokenAsync(
@@ -916,12 +1142,16 @@ export class PersistentEntitlementStore {
       used[params.feature] = nextUsed;
       const reservationId = `rsv_${crypto.randomBytes(12).toString('hex')}`;
 
+      const quotaExpireAt = new Date(nowMs + FIRESTORE_QUOTA_TTL_MS);
+      const reservationExpireAt = new Date(nowMs + FIRESTORE_RESERVATION_TTL_MS);
+
       tx.set(COL_FEATURE_QUOTAS, docId, {
         dayKey,
         subjectKeyHash: subjectHash,
         used,
         rewards,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       tx.set(COL_QUOTA_RESERVATIONS, reservationId, {
@@ -932,6 +1162,7 @@ export class PersistentEntitlementStore {
         refunded: false,
         createdAt: nowMs,
         refundedAt: null,
+        expireAt: reservationExpireAt,
       });
 
       return {
@@ -1002,10 +1233,14 @@ export class PersistentEntitlementStore {
       const nextUsed = Math.max(0, currentUsed - 1);
       used[params.feature] = nextUsed;
 
+      const quotaExpireAt = new Date(nowMs + FIRESTORE_QUOTA_TTL_MS);
+      const reservationExpireAt = new Date(nowMs + FIRESTORE_RESERVATION_TTL_MS);
+
       tx.set(COL_QUOTA_RESERVATIONS, cleanRsvId, {
         ...rsv,
         refunded: true,
         refundedAt: nowMs,
+        expireAt: reservationExpireAt,
       });
 
       tx.set(COL_FEATURE_QUOTAS, quotaDocId, {
@@ -1014,6 +1249,7 @@ export class PersistentEntitlementStore {
         used,
         rewards,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       return {
@@ -1103,11 +1339,16 @@ export class PersistentEntitlementStore {
       const nextRewards = currentRewards + rule.rewardBonusPerAd;
       rewards[params.feature] = nextRewards;
 
+      const rewardExpiresAtMs = nowMs + 24 * 60 * 60 * 1000;
+      const rewardExpireAt = new Date(nowMs + FIRESTORE_REWARD_NONCE_TTL_MS);
+      const quotaExpireAt = new Date(nowMs + FIRESTORE_QUOTA_TTL_MS);
+
       tx.set(COL_REWARD_NONCES, nonceDocId, {
         nonceHash: nonceDocId,
         subjectKeyHash: subjectHash,
         feature: params.feature,
-        expiresAtMs: nowMs + 24 * 60 * 60 * 1000,
+        expiresAtMs: rewardExpiresAtMs,
+        expireAt: rewardExpireAt,
         createdAt: nowMs,
       });
 
@@ -1117,6 +1358,7 @@ export class PersistentEntitlementStore {
         used,
         rewards,
         updatedAt: nowMs,
+        expireAt: quotaExpireAt,
       });
 
       return {

@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { isPlaceholderValue } from './deployConfigValidator';
 
 export interface CorsConfigOptions {
   appUrl?: string;
@@ -29,7 +30,7 @@ const ALLOWED_HEADERS = [
 
 function normalizeExactOrigin(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('*')) {
+  if (!trimmed || trimmed.includes('*') || isPlaceholderValue(trimmed)) {
     return null;
   }
   try {
@@ -66,7 +67,11 @@ export function buildAllowedOriginSet(options: CorsConfigOptions = {}): Set<stri
     }
   }
 
-  const rawExtra = options.extraOriginsRaw ?? process.env.ALLOWED_CORS_ORIGINS ?? '';
+  const rawExtra =
+    options.extraOriginsRaw ??
+    [process.env.ALLOWED_CORS_ORIGINS ?? '', process.env.CORS_ALLOWED_ORIGINS ?? '']
+      .filter(Boolean)
+      .join(',');
   for (const part of rawExtra.split(',')) {
     const normalized = normalizeExactOrigin(part);
     if (normalized) {

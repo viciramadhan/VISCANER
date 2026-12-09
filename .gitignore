@@ -38,3 +38,8 @@ public/vendor/opencv.js
 public/assets/aistudio/
 android/app/src/main/assets/public/assets/aistudio/
 .viscaner-data/
+
+# Local project-filled Cloud Run environment files (keep deploy/cloudrun.env.yaml as template only)
+deploy/*.prod.yaml
+deploy/*.local.yaml
+
