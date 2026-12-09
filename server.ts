@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -23,6 +24,10 @@ import {
   type StoredEntitlementRecord,
 } from './src/server/entitlementStore';
 import {
+  resolveStorageBackendFromEnv,
+  type FirestoreDocumentClient,
+} from './src/server/firestoreClient';
+import {
   SUBSCRIPTION_CONFIG,
   isProEntitlementActive,
   isValidFeatureKey,
@@ -33,10 +38,42 @@ import crypto from 'crypto';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT =
-  process.env.NODE_ENV === 'production'
-    ? Number(process.env.PORT) || 3000
-    : Number(process.env.DEFAULT_APP_PORT) || 3000;
+export function resolveServerPort(env: NodeJS.ProcessEnv = process.env): number {
+  const rawPort = env.PORT?.trim();
+  if (rawPort) {
+    const parsed = Number.parseInt(rawPort, 10);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 65535) {
+      return parsed;
+    }
+  }
+  if (env.NODE_ENV === 'production' || Boolean(env.K_SERVICE)) {
+    return 8080;
+  }
+  const rawDefault = env.DEFAULT_APP_PORT?.trim();
+  if (rawDefault) {
+    const parsedDefault = Number.parseInt(rawDefault, 10);
+    if (Number.isFinite(parsedDefault) && parsedDefault > 0 && parsedDefault <= 65535) {
+      return parsedDefault;
+    }
+  }
+  return 3000;
+}
+
+export function resolveProductionDistDir(baseDir: string = __dirname): string {
+  const candidates = [
+    path.resolve(baseDir, 'dist'),
+    path.resolve(baseDir, '..', 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+      return candidate;
+    }
+  }
+  return path.resolve(process.cwd(), 'dist');
+}
+
+const PORT = resolveServerPort();
 const OCR_MODEL = 'gemini-4-hydrogen';
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
 const MAX_BASE64_LENGTH = 24 * 1024 * 1024;
@@ -47,10 +84,20 @@ export interface CreateAppOptions {
   cors?: CorsConfigOptions;
   quotaStorePath?: string;
   quotaLimits?: Partial<QuotaLimitsConfig>;
+  storage?: {
+    backend?: 'firestore' | 'file';
+    firestoreClient?: FirestoreDocumentClient;
+    firestoreProjectId?: string;
+    firestoreDatabaseId?: string;
+    firestoreCollectionPrefix?: string;
+    firestoreServiceAccountJson?: string;
+    requirePersistentStorage?: boolean;
+  };
   rateLimit?: {
     windowMs?: number;
     maxGeneral?: number;
     maxOcr?: number;
+    maxBilling?: number;
     duplicateBurstWindowMs?: number;
     maxDuplicateBurst?: number;
   };
@@ -121,6 +168,31 @@ export function sanitizeLogError(err: unknown): string {
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]{32,}/gi, '[REDACTED_IMAGE_DATA]')
     .slice(0, 320);
+}
+
+function logStructured(
+  severity: 'INFO' | 'WARNING' | 'ERROR',
+  event: string,
+  meta: Record<string, unknown> = {}
+): void {
+  const safeMeta: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    safeMeta[k] = typeof v === 'string' ? sanitizeLogError(v) : v;
+  }
+  const entry = JSON.stringify({
+    severity,
+    service: 'viscaner-backend',
+    event,
+    timestamp: new Date().toISOString(),
+    ...safeMeta,
+  });
+  if (severity === 'ERROR') {
+    console.error(entry);
+  } else if (severity === 'WARNING') {
+    console.warn(entry);
+  } else {
+    console.log(entry);
+  }
 }
 
 export function isBlockedInternalHostname(hostname: string): boolean {
@@ -206,10 +278,16 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   app: Express;
   quotaStore: PersistentQuotaStore;
   entitlementStore: PersistentEntitlementStore;
+  storageMode: 'firestore' | 'file';
+  setShuttingDown: (draining: boolean) => void;
 } {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', options.trustProxy ?? 1);
+  let isShuttingDown = false;
+  const setShuttingDown = (draining: boolean) => {
+    isShuttingDown = draining;
+  };
 
   // Strict payload size cap on JSON API bodies + capture exact raw wire bytes for Play Integrity requestHash
   app.use(
@@ -281,7 +359,26 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     next();
   });
 
-  // Persistent daily quota + Play Integrity replay nonce store (survives server restart)
+  // Resolve persistent storage backend (Firestore recommended on Cloud Run; local file fallback for dev/tests)
+  const storageResolution = resolveStorageBackendFromEnv({
+    storageBackend: options.storage?.backend,
+    firestoreClient: options.storage?.firestoreClient,
+    firestoreProjectId: options.storage?.firestoreProjectId,
+    firestoreDatabaseId: options.storage?.firestoreDatabaseId,
+    firestoreCollectionPrefix: options.storage?.firestoreCollectionPrefix,
+    firestoreServiceAccountJson: options.storage?.firestoreServiceAccountJson,
+  });
+
+  const requirePersistent =
+    options.storage?.requirePersistentStorage ??
+    process.env.REQUIRE_PERSISTENT_STORAGE?.trim().toLowerCase() === 'true';
+  if (requirePersistent && storageResolution.mode !== 'firestore') {
+    throw new Error(
+      'REQUIRE_PERSISTENT_STORAGE=true aktif, tetapi backend storage belum menggunakan Firestore. Set STORAGE_BACKEND=firestore dan FIRESTORE_PROJECT_ID.'
+    );
+  }
+
+  // Persistent daily quota + Play Integrity replay nonce store
   const quotaStorePath =
     options.quotaStorePath ||
     process.env.QUOTA_STORE_PATH?.trim() ||
@@ -298,7 +395,9 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       options.quotaLimits?.dailyGlobal ?? parsePositiveIntEnv('DAILY_QUOTA_GLOBAL', 2000),
   };
 
-  const quotaStore = new PersistentQuotaStore(quotaStorePath, quotaLimits);
+  const quotaStore = new PersistentQuotaStore(quotaStorePath, quotaLimits, {
+    firestoreClient: storageResolution.firestoreClient,
+  });
 
   // Persistent Google Play subscription entitlement & Free feature quota store
   const entitlementStorePath =
@@ -309,7 +408,10 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     options.billing?.entitlementSigningSecret ?? process.env.ENTITLEMENT_SIGNING_SECRET?.trim();
   const entitlementStore = new PersistentEntitlementStore(
     entitlementStorePath,
-    entitlementSigningSecret
+    entitlementSigningSecret,
+    {
+      firestoreClient: storageResolution.firestoreClient,
+    }
   );
   const billingNowFn = options.billing?.nowFn ?? (() => Date.now());
   const billingVerifier = new PlayBillingVerifier({
@@ -317,6 +419,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       options.billing?.expectedPackageName ||
       options.playIntegrity?.expectedPackageName ||
       process.env.GOOGLE_PLAY_PACKAGE_NAME?.trim() ||
+      process.env.GOOGLE_PLAY_APPLICATION_ID?.trim() ||
       process.env.EXPECTED_ANDROID_PACKAGE_ID?.trim() ||
       SUBSCRIPTION_CONFIG.packageName,
     serviceAccountJson: options.billing?.serviceAccountJson,
@@ -330,13 +433,44 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     ''
   ).trim();
 
+  // Lightweight Cloud Run startup/liveness/readiness probe (exempt from /api rate limits & CORS)
+  app.get('/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (isShuttingDown) {
+      return res.status(503).json({
+        ok: false,
+        status: 'draining',
+        service: 'VISCANER',
+        storageBackend: storageResolution.mode,
+      });
+    }
+    return res.status(200).json({
+      ok: true,
+      status: 'ready',
+      service: 'VISCANER',
+      storageBackend: storageResolution.mode,
+      persistentMultiInstance: entitlementStore.isPersistentMultiInstance(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // Dedicated rate limiter for billing verification / restore / reward endpoints
   const billingRateLimiter = createRateLimiter({
     windowMs: options.rateLimit?.windowMs ?? parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 60_000),
-    maxRequests: parsePositiveIntEnv('RATE_LIMIT_MAX_BILLING', 30),
+    maxRequests:
+      options.rateLimit?.maxBilling ?? parsePositiveIntEnv('RATE_LIMIT_MAX_BILLING', 30),
     duplicateBurstWindowMs: 0,
     keyPrefix: 'api-billing',
     message: 'Terlalu banyak permintaan verifikasi langganan. Tunggu sebentar lalu coba lagi.',
+  });
+
+  // Dedicated rate limiter for Google Cloud Pub/Sub RTDN push webhook
+  const rtdnRateLimiter = createRateLimiter({
+    windowMs: options.rateLimit?.windowMs ?? parsePositiveIntEnv('RATE_LIMIT_WINDOW_MS', 60_000),
+    maxRequests: parsePositiveIntEnv('RATE_LIMIT_MAX_RTDN', 120),
+    duplicateBurstWindowMs: 0,
+    keyPrefix: 'api-billing-rtdn',
+    message: 'Terlalu banyak permintaan webhook RTDN dalam waktu singkat.',
   });
 
   // General API rate limiter
@@ -372,6 +506,8 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
   const expectedPackageName =
     options.playIntegrity?.expectedPackageName ||
+    process.env.GOOGLE_PLAY_PACKAGE_NAME?.trim() ||
+    process.env.GOOGLE_PLAY_APPLICATION_ID?.trim() ||
     process.env.EXPECTED_ANDROID_PACKAGE_ID?.trim() ||
     'com.viciramadhan.viscaner';
 
@@ -405,44 +541,52 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     decoderFn: options.playIntegrity?.decoderFn,
   });
 
-  // Persistent daily quota enforcement middleware for AI endpoints
-  const dailyQuotaGuard = (req: Request, res: Response, next: NextFunction) => {
-    const ipHash = hashIdentifier(extractClientIp(req));
-    const auth = req.viscanerAuth ?? {
-      installId:
-        typeof req.headers['x-viscaner-install-id'] === 'string' &&
-        req.headers['x-viscaner-install-id'].trim()
-          ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
-          : `anon:${ipHash}`,
-      integrityVerified: false,
-      integrityMode: 'unverified_fallback' as const,
-    };
+  // Persistent daily quota enforcement middleware for AI endpoints (multi-instance safe)
+  const dailyQuotaGuard = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ipHash = hashIdentifier(extractClientIp(req));
+      const auth = req.viscanerAuth ?? {
+        installId:
+          typeof req.headers['x-viscaner-install-id'] === 'string' &&
+          req.headers['x-viscaner-install-id'].trim()
+            ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
+            : `anon:${ipHash}`,
+        integrityVerified: false,
+        integrityMode: 'unverified_fallback' as const,
+      };
 
-    const quotaRes = quotaStore.consumeQuota({
-      installId: auth.installId,
-      ipKey: ipHash,
-      endpoint: req.path,
-      integrityVerified: auth.integrityVerified,
-    });
+      const quotaRes = await quotaStore.consumeQuotaAsync({
+        installId: auth.installId,
+        ipKey: ipHash,
+        endpoint: req.path,
+        integrityVerified: auth.integrityVerified,
+      });
 
-    res.setHeader('X-Quota-Day', quotaRes.dayKey);
-    res.setHeader('X-Quota-Remaining-Install', String(quotaRes.remaining.install));
-    res.setHeader('X-Quota-Remaining-Global', String(quotaRes.remaining.global));
+      res.setHeader('X-Quota-Day', quotaRes.dayKey);
+      res.setHeader('X-Quota-Remaining-Install', String(quotaRes.remaining.install));
+      res.setHeader('X-Quota-Remaining-Global', String(quotaRes.remaining.global));
 
-    if (!quotaRes.allowed) {
-      if (quotaRes.retryAfterSec) {
-        res.setHeader('Retry-After', String(quotaRes.retryAfterSec));
+      if (!quotaRes.allowed) {
+        if (quotaRes.retryAfterSec) {
+          res.setHeader('Retry-After', String(quotaRes.retryAfterSec));
+        }
+        return res.status(429).json({
+          error:
+            quotaRes.message ||
+            'Kuota harian layanan AI OCR telah tercapai. Silakan coba lagi besok.',
+          code: quotaRes.reason || 'DAILY_QUOTA_EXCEEDED',
+          retryAfterSec: quotaRes.retryAfterSec,
+        });
       }
-      return res.status(429).json({
-        error:
-          quotaRes.message ||
-          'Kuota harian layanan AI OCR telah tercapai. Silakan coba lagi besok.',
-        code: quotaRes.reason || 'DAILY_QUOTA_EXCEEDED',
-        retryAfterSec: quotaRes.retryAfterSec,
+
+      return next();
+    } catch (err) {
+      logStructured('ERROR', 'daily_quota_guard_failed', { error: sanitizeLogError(err) });
+      return res.status(503).json({
+        error: 'Layanan penyimpanan kuota sedang tidak tersedia. Coba lagi sebentar.',
+        code: 'QUOTA_STORAGE_UNAVAILABLE',
       });
     }
-
-    return next();
   };
 
   const aiProtectionChain = [aiRateLimiter, playIntegrityGuard, dailyQuotaGuard];
@@ -469,16 +613,34 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     }
   };
 
-  app.get('/api/health', (_req, res) => {
-    const today = quotaStore.getTodaySummary();
-    res.json({
+  app.get('/api/health', async (_req, res) => {
+    if (isShuttingDown) {
+      return res.status(503).json({
+        ok: false,
+        status: 'draining',
+        service: 'VISCANER',
+      });
+    }
+    const today = await quotaStore.getTodaySummaryAsync().catch(() => quotaStore.getTodaySummary());
+    return res.json({
       ok: true,
+      status: 'ready',
       service: 'VISCANER',
-      version: '2.2.0',
+      version: '2.3.0',
       packageId: expectedPackageName,
       aiConfigured: isGeminiConfigured() || Boolean(options.testAiHandlers),
       restorationEndpoint: true,
       externalRestorationModelConfigured: Boolean(getValidatedRestorationModelUrl()),
+      storage: {
+        backend: storageResolution.mode,
+        persistentMultiInstance: entitlementStore.isPersistentMultiInstance(),
+        signingSecretConfigured: entitlementStore.isSigningSecretConfigured(),
+      },
+      cloudRun: {
+        detected: Boolean(process.env.K_SERVICE),
+        service: process.env.K_SERVICE || null,
+        revision: process.env.K_REVISION || null,
+      },
       monetization: {
         billingConfigured: billingVerifier.isConfigured(),
         rtdnConfigured: Boolean(rtdnVerificationToken),
@@ -1425,7 +1587,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       });
 
       if (verified.pending || verified.code === 'PENDING_PAYMENT') {
-        const snapshot = entitlementStore.buildEntitlementSnapshot({
+        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
           record: null,
           subjectKey,
           notice: verified.message,
@@ -1443,7 +1605,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       if (!verified.valid) {
         const httpStatus =
           verified.code === 'NOT_CONFIGURED' || verified.code === 'UPSTREAM_ERROR' ? 503 : 400;
-        const snapshot = entitlementStore.buildEntitlementSnapshot({
+        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
           record: null,
           subjectKey,
           notice: verified.message,
@@ -1457,7 +1619,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         });
       }
 
-      const stored = entitlementStore.upsertVerifiedEntitlement({
+      const stored = await entitlementStore.upsertVerifiedEntitlementAsync({
         purchaseToken,
         packageName: verified.packageName,
         productId: verified.productId || SUBSCRIPTION_CONFIG.productId,
@@ -1470,7 +1632,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         nowMs,
       });
 
-      const snapshot = entitlementStore.buildEntitlementSnapshot({
+      const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
         record: stored.record,
         subjectKey,
         entitlementToken: stored.entitlementToken,
@@ -1486,7 +1648,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         entitlement: snapshot,
       });
     } catch (err) {
-      console.error('[VISCANER /api/billing/verify]', sanitizeLogError(err));
+      logStructured('ERROR', 'billing_verify_failed', { error: sanitizeLogError(err) });
       if (res.headersSent) return;
       return res.status(500).json({
         verified: false,
@@ -1515,7 +1677,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
       const candidates = body.purchases.slice(0, 10);
       if (candidates.length === 0) {
-        const snapshot = entitlementStore.buildEntitlementSnapshot({
+        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
           record: null,
           subjectKey,
           notice: 'Tidak ditemukan langganan VISCANER Pro aktif pada akun Google Play ini.',
@@ -1559,7 +1721,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
           continue;
         }
 
-        const stored = entitlementStore.upsertVerifiedEntitlement({
+        const stored = await entitlementStore.upsertVerifiedEntitlementAsync({
           purchaseToken: typeof item.purchaseToken === 'string' ? item.purchaseToken.trim() : '',
           packageName: resVerify.packageName,
           productId: resVerify.productId || SUBSCRIPTION_CONFIG.productId,
@@ -1589,7 +1751,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         });
       }
 
-      const snapshot = entitlementStore.buildEntitlementSnapshot({
+      const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
         record: bestRecord,
         subjectKey,
         entitlementToken: bestToken,
@@ -1604,7 +1766,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         entitlement: snapshot,
       });
     } catch (err) {
-      console.error('[VISCANER /api/billing/restore]', sanitizeLogError(err));
+      logStructured('ERROR', 'billing_restore_failed', { error: sanitizeLogError(err) });
       if (res.headersSent) return;
       return res.status(500).json({
         restored: false,
@@ -1615,151 +1777,214 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // Authoritative server entitlement & Free quota snapshot (never trusts client isPro)
-  app.get('/api/billing/status', billingRateLimiter, (req, res) => {
-    const subjectKey = extractSubjectKey(req);
-    const nowMs = billingNowFn();
-    const entitlementToken = extractEntitlementTokenHeader(req);
-    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
-    const snapshot = entitlementStore.buildEntitlementSnapshot({
-      record,
-      subjectKey,
-      entitlementToken: record ? entitlementToken : undefined,
-      nowMs,
-    });
-    return res.json({
-      ok: true,
-      billingConfigured: billingVerifier.isConfigured(),
-      entitlement: snapshot,
-    });
-  });
-
-  // Server-enforced Free quota consumption (only called on successful execution or with rollback)
-  app.post('/api/billing/quota/consume', billingRateLimiter, (req, res) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      feature?: unknown;
-      action?: unknown;
-    };
-    if (!isValidFeatureKey(body.feature)) {
-      return res.status(400).json({
-        allowed: false,
-        code: 'INVALID_FEATURE',
-        error: 'Fitur yang diminta tidak dikenali.',
-      });
-    }
-
-    const subjectKey = extractSubjectKey(req);
-    const nowMs = billingNowFn();
-    const entitlementToken = extractEntitlementTokenHeader(req);
-    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
-    const isPro = record ? isProEntitlementActive(record.status, record.expiryTimeMillis, nowMs) : false;
-
-    if (body.action === 'refund') {
-      if (!isPro) {
-        entitlementStore.refundFeatureQuota({ subjectKey, feature: body.feature, nowMs });
-      }
-      const snapshot = entitlementStore.buildEntitlementSnapshot({
+  app.get('/api/billing/status', billingRateLimiter, async (req, res) => {
+    try {
+      const subjectKey = extractSubjectKey(req);
+      const nowMs = billingNowFn();
+      const entitlementToken = extractEntitlementTokenHeader(req);
+      const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
+      const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
         record,
         subjectKey,
         entitlementToken: record ? entitlementToken : undefined,
         nowMs,
       });
       return res.json({
-        allowed: true,
-        refunded: !isPro,
-        quota: snapshot.quotas[body.feature],
+        ok: true,
+        billingConfigured: billingVerifier.isConfigured(),
+        storageBackend: storageResolution.mode,
         entitlement: snapshot,
       });
+    } catch (err) {
+      logStructured('ERROR', 'billing_status_failed', { error: sanitizeLogError(err) });
+      if (res.headersSent) return;
+      return res.status(500).json({
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        error: 'Gagal membaca status langganan saat ini.',
+      });
     }
+  });
 
-    const result = entitlementStore.consumeFeatureQuota({
-      subjectKey,
-      feature: body.feature,
-      isProActive: isPro,
-      nowMs,
-    });
-    const snapshot = entitlementStore.buildEntitlementSnapshot({
-      record,
-      subjectKey,
-      entitlementToken: record ? entitlementToken : undefined,
-      nowMs,
-    });
+  // Server-enforced Free quota consumption & single-use reservation refund (multi-instance atomic)
+  app.post('/api/billing/quota/consume', billingRateLimiter, async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        feature?: unknown;
+        action?: unknown;
+        reservationId?: unknown;
+      };
+      if (!isValidFeatureKey(body.feature)) {
+        return res.status(400).json({
+          allowed: false,
+          code: 'INVALID_FEATURE',
+          error: 'Fitur yang diminta tidak dikenali.',
+        });
+      }
 
-    if (!result.allowed) {
-      return res.status(429).json({
-        allowed: false,
-        code: result.reason,
-        error: result.message,
+      const subjectKey = extractSubjectKey(req);
+      const nowMs = billingNowFn();
+      const entitlementToken = extractEntitlementTokenHeader(req);
+      const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
+      const isPro = record ? isProEntitlementActive(record.status, record.expiryTimeMillis, nowMs) : false;
+
+      if (body.action === 'refund') {
+        if (isPro) {
+          const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+            record,
+            subjectKey,
+            entitlementToken: record ? entitlementToken : undefined,
+            nowMs,
+          });
+          return res.json({
+            allowed: true,
+            refunded: false,
+            quota: snapshot.quotas[body.feature],
+            entitlement: snapshot,
+          });
+        }
+
+        const reservationId =
+          typeof body.reservationId === 'string' ? body.reservationId.trim() : '';
+        const refundRes = await entitlementStore.refundFeatureQuotaAsync({
+          subjectKey,
+          feature: body.feature,
+          reservationId,
+          nowMs,
+        });
+        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+          record,
+          subjectKey,
+          entitlementToken: record ? entitlementToken : undefined,
+          nowMs,
+        });
+        if (!refundRes.refunded) {
+          return res.status(400).json({
+            allowed: false,
+            refunded: false,
+            code: refundRes.reason || 'REFUND_INVALID_OR_ALREADY_PROCESSED',
+            error: 'Pengembalian kuota tidak valid atau sudah pernah diproses sebelumnya.',
+            quota: snapshot.quotas[body.feature],
+            entitlement: snapshot,
+          });
+        }
+        return res.json({
+          allowed: true,
+          refunded: true,
+          quota: snapshot.quotas[body.feature],
+          entitlement: snapshot,
+        });
+      }
+
+      const result = await entitlementStore.consumeFeatureQuotaAsync({
+        subjectKey,
+        feature: body.feature,
+        isProActive: isPro,
+        nowMs,
+      });
+      const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+        record,
+        subjectKey,
+        entitlementToken: record ? entitlementToken : undefined,
+        nowMs,
+      });
+
+      if (!result.allowed) {
+        return res.status(429).json({
+          allowed: false,
+          code: result.reason,
+          error: result.message,
+          quota: result.quota,
+          entitlement: snapshot,
+        });
+      }
+
+      return res.json({
+        allowed: true,
+        reservationId: result.reservationId,
         quota: result.quota,
         entitlement: snapshot,
       });
+    } catch (err) {
+      logStructured('ERROR', 'billing_quota_consume_failed', { error: sanitizeLogError(err) });
+      if (res.headersSent) return;
+      return res.status(503).json({
+        allowed: false,
+        code: 'QUOTA_STORAGE_UNAVAILABLE',
+        error: 'Layanan kuota sedang tidak tersedia. Coba lagi sebentar.',
+      });
     }
-
-    return res.json({
-      allowed: true,
-      quota: result.quota,
-      entitlement: snapshot,
-    });
   });
 
   // Voluntary Rewarded Ad credit grant (requires verified reward completion callback)
-  app.post('/api/billing/reward', billingRateLimiter, (req, res) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      feature?: unknown;
-      rewardNonce?: unknown;
-      rewardVerified?: unknown;
-    };
+  app.post('/api/billing/reward', billingRateLimiter, async (req, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+        feature?: unknown;
+        rewardNonce?: unknown;
+        rewardVerified?: unknown;
+      };
 
-    if (!isValidFeatureKey(body.feature)) {
-      return res.status(400).json({
-        granted: false,
-        code: 'INVALID_FEATURE',
-        error: 'Fitur reward tidak valid.',
+      if (!isValidFeatureKey(body.feature)) {
+        return res.status(400).json({
+          granted: false,
+          code: 'INVALID_FEATURE',
+          error: 'Fitur reward tidak valid.',
+        });
+      }
+
+      const rewardNonce = typeof body.rewardNonce === 'string' ? body.rewardNonce.trim() : '';
+      const rewardVerified = body.rewardVerified === true;
+      const subjectKey = extractSubjectKey(req);
+      const nowMs = billingNowFn();
+
+      const result = await entitlementStore.grantVerifiedRewardCreditAsync({
+        subjectKey,
+        feature: body.feature,
+        rewardNonce,
+        rewardVerified,
+        nowMs,
       });
-    }
 
-    const rewardNonce = typeof body.rewardNonce === 'string' ? body.rewardNonce.trim() : '';
-    const rewardVerified = body.rewardVerified === true;
-    const subjectKey = extractSubjectKey(req);
-    const nowMs = billingNowFn();
+      const entitlementToken = extractEntitlementTokenHeader(req);
+      const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
+      const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+        record,
+        subjectKey,
+        entitlementToken: record ? entitlementToken : undefined,
+        nowMs,
+      });
 
-    const result = entitlementStore.grantVerifiedRewardCredit({
-      subjectKey,
-      feature: body.feature,
-      rewardNonce,
-      rewardVerified,
-      nowMs,
-    });
+      if (!result.granted) {
+        return res.status(400).json({
+          granted: false,
+          code: result.reason,
+          error: result.message,
+          quota: result.quota,
+          entitlement: snapshot,
+        });
+      }
 
-    const entitlementToken = extractEntitlementTokenHeader(req);
-    const record = entitlementStore.getRecordBySignedToken(entitlementToken, nowMs);
-    const snapshot = entitlementStore.buildEntitlementSnapshot({
-      record,
-      subjectKey,
-      entitlementToken: record ? entitlementToken : undefined,
-      nowMs,
-    });
-
-    if (!result.granted) {
-      return res.status(400).json({
-        granted: false,
-        code: result.reason,
-        error: result.message,
+      return res.json({
+        granted: true,
+        message: result.message,
         quota: result.quota,
         entitlement: snapshot,
       });
+    } catch (err) {
+      logStructured('ERROR', 'billing_reward_failed', { error: sanitizeLogError(err) });
+      if (res.headersSent) return;
+      return res.status(503).json({
+        granted: false,
+        code: 'REWARD_STORAGE_UNAVAILABLE',
+        error: 'Layanan pencatatan hadiah iklan sedang tidak tersedia.',
+      });
     }
-
-    return res.json({
-      granted: true,
-      message: result.message,
-      quota: result.quota,
-      entitlement: snapshot,
-    });
   });
 
   // Google Play Real-Time Developer Notifications (RTDN) Pub/Sub Push Webhook
   // Requires PLAY_RTDN_VERIFICATION_TOKEN configured on server & Google Cloud Pub/Sub subscription.
-  app.post('/api/billing/rtdn', async (req, res) => {
+  app.post('/api/billing/rtdn', rtdnRateLimiter, async (req, res) => {
     try {
       if (!rtdnVerificationToken) {
         return res.status(503).json({
@@ -1799,8 +2024,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         return res.status(400).json({ ok: false, code: 'INVALID_RTDN_PAYLOAD' });
       }
 
-      const decodedJson = Buffer.from(encodedData, 'base64').toString('utf8');
-      const notification = JSON.parse(decodedJson) as {
+      let notification: {
         packageName?: string;
         subscriptionNotification?: {
           notificationType?: number;
@@ -1809,6 +2033,12 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         };
         testNotification?: Record<string, unknown>;
       };
+      try {
+        const decodedJson = Buffer.from(encodedData, 'base64').toString('utf8');
+        notification = JSON.parse(decodedJson);
+      } catch {
+        return res.status(400).json({ ok: false, code: 'INVALID_RTDN_PAYLOAD' });
+      }
 
       if (notification.testNotification) {
         return res.status(200).json({ ok: true, handled: 'test_notification' });
@@ -1819,44 +2049,93 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         return res.status(200).json({ ok: true, handled: 'ignored_non_subscription' });
       }
 
+      const nowMs = billingNowFn();
       const verified = await billingVerifier.verifyAndAcknowledge({
         packageName: notification.packageName,
         productId: subNotif.subscriptionId || SUBSCRIPTION_CONFIG.productId,
         purchaseToken: subNotif.purchaseToken,
       });
 
+      // Google Play RTDN notificationType 12 = SUBSCRIPTION_REVOKED (immediate refund/revocation)
+      const isImmediateRevoke = subNotif.notificationType === 12;
+
       if (verified.valid) {
-        entitlementStore.upsertVerifiedEntitlement({
+        const effectiveStatus: EntitlementStatus = isImmediateRevoke
+          ? 'PRO_EXPIRED'
+          : verified.status;
+        const effectiveExpiry = isImmediateRevoke
+          ? Math.min(verified.expiryTimeMillis ?? nowMs, nowMs)
+          : verified.expiryTimeMillis;
+
+        await entitlementStore.upsertVerifiedEntitlementAsync({
           purchaseToken: subNotif.purchaseToken,
           packageName: verified.packageName,
           productId: verified.productId || SUBSCRIPTION_CONFIG.productId,
           basePlanId: verified.basePlanId || SUBSCRIPTION_CONFIG.basePlans.monthly,
-          status: verified.status,
-          expiryTimeMillis: verified.expiryTimeMillis,
-          autoRenewing: verified.autoRenewing,
+          status: effectiveStatus,
+          expiryTimeMillis: effectiveExpiry,
+          autoRenewing: isImmediateRevoke ? false : verified.autoRenewing,
           acknowledged: verified.acknowledged,
           latestOrderId: verified.latestOrderId,
-          nowMs: billingNowFn(),
+          nowMs,
+        });
+
+        return res.status(200).json({
+          ok: true,
+          handled: isImmediateRevoke ? 'subscription_revoked' : 'subscription_synced',
+          status: effectiveStatus,
         });
       }
 
       return res.status(200).json({
         ok: true,
-        handled: 'subscription_synced',
+        handled: 'subscription_unverified',
+        code: verified.code,
         status: verified.status,
       });
     } catch (err) {
-      console.error('[VISCANER /api/billing/rtdn]', sanitizeLogError(err));
+      logStructured('ERROR', 'billing_rtdn_failed', { error: sanitizeLogError(err) });
       if (res.headersSent) return;
       return res.status(500).json({ ok: false, code: 'RTDN_PROCESSING_ERROR' });
     }
   });
 
-  return { app, quotaStore, entitlementStore };
+  // Final Express error handler: never expose raw stack traces or sensitive secrets
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logStructured('ERROR', 'unhandled_api_error', { error: sanitizeLogError(err) });
+    if (res.headersSent) return;
+    return res.status(500).json({
+      error: 'Terjadi kesalahan internal pada server VISCANER.',
+      code: 'INTERNAL_SERVER_ERROR',
+    });
+  });
+
+  return {
+    app,
+    quotaStore,
+    entitlementStore,
+    storageMode: storageResolution.mode,
+    setShuttingDown,
+  };
 }
 
 async function startServer() {
-  const { app } = createVisCanerApp();
+  const { app, entitlementStore, storageMode, setShuttingDown } = createVisCanerApp();
+
+  if (process.env.K_SERVICE) {
+    if (storageMode !== 'firestore') {
+      logStructured('WARNING', 'cloudrun_ephemeral_storage_warning', {
+        message:
+          'Cloud Run terdeteksi tetapi storage masih mode file lokal. Aktifkan STORAGE_BACKEND=firestore dan FIRESTORE_PROJECT_ID agar entitlement & kuota permanen antar-instance.',
+      });
+    }
+    if (!entitlementStore.isSigningSecretConfigured()) {
+      logStructured('WARNING', 'cloudrun_ephemeral_signing_secret_warning', {
+        message:
+          'ENTITLEMENT_SIGNING_SECRET belum dikonfigurasi di Secret Manager. Token sesi tidak akan konsisten antar-instance Cloud Run.',
+      });
+    }
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -1866,16 +2145,65 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const distDir = resolveProductionDistDir(__dirname);
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+    }
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path === '/health') {
+        return next();
+      }
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(404).json({
+          error: 'Frontend static bundle tidak tersedia pada instance ini.',
+          code: 'NOT_FOUND',
+        });
+      }
+      return res.sendFile(indexHtmlPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`VISCANER server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    logStructured('INFO', 'server_started', {
+      port: PORT,
+      host: '0.0.0.0',
+      nodeEnv: process.env.NODE_ENV || 'development',
+      storageBackend: storageMode,
+      cloudRunService: process.env.K_SERVICE || null,
+    });
   });
+
+  // Align keep-alive timeouts above Google Cloud Load Balancer's 60s idle timeout
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  let shutdownStarted = false;
+  const handleShutdownSignal = (signal: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    setShuttingDown(true);
+    logStructured('INFO', 'graceful_shutdown_started', { signal });
+
+    const forceTimer = setTimeout(() => {
+      logStructured('WARNING', 'graceful_shutdown_forced_exit', { signal });
+      process.exit(0);
+    }, 8_500);
+    forceTimer.unref();
+
+    httpServer.close((err) => {
+      clearTimeout(forceTimer);
+      if (err) {
+        logStructured('ERROR', 'graceful_shutdown_error', { error: sanitizeLogError(err) });
+        process.exit(1);
+      }
+      logStructured('INFO', 'graceful_shutdown_completed', { signal });
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', () => handleShutdownSignal('SIGTERM'));
+  process.on('SIGINT', () => handleShutdownSignal('SIGINT'));
 }
 
 const isDirectExecution =
@@ -1883,11 +2211,12 @@ const isDirectExecution =
   Boolean(process.argv[1]) &&
   (path.resolve(process.argv[1]) === path.resolve(__filename) ||
     path.basename(process.argv[1]) === 'server.ts' ||
-    path.basename(process.argv[1]) === 'server.js');
+    path.basename(process.argv[1]) === 'server.js' ||
+    path.basename(process.argv[1]) === 'server.mjs');
 
 if (isDirectExecution) {
   startServer().catch((err) => {
-    console.error('Failed to start VISCANER server:', err);
+    logStructured('ERROR', 'server_boot_failed', { error: sanitizeLogError(err) });
     process.exit(1);
   });
 }

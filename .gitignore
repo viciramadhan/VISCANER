@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+dist-server/
+dev-dist/
 coverage/
 .DS_Store
 *.log
@@ -16,6 +18,8 @@ coverage/
 *.pk8
 *.pepk
 play-service-account*.json
+firestore-service-account*.json
+*service-account*.json
 google-services.json
 android/app/google-services.json
 android/keystore.properties

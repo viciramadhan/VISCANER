@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { FirestoreDocumentClient } from './firestoreClient';
 
 export interface DailyBucketState {
   globalCount: number;
@@ -62,11 +63,24 @@ export interface QuotaCheckResult {
   dayKey: string;
 }
 
+export interface QuotaStoreOptions {
+  firestoreClient?: FirestoreDocumentClient | null;
+}
+
 const MAX_RETAINED_DAYS = 7;
 const MAX_RECENT_LOGS = 200;
 
+const COL_AI_QUOTA_GLOBAL = 'ai_quota_global';
+const COL_AI_QUOTA_INSTALL = 'ai_quota_install';
+const COL_AI_QUOTA_IP = 'ai_quota_ip';
+const COL_REPLAY_NONCES = 'play_integrity_nonces';
+
 function getUtcDayKey(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function hashDocKey(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
 }
 
 function secondsUntilNextUtcMidnight(nowMs: number): number {
@@ -96,17 +110,19 @@ function createEmptyStore(nowMs: number): PersistedQuotaFile {
 }
 
 /**
- * File-backed persistent daily quota + replay nonce store.
- * Writes atomically (temp file + rename) so usage counters and consumed Play Integrity
- * nonces survive server restarts without requiring native database compilation.
+ * Persistent daily AI quota + Play Integrity replay nonce store.
+ * Supports Google Cloud Firestore ACID transactions (Cloud Run multi-instance safe)
+ * as well as atomic local JSON file fallback (local development & single-process tests).
  */
 export class PersistentQuotaStore {
   private readonly filePath: string;
   private readonly limits: QuotaLimitsConfig;
+  private readonly firestore: FirestoreDocumentClient | null;
   private state: PersistedQuotaFile;
   private writeSeq = 0;
+  private localMutex: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string, limits: QuotaLimitsConfig) {
+  constructor(filePath: string, limits: QuotaLimitsConfig, options: QuotaStoreOptions = {}) {
     this.filePath = path.resolve(filePath);
     this.limits = {
       dailyPerInstall: Math.max(1, limits.dailyPerInstall),
@@ -114,15 +130,40 @@ export class PersistentQuotaStore {
       dailyUnverifiedIp: Math.max(1, limits.dailyUnverifiedIp),
       dailyGlobal: Math.max(1, limits.dailyGlobal),
     };
-    this.state = this.loadFromDisk();
+    this.firestore = options.firestoreClient ?? null;
+    this.state = this.firestore ? createEmptyStore(Date.now()) : this.loadFromDisk();
+  }
+
+  public getStorageMode(): 'firestore' | 'file' {
+    return this.firestore ? 'firestore' : 'file';
+  }
+
+  public isPersistentMultiInstance(): boolean {
+    return Boolean(this.firestore);
   }
 
   public getStorePath(): string {
-    return this.filePath;
+    return this.firestore
+      ? `firestore://${this.firestore.projectId}/${this.firestore.databaseId}`
+      : this.filePath;
   }
 
   public getLimits(): QuotaLimitsConfig {
     return { ...this.limits };
+  }
+
+  private async runWithLocalMutex<T>(fn: () => Promise<T> | T): Promise<T> {
+    let release!: () => void;
+    const prev = this.localMutex;
+    this.localMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   private loadFromDisk(): PersistedQuotaFile {
@@ -157,14 +198,12 @@ export class PersistentQuotaStore {
   }
 
   private pruneOldState(nowMs: number): void {
-    // Prune expired replay nonces
     for (const [nonce, expiresAt] of Object.entries(this.state.replayNonces)) {
       if (typeof expiresAt !== 'number' || expiresAt <= nowMs) {
         delete this.state.replayNonces[nonce];
       }
     }
 
-    // Retain only recent days to keep store compact
     const dayKeys = Object.keys(this.state.days).sort();
     if (dayKeys.length > MAX_RETAINED_DAYS) {
       const toDelete = dayKeys.slice(0, dayKeys.length - MAX_RETAINED_DAYS);
@@ -179,6 +218,7 @@ export class PersistentQuotaStore {
   }
 
   private persistToDisk(nowMs: number): void {
+    if (this.firestore) return;
     this.pruneOldState(nowMs);
     this.state.updatedAt = nowMs;
 
@@ -208,8 +248,7 @@ export class PersistentQuotaStore {
   }
 
   /**
-   * Atomically checks and consumes 1 daily AI quota unit if within per-install, per-IP,
-   * and global daily caps. Persists immediately to disk.
+   * Synchronously checks & consumes 1 daily AI quota unit (local file backend).
    */
   public consumeQuota(input: QuotaCheckInput): QuotaCheckResult {
     const nowMs = input.nowMs ?? Date.now();
@@ -300,7 +339,6 @@ export class PersistentQuotaStore {
       };
     }
 
-    // Consume quota and persist immediately
     bucket.globalCount = usedGlobal + 1;
     bucket.byInstall[safeInstall] = usedInstall + 1;
     bucket.byIp[safeIp] = usedIp + 1;
@@ -329,9 +367,136 @@ export class PersistentQuotaStore {
   }
 
   /**
-   * Registers a single-use Play Integrity nonce/token digest on disk.
-   * Returns false if the nonce was already used (replay attack detected).
+   * Atomically checks & consumes 1 daily AI quota unit (Firestore ACID transaction or local mutex).
    */
+  public async consumeQuotaAsync(input: QuotaCheckInput): Promise<QuotaCheckResult> {
+    if (!this.firestore) {
+      return this.runWithLocalMutex(() => this.consumeQuota(input));
+    }
+
+    const nowMs = input.nowMs ?? Date.now();
+    const dayKey = getUtcDayKey(nowMs);
+    const rawInstall = input.installId.trim().slice(0, 96);
+    const safeIp = input.ipKey.trim().slice(0, 96) || 'unknown';
+    const safeInstall = input.integrityVerified
+      ? rawInstall || `verified:${safeIp}`
+      : `unverified:${safeIp}:${rawInstall || 'anon'}`;
+
+    const ipCap = input.integrityVerified ? this.limits.dailyPerIp : this.limits.dailyUnverifiedIp;
+    const retryAfterSec = secondsUntilNextUtcMidnight(nowMs);
+
+    const installDocId = `${dayKey}__${hashDocKey(safeInstall)}`;
+    const ipDocId = `${dayKey}__${hashDocKey(safeIp)}`;
+
+    return this.firestore.runTransaction(async (tx) => {
+      const globalDoc = await tx.get<{
+        count?: number;
+        byEndpoint?: Record<string, number>;
+      }>(COL_AI_QUOTA_GLOBAL, dayKey);
+      const installDoc = await tx.get<{ count?: number }>(COL_AI_QUOTA_INSTALL, installDocId);
+      const ipDoc = await tx.get<{ count?: number; unverifiedCount?: number }>(
+        COL_AI_QUOTA_IP,
+        ipDocId
+      );
+
+      const usedGlobal = Number(globalDoc?.count ?? 0);
+      const usedInstall = Number(installDoc?.count ?? 0);
+      const usedIp = Number(ipDoc?.count ?? 0);
+      const usedUnverifiedIp = Number(ipDoc?.unverifiedCount ?? 0);
+      const effectiveIpUsed = input.integrityVerified ? usedIp : usedUnverifiedIp;
+
+      if (usedGlobal >= this.limits.dailyGlobal) {
+        return {
+          allowed: false,
+          reason: 'GLOBAL_DAILY_QUOTA_EXCEEDED' as const,
+          message: 'Kuota harian layanan AI VISCANER telah mencapai batas global. Silakan coba lagi besok.',
+          retryAfterSec,
+          remaining: {
+            install: Math.max(0, this.limits.dailyPerInstall - usedInstall),
+            ip: Math.max(0, ipCap - effectiveIpUsed),
+            global: 0,
+          },
+          used: { install: usedInstall, ip: effectiveIpUsed, global: usedGlobal },
+          dayKey,
+        };
+      }
+
+      if (usedInstall >= this.limits.dailyPerInstall) {
+        return {
+          allowed: false,
+          reason: 'INSTALL_DAILY_QUOTA_EXCEEDED' as const,
+          message:
+            'Batas pemakaian harian AI OCR pada perangkat ini sudah tercapai. Fitur scan, edit, dan PDF tetap aktif offline.',
+          retryAfterSec,
+          remaining: {
+            install: 0,
+            ip: Math.max(0, ipCap - effectiveIpUsed),
+            global: Math.max(0, this.limits.dailyGlobal - usedGlobal),
+          },
+          used: { install: usedInstall, ip: effectiveIpUsed, global: usedGlobal },
+          dayKey,
+        };
+      }
+
+      if (effectiveIpUsed >= ipCap) {
+        return {
+          allowed: false,
+          reason: 'IP_DAILY_QUOTA_EXCEEDED' as const,
+          message:
+            'Batas pemakaian harian AI OCR untuk jaringan ini sudah tercapai. Silakan coba lagi besok.',
+          retryAfterSec,
+          remaining: {
+            install: Math.max(0, this.limits.dailyPerInstall - usedInstall),
+            ip: 0,
+            global: Math.max(0, this.limits.dailyGlobal - usedGlobal),
+          },
+          used: { install: usedInstall, ip: effectiveIpUsed, global: usedGlobal },
+          dayKey,
+        };
+      }
+
+      const nextByEndpoint: Record<string, number> = {
+        ...((globalDoc?.byEndpoint as Record<string, number>) ?? {}),
+      };
+      nextByEndpoint[input.endpoint] = Number(nextByEndpoint[input.endpoint] ?? 0) + 1;
+
+      tx.set(COL_AI_QUOTA_GLOBAL, dayKey, {
+        dayKey,
+        count: usedGlobal + 1,
+        byEndpoint: nextByEndpoint,
+        updatedAt: nowMs,
+      });
+
+      tx.set(COL_AI_QUOTA_INSTALL, installDocId, {
+        dayKey,
+        count: usedInstall + 1,
+        updatedAt: nowMs,
+      });
+
+      tx.set(COL_AI_QUOTA_IP, ipDocId, {
+        dayKey,
+        count: usedIp + 1,
+        unverifiedCount: input.integrityVerified ? usedUnverifiedIp : usedUnverifiedIp + 1,
+        updatedAt: nowMs,
+      });
+
+      return {
+        allowed: true,
+        remaining: {
+          install: Math.max(0, this.limits.dailyPerInstall - (usedInstall + 1)),
+          ip: Math.max(0, ipCap - (effectiveIpUsed + 1)),
+          global: Math.max(0, this.limits.dailyGlobal - (usedGlobal + 1)),
+        },
+        used: {
+          install: usedInstall + 1,
+          ip: effectiveIpUsed + 1,
+          global: usedGlobal + 1,
+        },
+        dayKey,
+      };
+    });
+  }
+
   public consumeReplayNonce(nonceKey: string, ttlMs = 10 * 60 * 1000, nowMs = Date.now()): boolean {
     const cleanKey = nonceKey.trim();
     if (!cleanKey) return false;
@@ -344,6 +509,32 @@ export class PersistentQuotaStore {
     this.state.replayNonces[cleanKey] = nowMs + Math.max(60_000, ttlMs);
     this.persistToDisk(nowMs);
     return true;
+  }
+
+  public async consumeReplayNonceAsync(
+    nonceKey: string,
+    ttlMs = 10 * 60 * 1000,
+    nowMs = Date.now()
+  ): Promise<boolean> {
+    if (!this.firestore) {
+      return this.runWithLocalMutex(() => this.consumeReplayNonce(nonceKey, ttlMs, nowMs));
+    }
+
+    const cleanKey = nonceKey.trim();
+    if (!cleanKey) return false;
+    const docId = hashDocKey(cleanKey);
+
+    return this.firestore.runTransaction(async (tx) => {
+      const existing = await tx.get<{ expiresAtMs?: number }>(COL_REPLAY_NONCES, docId);
+      if (existing && Number(existing.expiresAtMs ?? 0) > nowMs) {
+        return false;
+      }
+      tx.set(COL_REPLAY_NONCES, docId, {
+        expiresAtMs: nowMs + Math.max(60_000, ttlMs),
+        updatedAt: nowMs,
+      });
+      return true;
+    });
   }
 
   public getTodaySummary(nowMs = Date.now()): {
@@ -363,6 +554,32 @@ export class PersistentQuotaStore {
       uniqueInstalls: Object.keys(bucket.byInstall).length,
       uniqueIps: Object.keys(bucket.byIp).length,
       byEndpoint: { ...bucket.byEndpoint },
+    };
+  }
+
+  public async getTodaySummaryAsync(nowMs = Date.now()): Promise<{
+    dayKey: string;
+    globalUsed: number;
+    globalLimit: number;
+    uniqueInstalls: number;
+    uniqueIps: number;
+    byEndpoint: Record<string, number>;
+  }> {
+    if (!this.firestore) {
+      return this.getTodaySummary(nowMs);
+    }
+    const dayKey = getUtcDayKey(nowMs);
+    const globalDoc = await this.firestore.getDocument<{
+      count?: number;
+      byEndpoint?: Record<string, number>;
+    }>(COL_AI_QUOTA_GLOBAL, dayKey);
+    return {
+      dayKey,
+      globalUsed: Number(globalDoc?.count ?? 0),
+      globalLimit: this.limits.dailyGlobal,
+      uniqueInstalls: 0,
+      uniqueIps: 0,
+      byEndpoint: { ...((globalDoc?.byEndpoint as Record<string, number>) ?? {}) },
     };
   }
 }

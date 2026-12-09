@@ -581,6 +581,7 @@ export async function executeWithFeatureQuota<T>(
   }
 
   let consumedOnServer = false;
+  let serverReservationId: string | undefined;
   if (isApiProxyConfigured()) {
     try {
       const resp = await customFetch(resolveApiUrl('/api/billing/quota/consume'), {
@@ -590,6 +591,7 @@ export async function executeWithFeatureQuota<T>(
       });
       const data = (await resp.json().catch(() => ({}))) as {
         allowed?: boolean;
+        reservationId?: string;
         error?: string;
         entitlement?: EntitlementSnapshot;
       };
@@ -608,6 +610,7 @@ export async function executeWithFeatureQuota<T>(
       }
       if (resp.ok && data.allowed) {
         consumedOnServer = true;
+        serverReservationId = typeof data.reservationId === 'string' ? data.reservationId : undefined;
       }
     } catch {
       // If server unreachable, allow offline/graceful execution without crashing
@@ -618,13 +621,17 @@ export async function executeWithFeatureQuota<T>(
     const value = await operation();
     return { ok: true, value, quotaExceeded: false, entitlement: currentSnapshot };
   } catch (err) {
-    // Refund quota on server so failed operations NEVER reduce Free quota
-    if (consumedOnServer && isApiProxyConfigured()) {
+    // Refund quota on server AT MOST ONCE using single-use reservationId so failed operations NEVER reduce Free quota
+    if (consumedOnServer && serverReservationId && isApiProxyConfigured()) {
       try {
         const refundResp = await customFetch(resolveApiUrl('/api/billing/quota/consume'), {
           method: 'POST',
           headers: buildBillingHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ feature, action: 'refund' }),
+          body: JSON.stringify({
+            feature,
+            action: 'refund',
+            reservationId: serverReservationId,
+          }),
         });
         const refundData = (await refundResp.json().catch(() => ({}))) as {
           entitlement?: EntitlementSnapshot;

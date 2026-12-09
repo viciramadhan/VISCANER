@@ -397,10 +397,18 @@ export function createPlayIntegrityMiddleware(config: PlayIntegrityVerifierConfi
         }
       }
 
-      // Single-use replay protection persisted on disk (blocks replay of same nonce or token)
+      // Single-use replay protection persisted across restarts & Cloud Run instances
       const tokenDigest = crypto.createHash('sha256').update(integrityToken).digest('hex').slice(0, 32);
-      const nonceAccepted = config.quotaStore.consumeReplayNonce(`nonce:${clientNonce}`, maxTokenAgeMs * 2, nowMs);
-      const tokenAccepted = config.quotaStore.consumeReplayNonce(`tok:${tokenDigest}`, maxTokenAgeMs * 2, nowMs);
+      const nonceAccepted = await config.quotaStore.consumeReplayNonceAsync(
+        `nonce:${clientNonce}`,
+        maxTokenAgeMs * 2,
+        nowMs
+      );
+      const tokenAccepted = await config.quotaStore.consumeReplayNonceAsync(
+        `tok:${tokenDigest}`,
+        maxTokenAgeMs * 2,
+        nowMs
+      );
 
       if (!nonceAccepted || !tokenAccepted) {
         return res.status(403).json({

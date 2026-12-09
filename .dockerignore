@@ -1,0 +1,41 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-server/
+dev-dist/
+coverage/
+build/
+
+# Version control & IDE/CI artifacts
+.git/
+.github/
+.gitignore
+.aistudio/
+.viscaner-data/
+.DS_Store
+*.log
+
+# Secrets & local environment files (NEVER copy into container image)
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.pk8
+*.pepk
+*service-account*.json
+google-services.json
+
+# Android native project & release binaries (not needed on Cloud Run)
+android/
+release-artifacts/
+*.apk
+*.aab
+
+# Tests & documentation
+src/__tests__/
+docs/
+*.md
+public/assets/aistudio/
