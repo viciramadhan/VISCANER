@@ -14,7 +14,7 @@ on:
       version_code:
         description: 'Android versionCode override (integer, e.g. 1, 2, 3)'
         required: false
-        default: '1'
+        default: '2'
       version_name:
         description: 'Android versionName override (semver, e.g. 1.0.0)'
         required: false
@@ -61,7 +61,7 @@ jobs:
           VAR_VER_NAME: ${{ vars.ANDROID_VERSION_NAME }}
         run: |
           set -euo pipefail
-          VER_CODE="${INPUT_VER_CODE:-${VAR_VER_CODE:-1}}"
+          VER_CODE="${INPUT_VER_CODE:-${VAR_VER_CODE:-2}}"
           VER_NAME="${INPUT_VER_NAME:-${VAR_VER_NAME:-1.0.0}}"
           if ! printf '%s' "$VER_CODE" | grep -Eq '^[1-9][0-9]*$'; then
             echo "::error::ANDROID_VERSION_CODE must be a positive integer (got: $VER_CODE)"

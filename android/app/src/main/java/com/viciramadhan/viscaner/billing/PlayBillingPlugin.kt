@@ -103,6 +103,7 @@ class PlayBillingPlugin : Plugin() {
         val created = BillingClient.newBuilder(context.applicationContext)
             .setListener(purchasesUpdatedListener)
             .enablePendingPurchases(pendingParams)
+            .enableAutoServiceReconnection()
             .build()
         billingClient = created
         return created
@@ -206,7 +207,7 @@ class PlayBillingPlugin : Plugin() {
                 .setProductList(listOf(product))
                 .build()
 
-            client.queryProductDetailsAsync(params) { billingResult, productDetailsList ->
+            client.queryProductDetailsAsync(params) { billingResult, queryProductDetailsResult ->
                 if (billingResult.responseCode != BillingClient.BillingResponseCode.OK) {
                     call.resolve(
                         JSObject().apply {
@@ -219,6 +220,7 @@ class PlayBillingPlugin : Plugin() {
                     return@queryProductDetailsAsync
                 }
 
+                val productDetailsList = queryProductDetailsResult.productDetailsList
                 val details = productDetailsList.firstOrNull { it.productId == PlayBillingLogic.PRODUCT_ID }
                 cachedProductDetails.set(details)
 
@@ -360,8 +362,8 @@ class PlayBillingPlugin : Plugin() {
                 val params = QueryProductDetailsParams.newBuilder()
                     .setProductList(listOf(product))
                     .build()
-                getOrCreateBillingClient().queryProductDetailsAsync(params) { res, list ->
-                    val found = list.firstOrNull { it.productId == PlayBillingLogic.PRODUCT_ID }
+                getOrCreateBillingClient().queryProductDetailsAsync(params) { res, queryProductDetailsResult ->
+                    val found = queryProductDetailsResult.productDetailsList.firstOrNull { it.productId == PlayBillingLogic.PRODUCT_ID }
                     if (res.responseCode == BillingClient.BillingResponseCode.OK && found != null) {
                         cachedProductDetails.set(found)
                         launchWithDetails(found)
