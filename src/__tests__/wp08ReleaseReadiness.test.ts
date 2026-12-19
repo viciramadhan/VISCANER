@@ -194,7 +194,7 @@ describe('WP-08: Google Play Closed Testing & Release Readiness', () => {
     expect(workflow).toContain('android.permission.WRITE_EXTERNAL_STORAGE');
   });
 
-  it('WP-08.8: ships truthful Indonesian HTML Privacy Policy and Play Console Data Safety release kit with explicit owner placeholders', () => {
+  it('WP-08.8: ships truthful Indonesian HTML Privacy Policy and Play Console Data Safety release kit with completed owner details', () => {
     const privacyHtml = fs.readFileSync(path.join(root, 'public/privacy-policy.html'), 'utf8');
     const releaseDoc = fs.readFileSync(
       path.join(root, 'docs/PLAY_CONSOLE_DATA_SAFETY_AND_RELEASE.md'),
@@ -206,7 +206,8 @@ describe('WP-08: Google Play Closed Testing & Release Readiness', () => {
     expect(privacyHtml).toContain('Google Gemini API');
     expect(privacyHtml).toContain('Google Play Integrity');
     expect(privacyHtml).toContain('Android System Photo Picker');
-    expect(privacyHtml).toContain('[WAJIB DIISI PEMILIK APLIKASI:');
+    expect(privacyHtml).toContain('Khayra Loka');
+    expect(privacyHtml).not.toContain('[WAJIB DIISI');
 
     expect(releaseDoc).toContain('Data Safety');
     expect(releaseDoc).toContain('PLAY_INTEGRITY_POLICY=strict');
