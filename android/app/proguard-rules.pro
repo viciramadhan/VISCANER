@@ -59,3 +59,11 @@
 -keep class kotlin.Metadata { *; }
 -dontwarn kotlinx.coroutines.**
 -dontwarn org.apache.cordova.**
+
+# Guava Android optional compile-time annotations (safe for R8)
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn com.google.j2objc.annotations.**
+-dontwarn javax.annotation.**
+-dontwarn org.checkerframework.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+

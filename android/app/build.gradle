@@ -168,6 +168,7 @@ dependencies {
     implementation "androidx.camera:camera-view:$cameraXVersion"
     implementation "androidx.exifinterface:exifinterface:$androidxExifInterfaceVersion"
     implementation "androidx.concurrent:concurrent-futures:$androidxConcurrentFuturesVersion"
+    implementation "com.google.guava:guava:$guavaAndroidVersion"
     implementation "com.microsoft.onnxruntime:onnxruntime-android:$onnxRuntimeVersion"
     implementation "com.google.android.play:integrity:$playIntegrityVersion"
     implementation "com.google.android.gms:play-services-mlkit-document-scanner:$mlKitDocumentScannerVersion"
