@@ -27,7 +27,7 @@ if (requireReleaseSigning && !hasReleaseSigning) {
     )
 }
 
-def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "2").trim().toInteger()
+def resolvedVersionCode = (System.getenv("ANDROID_VERSION_CODE") ?: "3").trim().toInteger()
 def resolvedVersionName = (System.getenv("ANDROID_VERSION_NAME") ?: "1.0.0").trim()
 
 // Official Google AdMob Test IDs (used ONLY in debug builds; release requires real env IDs)

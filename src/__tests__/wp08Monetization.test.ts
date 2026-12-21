@@ -90,6 +90,7 @@ async function startBillingTestServer(options: {
 
   const { app, entitlementStore } = createVisCanerApp({
     quotaStorePath: path.join(tmpDir, 'quota.json'),
+    rateLimit: { maxGeneral: 300, maxOcr: 120, maxBilling: 200 },
     billing: {
       entitlementStorePath: path.join(tmpDir, 'entitlements.json'),
       entitlementSigningSecret: 'wp08-test-signing-secret-min-32-chars-ok',
@@ -980,7 +981,27 @@ describe('WP-08 Monetization: AdMob, Rewarded Ads, Quotas, Document Preservation
       expect(blockedRun.ok).toBe(false);
       expect(blockedRun.quotaExceeded).toBe(true);
 
-      // Rotating X-VISCANER-Install-Id from the SAME IP cannot mint fresh Free quota!
+      // A different legitimate user sharing the same NAT/Wi-Fi IP is allowed (up to 10x baseLimit per IP),
+      // while unbounded X-VISCANER-Install-Id rotation is still capped once the 10x IP ceiling is reached.
+      for (let rotatedIdx = 2; rotatedIdx <= 10; rotatedIdx++) {
+        const installId = `shared-ip-install-${String(rotatedIdx).padStart(2, '0')}`;
+        for (let k = 0; k < limit; k++) {
+          const sharedRes = await fetch(`${srv.baseUrl}/api/translate-document`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-VISCANER-Install-Id': installId,
+            },
+            body: JSON.stringify({
+              text: `Shared IP user ${rotatedIdx} call ${k}`,
+              targetLanguage: 'Indonesia',
+            }),
+          });
+          expect(sharedRes.status).toBe(200);
+        }
+      }
+
+      // 11th rotated install ID from the SAME IP exceeds the 10x IP ceiling -> blocked with 429
       const rotatedRes = await fetch(`${srv.baseUrl}/api/translate-document`, {
         method: 'POST',
         headers: {

@@ -26,6 +26,7 @@
 -keep class com.viciramadhan.viscaner.picker.** { *; }
 -keep class com.viciramadhan.viscaner.restoration.** { *; }
 -keep class com.viciramadhan.viscaner.scanner.** { *; }
+-keep class com.viciramadhan.viscaner.share.** { *; }
 
 # CameraX & AndroidX Camera2 Interop
 -keep class androidx.camera.** { *; }

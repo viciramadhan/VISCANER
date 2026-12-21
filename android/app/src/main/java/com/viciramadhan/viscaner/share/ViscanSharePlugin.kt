@@ -58,7 +58,7 @@ class ViscanSharePlugin : Plugin() {
         }
     }
 
-    override fun handleOnStop() {
+    protected override fun handleOnStop() {
         super.handleOnStop()
         if (pendingCall != null) {
             activityStoppedDuringShare = true
@@ -95,9 +95,9 @@ class ViscanSharePlugin : Plugin() {
         val authority = "${context.packageName}.fileprovider"
 
         try {
-            val rawList = filesArray.toList<Any>()
-            for (item in rawList) {
-                val rawUrl = item as? String ?: continue
+            for (i in 0 until filesArray.length()) {
+                val rawUrl = filesArray.optString(i, "").trim()
+                if (rawUrl.isEmpty()) continue
                 if (!rawUrl.startsWith("file:")) {
                     call.reject("Hanya URI file:// lokal yang didukung.", "UNSUPPORTED_URI")
                     return

@@ -657,9 +657,9 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
         const baseLimit = FEATURE_ACCESS_CONFIG[feature].freeDailyLimit;
         const integrityVerified = Boolean(req.viscanerAuth?.integrityVerified);
-        // Unverified clients cannot gain extra Free quota by rotating X-VISCANER-Install-Id;
-        // Play-Integrity-verified devices on shared Wi-Fi NAT receive a bounded 3x shared-IP ceiling.
-        const ipDailyLimit = integrityVerified ? baseLimit * 3 : baseLimit;
+        // Shared-IP daily ceiling: generous enough for legitimate users behind carrier CGNAT or
+        // shared Wi-Fi while still capping unbounded X-VISCANER-Install-Id rotation from a single IP.
+        const ipDailyLimit = integrityVerified ? baseLimit * 20 : baseLimit * 10;
 
         const consumeRes = await entitlementStore.consumeFeatureQuotaAsync({
           subjectKey,
@@ -1992,7 +1992,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         feature: body.feature,
         isProActive: isPro,
         ipLimitKey,
-        ipDailyLimit: baseLimit,
+        ipDailyLimit: baseLimit * 10,
         nowMs,
       });
       const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
