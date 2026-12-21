@@ -28,11 +28,14 @@ import {
   type FirestoreDocumentClient,
 } from './src/server/firestoreClient';
 import { PubSubRtdnAuthenticator, type RtdnAuthConfig } from './src/server/rtdnAuth';
+import { AdMobSsvVerifier, type AdMobSsvKeyFetcher } from './src/server/adMobSsvVerifier';
 import {
+  FEATURE_ACCESS_CONFIG,
   SUBSCRIPTION_CONFIG,
   isProEntitlementActive,
   isValidFeatureKey,
   type EntitlementStatus,
+  type MonetizedFeatureKey,
 } from './src/types/monetization';
 import crypto from 'crypto';
 
@@ -124,6 +127,8 @@ export interface CreateAppOptions {
     verifierFn?: PlaySubscriptionVerifierFn;
     acknowledgeFn?: PlaySubscriptionAcknowledgeFn;
     nowFn?: () => number;
+    adMobSsvPolicy?: 'strict' | 'optional';
+    adMobSsvKeyFetcher?: AdMobSsvKeyFetcher;
   };
   /** Optional stub handler used in automated server security tests so tests never bill Gemini. */
   testAiHandlers?: {
@@ -405,7 +410,9 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   const entitlementStorePath =
     options.billing?.entitlementStorePath ||
     process.env.ENTITLEMENT_STORE_PATH?.trim() ||
-    path.resolve(__dirname, '.viscaner-data', 'viscaner-entitlements.json');
+    (options.quotaStorePath
+      ? path.join(path.dirname(options.quotaStorePath), 'viscaner-entitlements.json')
+      : path.resolve(__dirname, '.viscaner-data', 'viscaner-entitlements.json'));
   const entitlementSigningSecret =
     options.billing?.entitlementSigningSecret ?? process.env.ENTITLEMENT_SIGNING_SECRET?.trim();
   const entitlementStore = new PersistentEntitlementStore(
@@ -434,6 +441,18 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     ...options.billing?.rtdnAuth,
     nowFn: options.billing?.rtdnAuth?.nowFn ?? billingNowFn,
   });
+  const adMobSsvVerifier = new AdMobSsvVerifier({
+    keyFetcher: options.billing?.adMobSsvKeyFetcher,
+  });
+  const rawAdMobSsvPolicy = (
+    options.billing?.adMobSsvPolicy ||
+    process.env.ADMOB_SSV_POLICY ||
+    'strict'
+  )
+    .trim()
+    .toLowerCase();
+  const adMobSsvPolicy: 'strict' | 'optional' =
+    rawAdMobSsvPolicy === 'optional' && process.env.NODE_ENV !== 'production' ? 'optional' : 'strict';
 
   // Lightweight Cloud Run startup/liveness/readiness probe (exempt from /api rate limits & CORS)
   app.get('/health', (_req, res) => {
@@ -591,6 +610,142 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     }
   };
 
+  const resolveSubjectKeyFromInstallId = (rawInstallId: string): string =>
+    `inst:${hashIdentifier(rawInstallId.trim().slice(0, 96)).slice(0, 24)}`;
+
+  const extractIpLimitKey = (req: Request): string => `ip:${hashIdentifier(extractClientIp(req))}`;
+
+  const extractSubjectKey = (req: Request): string => {
+    const rawInstall =
+      typeof req.headers['x-viscaner-install-id'] === 'string'
+        ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
+        : '';
+    if (rawInstall) {
+      return resolveSubjectKeyFromInstallId(rawInstall);
+    }
+    return extractIpLimitKey(req);
+  };
+
+  const extractEntitlementTokenHeader = (req: Request): string | undefined => {
+    const raw = req.headers['x-viscaner-entitlement-token'];
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+  };
+
+  /**
+   * Server-authoritative per-feature quota enforcement for all AI endpoints:
+   * - Verified Pro subscribers (signed X-VISCANER-Entitlement-Token) bypass Free daily limits.
+   * - Free callers are strictly bounded by both per-install AND anti-rotation per-IP daily limits.
+   * - Quota is automatically refunded ONLY by the server if the endpoint returns an error (>= 400)
+   *   or aborts before sending a response; successful (2xx) calls never refund.
+   */
+  const createFeatureQuotaGuard = (feature: MonetizedFeatureKey) => {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const subjectKey = extractSubjectKey(req);
+        const ipLimitKey = extractIpLimitKey(req);
+        const nowMs = billingNowFn();
+        const entitlementToken = extractEntitlementTokenHeader(req);
+        const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
+        const isPro = record
+          ? isProEntitlementActive(record.status, record.expiryTimeMillis, nowMs)
+          : false;
+
+        if (isPro) {
+          res.setHeader('X-VISCANER-Entitlement', 'pro');
+          return next();
+        }
+
+        const baseLimit = FEATURE_ACCESS_CONFIG[feature].freeDailyLimit;
+        const integrityVerified = Boolean(req.viscanerAuth?.integrityVerified);
+        // Unverified clients cannot gain extra Free quota by rotating X-VISCANER-Install-Id;
+        // Play-Integrity-verified devices on shared Wi-Fi NAT receive a bounded 3x shared-IP ceiling.
+        const ipDailyLimit = integrityVerified ? baseLimit * 3 : baseLimit;
+
+        const consumeRes = await entitlementStore.consumeFeatureQuotaAsync({
+          subjectKey,
+          feature,
+          isProActive: false,
+          ipLimitKey,
+          ipDailyLimit,
+          nowMs,
+        });
+
+        res.setHeader('X-VISCANER-Entitlement', 'free');
+        res.setHeader('X-Feature-Quota-Feature', feature);
+        res.setHeader('X-Feature-Quota-Remaining', String(consumeRes.quota.remainingToday));
+
+        if (!consumeRes.allowed) {
+          const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+            record,
+            subjectKey,
+            entitlementToken: record ? entitlementToken : undefined,
+            nowMs,
+          });
+          return res.status(429).json({
+            allowed: false,
+            code: consumeRes.reason || 'FEATURE_DAILY_QUOTA_EXCEEDED',
+            error: consumeRes.message,
+            quota: consumeRes.quota,
+            entitlement: snapshot,
+          });
+        }
+
+        const reservationId = consumeRes.reservationId;
+        if (reservationId) {
+          let settled = false;
+          const refundOnServerFailure = async () => {
+            if (settled) return;
+            settled = true;
+            await entitlementStore
+              .refundFeatureQuotaAsync({
+                subjectKey,
+                feature,
+                reservationId,
+                ipLimitKey,
+                nowMs: billingNowFn(),
+              })
+              .catch((refundErr) => {
+                logStructured('WARNING', 'server_auto_quota_refund_failed', {
+                  feature,
+                  error: sanitizeLogError(refundErr),
+                });
+              });
+          };
+
+          const originalJson = res.json.bind(res);
+          res.json = ((body: unknown) => {
+            if (res.statusCode >= 400 && !settled) {
+              void refundOnServerFailure().finally(() => {
+                originalJson(body);
+              });
+              return res;
+            }
+            settled = true;
+            return originalJson(body);
+          }) as typeof res.json;
+
+          res.on('close', () => {
+            if (!res.writableEnded && !settled) {
+              void refundOnServerFailure();
+            }
+          });
+        }
+
+        return next();
+      } catch (err) {
+        logStructured('ERROR', 'feature_quota_guard_failed', {
+          feature,
+          error: sanitizeLogError(err),
+        });
+        return res.status(503).json({
+          allowed: false,
+          code: 'QUOTA_STORAGE_UNAVAILABLE',
+          error: 'Layanan kuota sedang tidak tersedia. Coba lagi sebentar.',
+        });
+      }
+    };
+  };
+
   const aiProtectionChain = [aiRateLimiter, playIntegrityGuard, dailyQuotaGuard];
 
   const getValidatedRestorationModelUrl = (): string | null => {
@@ -647,6 +802,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         billingConfigured: billingVerifier.isConfigured(),
         rtdnConfigured: rtdnAuthenticator.isConfigured(),
         rtdnAuthMode: rtdnAuthenticator.getAuthMode(),
+        adMobSsvPolicy,
         subscriptionProductId: SUBSCRIPTION_CONFIG.productId,
         basePlans: [SUBSCRIPTION_CONFIG.basePlans.monthly, SUBSCRIPTION_CONFIG.basePlans.yearly],
       },
@@ -654,6 +810,8 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         corsWildcardRemoved: true,
         rateLimitEnabled: true,
         quotaPersistent: true,
+        serverEnforcedAiQuotas: true,
+        clientRefundDisabled: true,
         playIntegrityConfigured,
         playIntegrityPolicy,
         dailyQuotaGlobalRemaining: Math.max(0, today.globalLimit - today.globalUsed),
@@ -662,7 +820,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // ENGINE 04: Real Multimodal OCR (RAW OCR + STRUCTURED OCR + Smart Extraction)
-  app.post('/api/ocr', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/ocr', ...aiProtectionChain, createFeatureQuotaGuard('ai_ocr_cloud'), async (req, res) => {
     try {
       const { imageBase64, mimeType, pageNumber } = req.body as {
         imageBase64?: unknown;
@@ -891,7 +1049,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // ENGINE 04: AI Document Summary, Action Items & Detected Dates
-  app.post('/api/ai/summarize', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/ai/summarize', ...aiProtectionChain, createFeatureQuotaGuard('ai_ocr_cloud'), async (req, res) => {
     try {
       const { text, documentName, documentType } = req.body as {
         text?: unknown;
@@ -994,7 +1152,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // ENGINE 04: AI OCR Cleanup (preserve exact meaning, numbers & [TIDAK TERBACA])
-  app.post('/api/ai/cleanup', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/ai/cleanup', ...aiProtectionChain, createFeatureQuotaGuard('ai_ocr_cloud'), async (req, res) => {
     try {
       const { text } = req.body as { text?: unknown };
       if (typeof text !== 'string' || !text.trim()) {
@@ -1042,7 +1200,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // ENGINE 05 (WP-AI-01): Hybrid AI Document Restoration Diagnosis & Optional Neural Model Proxy
-  app.post('/api/ai/restore', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/ai/restore', ...aiProtectionChain, createFeatureQuotaGuard('ai_ocr_cloud'), async (req, res) => {
     const clampNum = (value: unknown, minVal: number, maxVal: number, fallback: number): number => {
       if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
       return Math.max(minVal, Math.min(maxVal, value));
@@ -1308,7 +1466,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     'Español (Spanish)',
   ]);
 
-  app.post('/api/translate-document', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/translate-document', ...aiProtectionChain, createFeatureQuotaGuard('ai_translate'), async (req, res) => {
     try {
       const { imageBase64, mimeType, text, targetLanguage } = req.body as {
         imageBase64?: unknown;
@@ -1420,7 +1578,7 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   });
 
   // PRO TOOL 02: AI Table Extraction for Scan-to-Excel (.xlsx / .csv)
-  app.post('/api/extract-table', ...aiProtectionChain, async (req, res) => {
+  app.post('/api/extract-table', ...aiProtectionChain, createFeatureQuotaGuard('scan_to_excel'), async (req, res) => {
     try {
       const { imageBase64, mimeType } = req.body as {
         imageBase64?: unknown;
@@ -1537,19 +1695,6 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
   // =========================================================================
   // WP-08 MONETIZATION: GOOGLE PLAY BILLING VERIFICATION & ENTITLEMENT API
   // =========================================================================
-  const extractSubjectKey = (req: Request): string => {
-    const ipHash = hashIdentifier(extractClientIp(req));
-    const rawInstall =
-      typeof req.headers['x-viscaner-install-id'] === 'string'
-        ? req.headers['x-viscaner-install-id'].trim().slice(0, 96)
-        : '';
-    return rawInstall ? `${ipHash.slice(0, 16)}:${hashIdentifier(rawInstall).slice(0, 16)}` : `ip:${ipHash}`;
-  };
-
-  const extractEntitlementTokenHeader = (req: Request): string | undefined => {
-    const raw = req.headers['x-viscaner-entitlement-token'];
-    return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-  };
 
   const rankEntitlementStatus = (
     status: EntitlementStatus,
@@ -1809,13 +1954,12 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     }
   });
 
-  // Server-enforced Free quota consumption & single-use reservation refund (multi-instance atomic)
+  // Server-enforced Free quota consumption (client-initiated refunds are permanently disabled)
   app.post('/api/billing/quota/consume', billingRateLimiter, async (req, res) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
         feature?: unknown;
         action?: unknown;
-        reservationId?: unknown;
       };
       if (!isValidFeatureKey(body.feature)) {
         return res.status(400).json({
@@ -1825,64 +1969,30 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
         });
       }
 
+      if (body.action === 'refund') {
+        return res.status(403).json({
+          allowed: false,
+          refunded: false,
+          code: 'CLIENT_REFUND_DISABLED',
+          error:
+            'Pengembalian kuota hanya dikelola otomatis oleh server saat terjadi kegagalan sistem.',
+        });
+      }
+
       const subjectKey = extractSubjectKey(req);
+      const ipLimitKey = extractIpLimitKey(req);
       const nowMs = billingNowFn();
       const entitlementToken = extractEntitlementTokenHeader(req);
       const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
       const isPro = record ? isProEntitlementActive(record.status, record.expiryTimeMillis, nowMs) : false;
 
-      if (body.action === 'refund') {
-        if (isPro) {
-          const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
-            record,
-            subjectKey,
-            entitlementToken: record ? entitlementToken : undefined,
-            nowMs,
-          });
-          return res.json({
-            allowed: true,
-            refunded: false,
-            quota: snapshot.quotas[body.feature],
-            entitlement: snapshot,
-          });
-        }
-
-        const reservationId =
-          typeof body.reservationId === 'string' ? body.reservationId.trim() : '';
-        const refundRes = await entitlementStore.refundFeatureQuotaAsync({
-          subjectKey,
-          feature: body.feature,
-          reservationId,
-          nowMs,
-        });
-        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
-          record,
-          subjectKey,
-          entitlementToken: record ? entitlementToken : undefined,
-          nowMs,
-        });
-        if (!refundRes.refunded) {
-          return res.status(400).json({
-            allowed: false,
-            refunded: false,
-            code: refundRes.reason || 'REFUND_INVALID_OR_ALREADY_PROCESSED',
-            error: 'Pengembalian kuota tidak valid atau sudah pernah diproses sebelumnya.',
-            quota: snapshot.quotas[body.feature],
-            entitlement: snapshot,
-          });
-        }
-        return res.json({
-          allowed: true,
-          refunded: true,
-          quota: snapshot.quotas[body.feature],
-          entitlement: snapshot,
-        });
-      }
-
+      const baseLimit = FEATURE_ACCESS_CONFIG[body.feature].freeDailyLimit;
       const result = await entitlementStore.consumeFeatureQuotaAsync({
         subjectKey,
         feature: body.feature,
         isProActive: isPro,
+        ipLimitKey,
+        ipDailyLimit: baseLimit,
         nowMs,
       });
       const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
@@ -1904,7 +2014,6 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
 
       return res.json({
         allowed: true,
-        reservationId: result.reservationId,
         quota: result.quota,
         entitlement: snapshot,
       });
@@ -1919,7 +2028,67 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
     }
   });
 
-  // Voluntary Rewarded Ad credit grant (requires verified reward completion callback)
+  // Google AdMob Server-Side Verification (SSV) signed callback endpoint
+  // Configure this exact HTTPS URL in AdMob Console -> Rewarded Ad Unit -> Server-side verification:
+  // https://<your-cloud-run-host>/api/billing/admob-ssv
+  app.get('/api/billing/admob-ssv', rtdnRateLimiter, async (req, res) => {
+    try {
+      const verification = await adMobSsvVerifier.verifyCallbackUrl(req.originalUrl);
+      if (!verification.valid || !verification.transactionId || !verification.customData) {
+        logStructured('WARNING', 'admob_ssv_rejected', {
+          code: verification.code || 'INVALID_SIGNATURE',
+        });
+        return res.status(400).json({
+          ok: false,
+          verified: false,
+          code: verification.code || 'INVALID_SIGNATURE',
+          error: verification.error || 'Verifikasi AdMob SSV gagal.',
+        });
+      }
+
+      const rawUserId = verification.userId || verification.customData.subjectKey || '';
+      if (!rawUserId) {
+        return res.status(400).json({
+          ok: false,
+          verified: false,
+          code: 'MISSING_USER_ID',
+          error: 'Parameter user_id AdMob SSV wajib diisi.',
+        });
+      }
+
+      const subjectKey = resolveSubjectKeyFromInstallId(rawUserId);
+      const nowMs = billingNowFn();
+      const result = await entitlementStore.grantVerifiedRewardCreditAsync({
+        subjectKey,
+        feature: verification.customData.feature,
+        rewardNonce: verification.transactionId,
+        rewardVerified: true,
+        ssvVerified: true,
+        clientNonce: verification.customData.nonce,
+        nowMs,
+      });
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        granted: result.granted,
+        code: result.reason,
+      });
+    } catch (err) {
+      logStructured('ERROR', 'admob_ssv_failed', { error: sanitizeLogError(err) });
+      if (res.headersSent) return;
+      return res.status(503).json({
+        ok: false,
+        verified: false,
+        code: 'REWARD_STORAGE_UNAVAILABLE',
+        error: 'Gagal memproses callback AdMob SSV.',
+      });
+    }
+  });
+
+  // Voluntary Rewarded Ad credit confirmation endpoint:
+  // In strict SSV mode (default & enforced in production), NEVER trusts client-asserted rewardVerified=true;
+  // only confirms credits already cryptographically verified via GET /api/billing/admob-ssv.
   app.post('/api/billing/reward', billingRateLimiter, async (req, res) => {
     try {
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
@@ -1937,20 +2106,72 @@ export function createVisCanerApp(options: CreateAppOptions = {}): {
       }
 
       const rewardNonce = typeof body.rewardNonce === 'string' ? body.rewardNonce.trim() : '';
-      const rewardVerified = body.rewardVerified === true;
       const subjectKey = extractSubjectKey(req);
+      const ipLimitKey = extractIpLimitKey(req);
       const nowMs = billingNowFn();
+      const entitlementToken = extractEntitlementTokenHeader(req);
+      const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
 
+      if (adMobSsvPolicy === 'strict') {
+        if (!rewardNonce) {
+          const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+            record,
+            subjectKey,
+            entitlementToken: record ? entitlementToken : undefined,
+            nowMs,
+          });
+          return res.status(403).json({
+            granted: false,
+            code: 'REWARD_SSV_REQUIRED',
+            error: 'Hadiah iklan wajib terverifikasi oleh Google AdMob Server-Side Verification.',
+            quota: snapshot.quotas[body.feature],
+            entitlement: snapshot,
+          });
+        }
+
+        const verifiedBySsv = await entitlementStore.isSsvRewardVerifiedAsync({
+          subjectKey,
+          feature: body.feature,
+          rewardNonce,
+          nowMs,
+        });
+        const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
+          record,
+          subjectKey,
+          entitlementToken: record ? entitlementToken : undefined,
+          nowMs,
+        });
+
+        if (!verifiedBySsv) {
+          return res.status(403).json({
+            granted: false,
+            code: 'REWARD_SSV_REQUIRED',
+            error:
+              'Verifikasi server Google AdMob (SSV) untuk iklan ini belum diterima atau tidak valid.',
+            quota: snapshot.quotas[body.feature],
+            entitlement: snapshot,
+          });
+        }
+
+        return res.json({
+          granted: true,
+          verifiedBySsv: true,
+          message: `Kuota tambahan untuk ${FEATURE_ACCESS_CONFIG[body.feature].label} telah terverifikasi.`,
+          quota: snapshot.quotas[body.feature],
+          entitlement: snapshot,
+        });
+      }
+
+      const rewardVerified = body.rewardVerified === true;
       const result = await entitlementStore.grantVerifiedRewardCreditAsync({
         subjectKey,
         feature: body.feature,
         rewardNonce,
         rewardVerified,
+        ipLimitKey,
         nowMs,
       });
 
-      const entitlementToken = extractEntitlementTokenHeader(req);
-      const record = await entitlementStore.getRecordBySignedTokenAsync(entitlementToken, nowMs);
       const snapshot = await entitlementStore.buildEntitlementSnapshotAsync({
         record,
         subjectKey,

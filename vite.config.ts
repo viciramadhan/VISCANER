@@ -197,6 +197,31 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/pdf-lib/') || id.includes('/@pdf-lib/')) {
+              return 'vendor-pdf-lib';
+            }
+            if (id.includes('/jspdf/') || id.includes('/fflate/') || id.includes('/canvg/')) {
+              return 'vendor-jspdf';
+            }
+            if (id.includes('/jsqr/')) {
+              return 'vendor-qr';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'vendor-icons';
+            }
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'vendor-react';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

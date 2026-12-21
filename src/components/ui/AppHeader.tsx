@@ -1,6 +1,11 @@
 import React from 'react';
-import { Loader2, Search, Settings } from 'lucide-react';
-import type { LocalUserProfile, SaveStatus } from '../../types/document';
+import { Loader2, Search, User } from 'lucide-react';
+import {
+  getDisplayNameOrDefault,
+  getUserAvatarInitials,
+  type LocalUserProfile,
+  type SaveStatus,
+} from '../../types/document';
 import { PWAInstallButton } from '../PWAInstallButton';
 import { ViscanerLogo } from './ViscanerLogo';
 
@@ -17,13 +22,8 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onOpenSearch,
   onOpenSettings,
 }) => {
-  const initials =
-    profile.displayName
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((p) => p[0]?.toUpperCase() ?? '')
-      .join('') || 'VS';
+  const displayName = getDisplayNameOrDefault(profile.displayName);
+  const initials = getUserAvatarInitials(profile.displayName);
 
   return (
     <header className="lg:hidden sticky top-0 z-30 min-h-[56px] bg-white border-b border-[#E8EDF4] px-4 py-1.5 flex items-center justify-between gap-3 pt-safe">
@@ -52,11 +52,11 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         <button
           type="button"
           onClick={onOpenSettings}
-          aria-label={`Profil ${profile.displayName}`}
-          title={profile.displayName}
+          aria-label={`Profil ${displayName}`}
+          title={displayName}
           className="btn-press w-11 h-11 rounded-full bg-[#EAF3FF] text-[#287FF5] font-display text-xs font-bold flex items-center justify-center"
         >
-          {initials ? initials : <Settings className="w-4 h-4" />}
+          {initials ? initials : <User className="w-[18px] h-[18px]" />}
         </button>
       </div>
     </header>

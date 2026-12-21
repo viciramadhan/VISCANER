@@ -1,19 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
-import { CameraScannerView } from './components/CameraScannerView';
-import { DocumentEditorView } from './components/DocumentEditorView';
-import { DocumentPreviewView } from './components/DocumentPreviewView';
 import { DocumentsView } from './components/DocumentsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeView } from './components/HomeView';
 import { Layout } from './components/Layout';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { ProPaywallModal } from './components/ProPaywallModal';
-import { SettingsView } from './components/SettingsView';
-import { ToolsView } from './components/ToolsView';
-import { ToolWorkspaceView } from './components/ToolWorkspaceView';
 import { ConfirmationDialog } from './components/ui/DesignPrimitives';
-import { OnboardingScreen } from './components/ui/OnboardingScreen';
 import { hideBannerAd, syncBannerAdForScreen } from './services/adMobBridge';
 import {
   getCurrentEntitlementSnapshot,
@@ -31,11 +23,6 @@ import {
   resolveSuggestedDocumentName,
 } from './services/dbService';
 import { analyzeDocumentIntelligence } from './services/documentIntelligenceService';
-import {
-  inspectUploadedPdfFile,
-  shareDocumentFile,
-  sharePdfBlob,
-} from './services/pdfService';
 import { exitAndroidApp, initializeNativeAndroidApp } from './services/nativeBridge';
 import type {
   AppView,
@@ -48,6 +35,42 @@ import type {
   ScannedDocument,
   ToolWorkspaceId,
 } from './types/document';
+
+const CameraScannerView = lazy(() =>
+  import('./components/CameraScannerView').then((m) => ({ default: m.CameraScannerView }))
+);
+const DocumentEditorView = lazy(() =>
+  import('./components/DocumentEditorView').then((m) => ({ default: m.DocumentEditorView }))
+);
+const DocumentPreviewView = lazy(() =>
+  import('./components/DocumentPreviewView').then((m) => ({ default: m.DocumentPreviewView }))
+);
+const ToolWorkspaceView = lazy(() =>
+  import('./components/ToolWorkspaceView').then((m) => ({ default: m.ToolWorkspaceView }))
+);
+const ToolsView = lazy(() =>
+  import('./components/ToolsView').then((m) => ({ default: m.ToolsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const ProPaywallModal = lazy(() =>
+  import('./components/ProPaywallModal').then((m) => ({ default: m.ProPaywallModal }))
+);
+const OnboardingScreen = lazy(() =>
+  import('./components/ui/OnboardingScreen').then((m) => ({ default: m.OnboardingScreen }))
+);
+
+function ViewLoadingFallback() {
+  return (
+    <div className="min-h-[50vh] flex items-center justify-center p-6">
+      <div className="flex items-center gap-3 rounded-2xl bg-white border border-[#E8EDF4] px-4 py-3 shadow-soft">
+        <span className="w-4 h-4 rounded-full border-2 border-[#287FF5] border-t-transparent animate-spin" />
+        <span className="text-xs font-medium text-[#5A6578]">Memuat tampilan…</span>
+      </div>
+    </div>
+  );
+}
 
 interface ToastState {
   id: number;
@@ -122,11 +145,21 @@ export default function App() {
     }
   }, [entitlement.adsDisabled, paywallState.open, showOnboarding, view]);
 
-  const handleCompleteOnboarding = useCallback(() => {
+  const handleCompleteOnboarding = useCallback((displayName?: string) => {
     try {
       window.localStorage.setItem(ONBOARDING_STORAGE_KEY, 'done');
     } catch {
       // Ignore storage quota / privacy mode errors
+    }
+    if (displayName !== undefined) {
+      void dbService
+        .saveUserProfile({ displayName })
+        .then((updated) => {
+          setProfile(updated);
+        })
+        .catch(() => {
+          // Non-fatal; default local profile remains active
+        });
     }
     setShowOnboarding(false);
   }, []);
@@ -388,6 +421,7 @@ export default function App() {
   const handleImportPdf = useCallback(
     async (file: File) => {
       try {
+        const { inspectUploadedPdfFile } = await import('./services/pdfService');
         const info = await inspectUploadedPdfFile(file);
         const now = Date.now();
         const cleanName = file.name.replace(/\.pdf$/i, '').trim() || generateDefaultDocName();
@@ -882,6 +916,7 @@ export default function App() {
   const handleShareDocument = useCallback(
     async (doc: ScannedDocument) => {
       try {
+        const { shareDocumentFile, sharePdfBlob } = await import('./services/pdfService');
         if (doc.pages.length === 0 && doc.pdfMetadata.importedPdfDataUrl) {
           const resp = await fetch(doc.pdfMetadata.importedPdfDataUrl);
           const blob = await resp.blob();
@@ -1124,11 +1159,16 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      {showOnboarding ? (
-        <OnboardingScreen onComplete={handleCompleteOnboarding} />
-      ) : (
-        renderMainContent()
-      )}
+      <Suspense fallback={<ViewLoadingFallback />}>
+        {showOnboarding ? (
+          <OnboardingScreen
+            initialDisplayName={profile.displayName}
+            onComplete={handleCompleteOnboarding}
+          />
+        ) : (
+          renderMainContent()
+        )}
+      </Suspense>
       <OfflineIndicator />
 
       {/* Custom Permanent Delete Confirmation Modal (No window.confirm) */}
@@ -1208,13 +1248,17 @@ export default function App() {
         </div>
       )}
       {/* VISCANER Pro Subscription Paywall Modal */}
-      <ProPaywallModal
-        open={paywallState.open}
-        entitlement={entitlement}
-        triggerFeature={paywallState.triggerFeature}
-        onClose={() => setPaywallState({ open: false })}
-        onToast={showToast}
-      />
+      {paywallState.open && (
+        <Suspense fallback={null}>
+          <ProPaywallModal
+            open={paywallState.open}
+            entitlement={entitlement}
+            triggerFeature={paywallState.triggerFeature}
+            onClose={() => setPaywallState({ open: false })}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
     </ErrorBoundary>
   );
 }

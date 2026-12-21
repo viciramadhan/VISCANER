@@ -17,7 +17,20 @@ interface PlayIntegrityPluginInterface {
 const PlayIntegrityNative = registerPlugin<PlayIntegrityPluginInterface>('PlayIntegrity');
 
 const INSTALL_ID_STORAGE_KEY = 'viscaner_install_id_v1';
+const ENTITLEMENT_SESSION_TOKEN_KEY = 'viscaner_entitlement_session_v1';
 let cachedEphemeralInstallId: string | null = null;
+
+function readStoredEntitlementToken(): string | null {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const val = localStorage.getItem(ENTITLEMENT_SESSION_TOKEN_KEY)?.trim();
+      return val && val.startsWith('vsc1.') ? val : null;
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+  return null;
+}
 
 function fallbackRandomHex(bytes: number): string {
   let out = '';
@@ -95,6 +108,7 @@ async function sha256Bytes(input: string): Promise<Uint8Array | null> {
 /**
  * Builds security headers for VISCANER AI backend calls:
  * - X-VISCANER-Install-Id (anonymous per-install quota key)
+ * - X-VISCANER-Entitlement-Token (server-signed Pro session token when active)
  * - X-VISCANER-Nonce (unique per-request replay prevention nonce)
  * - X-VISCANER-Request-Hash (canonical SHA-256 binding method, path, installId, body, nonce)
  * - X-VISCANER-Integrity-Token (Android Google Play Integrity token when available)
@@ -111,6 +125,11 @@ export async function buildApiSecurityHeaders(
     'X-VISCANER-Install-Id': installId,
     'X-VISCANER-Nonce': nonce,
   };
+
+  const entitlementToken = readStoredEntitlementToken();
+  if (entitlementToken) {
+    headers['X-VISCANER-Entitlement-Token'] = entitlementToken;
+  }
 
   const bodyBytes = await sha256Bytes(serializedBody);
   if (bodyBytes) {

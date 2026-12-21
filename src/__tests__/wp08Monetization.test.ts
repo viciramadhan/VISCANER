@@ -1,11 +1,14 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
 import type { AddressInfo } from 'net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createVisCanerApp, sanitizeLogError } from '../../server';
+import { createVisCanerApp, sanitizeLogError, type CreateAppOptions } from '../../server';
 import type { GooglePlaySubscriptionV2Payload } from '../server/billingVerifier';
+import type { AdMobSsvKeyFetcher } from '../server/adMobSsvVerifier';
+import { FeatureQuotaExceededError } from '../services/ocrService';
 import {
   setAdMobTestAdapter,
   requestAdPrivacyConsent,
@@ -52,6 +55,23 @@ interface TestServerHandle {
   acknowledgeCalls: string[];
 }
 
+function createTestSsvKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  });
+  const keyId = 3335741209;
+  const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const keyFetcher: AdMobSsvKeyFetcher = async () => ({ keys: [{ keyId, pem }] });
+  const signQuery = (unsignedQuery: string): string => {
+    const signer = crypto.createSign('SHA256');
+    signer.update(Buffer.from(unsignedQuery, 'utf8'));
+    signer.end();
+    const sig = signer.sign(privateKey).toString('base64url');
+    return `${unsignedQuery}&signature=${encodeURIComponent(sig)}&key_id=${keyId}`;
+  };
+  return { keyId, keyFetcher, signQuery };
+}
+
 async function startBillingTestServer(options: {
   verifierFn?: (input: {
     packageName: string;
@@ -61,6 +81,8 @@ async function startBillingTestServer(options: {
   }) => Promise<GooglePlaySubscriptionV2Payload>;
   rtdnVerificationToken?: string;
   initialNowMs?: number;
+  adMobSsvKeyFetcher?: AdMobSsvKeyFetcher;
+  testAiHandlers?: CreateAppOptions['testAiHandlers'];
 } = {}): Promise<TestServerHandle> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viscaner-wp08-billing-'));
   let nowMs = options.initialNowMs ?? Date.now();
@@ -79,7 +101,9 @@ async function startBillingTestServer(options: {
         return true;
       },
       nowFn: () => nowMs,
+      adMobSsvKeyFetcher: options.adMobSsvKeyFetcher,
     },
+    testAiHandlers: options.testAiHandlers,
   });
 
   const server = http.createServer(app);
@@ -142,10 +166,22 @@ function createServerBoundFetch(baseUrl: string): typeof fetch {
 function createMockAdMobPlugin(): {
   plugin: AdMobNativePlugin;
   calls: string[];
-  state: { adsDisabled: boolean; canRequestAds: boolean; rewardShouldComplete: boolean; shouldThrow: boolean };
+  state: {
+    adsDisabled: boolean;
+    canRequestAds: boolean;
+    rewardShouldComplete: boolean;
+    shouldThrow: boolean;
+    onRewardEarned?: (options?: { userId?: string; customData?: string; rewardNonce?: string }) => Promise<void>;
+  };
 } {
   const calls: string[] = [];
-  const state = {
+  const state: {
+    adsDisabled: boolean;
+    canRequestAds: boolean;
+    rewardShouldComplete: boolean;
+    shouldThrow: boolean;
+    onRewardEarned?: (options?: { userId?: string; customData?: string; rewardNonce?: string }) => Promise<void>;
+  } = {
     adsDisabled: false,
     canRequestAds: true,
     rewardShouldComplete: true,
@@ -192,16 +228,20 @@ function createMockAdMobPlugin(): {
       calls.push('hideBanner');
       return { hidden: true };
     },
-    async showRewardedAd() {
+    async showRewardedAd(options) {
       calls.push('showRewardedAd');
       if (state.shouldThrow) throw new Error('Rewarded ad unavailable');
       if (state.adsDisabled) return { rewarded: false, reason: 'pro_active' };
       if (!state.rewardShouldComplete) return { rewarded: false, reason: 'dismissed_early' };
+      if (state.onRewardEarned) {
+        await state.onRewardEarned(options);
+      }
       return {
         rewarded: true,
         amount: 1,
         type: 'quota_credit',
-        rewardNonce: `reward-nonce-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        rewardNonce:
+          options?.rewardNonce || `reward-nonce-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       };
     },
     async showInterstitialAd({ placement }) {
@@ -769,73 +809,232 @@ describe('WP-08 Monetization: AdMob, Rewarded Ads, Quotas, Document Preservation
     expect(errInterstitial.shown).toBe(false);
   });
 
-  it('Scenario 18: Rewarded ad cancelled/incomplete gives ZERO reward; completed ad grants +1 credit once', async () => {
-    const srv = await startBillingTestServer();
+  it('Scenario 18: Rewarded ad requires cryptographic AdMob SSV; cancelled or client-spoofed claims give ZERO reward', async () => {
+    const ssv = createTestSsvKeyPair();
+    const srv = await startBillingTestServer({ adMobSsvKeyFetcher: ssv.keyFetcher });
     try {
       const mockAdMob = createMockAdMobPlugin();
       setAdMobTestAdapter(mockAdMob.plugin, true);
       await requestAdPrivacyConsent();
       const boundFetch = createServerBoundFetch(srv.baseUrl);
 
-      // Cancelled / dismissed early -> zero credit
+      // 1. Cancelled / dismissed early -> zero credit
       mockAdMob.state.rewardShouldComplete = false;
-      const cancelledRes = await unlockFeatureQuotaViaRewardedAd('ai_translate', boundFetch);
+      const cancelledRes = await unlockFeatureQuotaViaRewardedAd('ai_translate', boundFetch, {
+        maxAttempts: 1,
+        pollDelayMs: 0,
+      });
       expect(cancelledRes.granted).toBe(false);
       expect(cancelledRes.entitlement.quotas.ai_translate.rewardBonusCredits).toBe(0);
 
-      // Completed rewarded ad -> +1 server credit
-      mockAdMob.state.rewardShouldComplete = true;
-      const completedRes = await unlockFeatureQuotaViaRewardedAd('ai_translate', boundFetch);
-      expect(completedRes.granted).toBe(true);
-      expect(completedRes.entitlement.quotas.ai_translate.rewardBonusCredits).toBe(1);
-
-      // Direct unverified POST /api/billing/reward is rejected by server
+      // 2. Client-spoofed POST /api/billing/reward claiming rewardVerified=true WITHOUT Google SSV -> 403 REWARD_SSV_REQUIRED
       const spoofed = await fetch(`${srv.baseUrl}/api/billing/reward`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VISCANER-Install-Id': 'attacker-spoof-install-01',
+        },
         body: JSON.stringify({
           feature: 'ai_translate',
-          rewardNonce: 'spoof-nonce',
-          rewardVerified: false,
+          rewardNonce: 'fabricated-nonce-123456',
+          rewardVerified: true,
         }),
       });
-      expect(spoofed.status).toBe(400);
+      expect(spoofed.status).toBe(403);
+      expect(((await spoofed.json()) as { code?: string }).code).toBe('REWARD_SSV_REQUIRED');
+
+      // 3. Tampered AdMob SSV signature -> 400 INVALID_SIGNATURE
+      const badSsv = await fetch(
+        `${srv.baseUrl}/api/billing/admob-ssv?ad_network=5450213213286189855&custom_data=${encodeURIComponent(
+          JSON.stringify({ feature: 'ai_translate', nonce: 'tampered-nonce-1' })
+        )}&reward_amount=1&reward_item=quota&transaction_id=tx-bad-1&user_id=attacker-spoof-install-01&signature=invalidSig&key_id=${ssv.keyId}`
+      );
+      expect(badSsv.status).toBe(400);
+      expect(((await badSsv.json()) as { code?: string }).code).toBe('INVALID_SIGNATURE');
+
+      // 4. Genuine completed rewarded ad -> AdMob SSV callback verifies ECDSA signature & grants +1 credit
+      mockAdMob.state.rewardShouldComplete = true;
+      mockAdMob.state.onRewardEarned = async (opts) => {
+        const unsigned = [
+          'ad_network=5450213213286189855',
+          `custom_data=${encodeURIComponent(opts?.customData || '')}`,
+          'reward_amount=1',
+          'reward_item=quota_credit',
+          `timestamp=${Date.now()}`,
+          'transaction_id=tx-ssv-verified-001',
+          `user_id=${encodeURIComponent(opts?.userId || '')}`,
+        ].join('&');
+        const signedQuery = ssv.signQuery(unsigned);
+        const ssvRes = await fetch(`${srv.baseUrl}/api/billing/admob-ssv?${signedQuery}`);
+        expect(ssvRes.status).toBe(200);
+      };
+
+      const completedRes = await unlockFeatureQuotaViaRewardedAd('ai_translate', boundFetch, {
+        maxAttempts: 1,
+        pollDelayMs: 0,
+      });
+      expect(completedRes.granted).toBe(true);
+      expect(completedRes.entitlement.quotas.ai_translate.rewardBonusCredits).toBe(1);
     } finally {
       await srv.close();
     }
   });
 
-  it('Scenarios 19 & 20: Server enforces Free daily quota AND failed operations NEVER consume quota', async () => {
-    const srv = await startBillingTestServer();
+  it('Scenarios 19 & 20: AI endpoints enforce server-side Free quota, auto-refund on 5xx, block client refunds & ID rotation, and allow verified Pro', async () => {
+    let shouldFailTranslate = true;
+    const srv = await startBillingTestServer({
+      verifierFn: async () =>
+        makeSubV2Payload('SUBSCRIPTION_STATE_ACTIVE', futureIso(30), {
+          basePlanId: 'monthly',
+          acknowledged: true,
+        }),
+      testAiHandlers: {
+        translate: async () => {
+          if (shouldFailTranslate) {
+            throw new Error('Upstream Gemini timeout');
+          }
+          return {
+            sourceLanguage: 'English',
+            targetLanguage: 'Indonesia',
+            originalText: 'Hello',
+            translatedText: 'Halo',
+          };
+        },
+      },
+    });
     try {
       const boundFetch = createServerBoundFetch(srv.baseUrl);
       await refreshEntitlementFromServer(boundFetch);
 
-      // Scenario 20: Failed operation refunds quota immediately
+      let callSeq = 0;
+      const callTranslate = async (installId = 'free-install-quota-01', entitlementToken?: string) => {
+        callSeq += 1;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-VISCANER-Install-Id': installId,
+        };
+        if (entitlementToken) {
+          headers['X-VISCANER-Entitlement-Token'] = entitlementToken;
+        }
+        const resp = await fetch(`${srv.baseUrl}/api/translate-document`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ text: `Hello world #${callSeq}`, targetLanguage: 'Indonesia' }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          code?: string;
+          error?: string;
+          entitlement?: ReturnType<typeof refreshEntitlementFromServer> extends Promise<infer E> ? E : never;
+          translatedText?: string;
+        };
+        if (resp.status === 429 && data.code === 'FEATURE_DAILY_QUOTA_EXCEEDED') {
+          throw new FeatureQuotaExceededError(data.error || 'Quota exceeded', {
+            feature: 'ai_translate',
+            entitlement: data.entitlement,
+          });
+        }
+        if (!resp.ok) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        return data;
+      };
+
+      // Scenario 20: Server-side AI failure (502) automatically refunds Free quota inside /api/translate-document
+      shouldFailTranslate = true;
       const failedRun = await executeWithFeatureQuota(
         'ai_translate',
-        async () => {
-          throw new Error('Upstream Gemini timeout');
-        },
+        () => callTranslate('free-install-quota-01'),
         boundFetch
       );
       expect(failedRun.ok).toBe(false);
       expect(failedRun.quotaExceeded).toBe(false);
-      expect(failedRun.entitlement.quotas.ai_translate.usedToday).toBe(0);
-      expect(failedRun.entitlement.quotas.ai_translate.remainingToday).toBe(
+
+      const statusAfterFail = await fetch(`${srv.baseUrl}/api/billing/status`, {
+        headers: { 'X-VISCANER-Install-Id': 'free-install-quota-01' },
+      });
+      const statusFailData = (await statusAfterFail.json()) as {
+        entitlement: { quotas: { ai_translate: { usedToday: number; remainingToday: number } } };
+      };
+      expect(statusFailData.entitlement.quotas.ai_translate.usedToday).toBe(0);
+      expect(statusFailData.entitlement.quotas.ai_translate.remainingToday).toBe(
         FEATURE_ACCESS_CONFIG.ai_translate.freeDailyLimit
       );
 
-      // Scenario 19: Consume up to Free daily limit (2) -> 3rd call blocked with quotaExceeded=true
+      // Scenario 19: Consume up to Free daily limit (2) directly on /api/translate-document -> 3rd call blocked with 429
+      shouldFailTranslate = false;
       const limit = FEATURE_ACCESS_CONFIG.ai_translate.freeDailyLimit;
       for (let i = 0; i < limit; i++) {
-        const okRun = await executeWithFeatureQuota('ai_translate', async () => `ok-${i}`, boundFetch);
+        const okRun = await executeWithFeatureQuota(
+          'ai_translate',
+          () => callTranslate('free-install-quota-01'),
+          boundFetch
+        );
         expect(okRun.ok).toBe(true);
       }
 
-      const blockedRun = await executeWithFeatureQuota('ai_translate', async () => 'should-block', boundFetch);
+      const blockedRun = await executeWithFeatureQuota(
+        'ai_translate',
+        () => callTranslate('free-install-quota-01'),
+        boundFetch
+      );
       expect(blockedRun.ok).toBe(false);
       expect(blockedRun.quotaExceeded).toBe(true);
+
+      // Rotating X-VISCANER-Install-Id from the SAME IP cannot mint fresh Free quota!
+      const rotatedRes = await fetch(`${srv.baseUrl}/api/translate-document`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VISCANER-Install-Id': 'brand-new-rotated-install-9999',
+        },
+        body: JSON.stringify({ text: 'Bypass attempt', targetLanguage: 'Indonesia' }),
+      });
+      expect(rotatedRes.status).toBe(429);
+      expect(((await rotatedRes.json()) as { code?: string }).code).toBe(
+        'FEATURE_DAILY_QUOTA_EXCEEDED'
+      );
+
+      // Client-initiated refund on /api/billing/quota/consume is permanently disabled (403)
+      const refundAttempt = await fetch(`${srv.baseUrl}/api/billing/quota/consume`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VISCANER-Install-Id': 'free-install-quota-01',
+        },
+        body: JSON.stringify({
+          feature: 'ai_translate',
+          action: 'refund',
+          reservationId: 'rsv_0123456789abcdef01234567',
+        }),
+      });
+      expect(refundAttempt.status).toBe(403);
+      expect(((await refundAttempt.json()) as { code?: string }).code).toBe(
+        'CLIENT_REFUND_DISABLED'
+      );
+
+      // Verified Pro subscriber bypasses Free daily quota on /api/translate-document cleanly
+      const verifyProRes = await fetch(`${srv.baseUrl}/api/billing/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-VISCANER-Install-Id': 'pro-install-bypass-01',
+        },
+        body: JSON.stringify({
+          packageName: SUBSCRIPTION_CONFIG.packageName,
+          productId: SUBSCRIPTION_CONFIG.productId,
+          basePlanId: 'monthly',
+          purchaseToken: 'valid-pro-purchase-token-1234567890',
+        }),
+      });
+      expect(verifyProRes.status).toBe(200);
+      const proBody = (await verifyProRes.json()) as {
+        entitlement: { entitlementToken: string };
+      };
+      const proTranslate = await callTranslate(
+        'pro-install-bypass-01',
+        proBody.entitlement.entitlementToken
+      );
+      expect(proTranslate.translatedText).toBe('Halo');
     } finally {
       await srv.close();
     }

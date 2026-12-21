@@ -51,6 +51,7 @@ import {
 } from '../services/nativeBridge';
 import { detectDocumentCorners } from '../services/visionService';
 import {
+  detectPaperSize,
   FULL_FRAME_CORNERS,
   type CameraGuidanceStatus,
   type CaptureResolutionPreset,
@@ -58,6 +59,8 @@ import {
   type DraftCapturePage,
 } from '../types/document';
 import { CameraControls } from './ui/EditorAndCameraParts';
+
+export { detectPaperSize };
 
 interface CameraScannerViewProps {
   autoCaptureDefault: boolean;
@@ -118,13 +121,15 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   })();
 
   // Explicit engine selection:
-  // - Android APK with CameraXScanner plugin -> embedded native CameraX Preview + background ImageAnalysis
+  // - Android APK with ML Kit Document Scanner plugin -> ML Kit Document Scanner first (auto-launched)
+  // - Android without ML Kit plugin (or non-GMS) -> embedded native CameraX Preview + ImageAnalysis
   // - Android without CameraX plugin -> @capacitor/camera native capture fallback
   // - Browser / PWA / Preview -> Web getUserMedia + fast 160px Canvas-CV fallback
+  const mlKitPluginPresent = isMlKitScannerPluginPresent();
   const [engineMode, setEngineMode] = useState<CameraEngineMode>(
-    cameraXAvailable ? 'camerax' : nativeAndroid ? 'native' : 'live'
+    mlKitPluginPresent ? 'mlkit' : cameraXAvailable ? 'camerax' : nativeAndroid ? 'native' : 'live'
   );
-  const [mlKitAvailable, setMlKitAvailable] = useState<boolean>(() => isMlKitScannerPluginPresent());
+  const [mlKitAvailable, setMlKitAvailable] = useState<boolean>(() => mlKitPluginPresent);
   const [mlKitBusy, setMlKitBusy] = useState(false);
   const [mlKitError, setMlKitError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -144,7 +149,9 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
   );
   const [stabilityProgress, setStabilityProgress] = useState(0);
   const [videoAspect, setVideoAspect] = useState<number>(3 / 4);
-  const [initializing, setInitializing] = useState(cameraXAvailable || !nativeAndroid);
+  const [initializing, setInitializing] = useState(
+    !mlKitPluginPresent && (cameraXAvailable || !nativeAndroid)
+  );
   const [capturing, setCapturing] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
   const [nativeError, setNativeError] = useState<string | null>(null);
@@ -488,14 +495,18 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     if (!nativeAndroid) return;
     let cancelled = false;
     void checkMlKitDocumentScannerAvailability().then((status) => {
-      if (!cancelled) {
-        setMlKitAvailable(status.available);
+      if (cancelled) return;
+      setMlKitAvailable(status.available);
+      if (!status.available) {
+        setEngineMode((prev) =>
+          prev === 'mlkit' ? (cameraXAvailable ? 'camerax' : 'native') : prev
+        );
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [nativeAndroid]);
+  }, [cameraXAvailable, nativeAndroid]);
 
   // Run WebView getUserMedia live stream ONLY when engineMode === 'live'
   useEffect(() => {
@@ -720,7 +731,7 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
       const result = await launchMlKitDocumentScanner({
         pageLimit,
         allowGalleryImport: true,
-        scannerMode: 'base',
+        scannerMode: 'full',
       });
       if (!mountedRef.current) return;
 
@@ -729,14 +740,21 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         for (const pg of result.pages) {
           const decoded = await decodeDataUrlImage(pg.dataUrl, resolution);
           if (!mountedRef.current) return;
+          const finalWidth = decoded.width || pg.width;
+          const finalHeight = decoded.height || pg.height;
+          const paperSize = detectPaperSize(finalWidth, finalHeight);
           drafts.push({
             id: generateId('page'),
             originalImage: decoded.dataUrl,
-            width: decoded.width || pg.width,
-            height: decoded.height || pg.height,
+            width: finalWidth,
+            height: finalHeight,
             captureSource: 'mlkit',
             perspectiveAlreadyCorrected: pg.perspectiveCorrected,
+            detectedPaperSize: paperSize,
             settings: {
+              // ML Kit full mode already applies stain/shadow cleanup & optional filters;
+              // default VISCANER editor filter to 'original' to avoid double-processing.
+              filter: 'original',
               corners: {
                 topLeft: { ...FULL_FRAME_CORNERS.topLeft },
                 topRight: { ...FULL_FRAME_CORNERS.topRight },
@@ -749,14 +767,20 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
         }
 
         if (drafts.length > 0) {
+          const detectedLabel = drafts[0]?.detectedPaperSize;
           if (captureMode === 'single') {
             stopAllCameraEngines();
+            if (detectedLabel && detectedLabel !== 'Ukuran bebas') {
+              onToast(`Halaman ML Kit terdeteksi (${detectedLabel}).`, 'success');
+            }
             onCompleteCapture([...capturedPages, ...drafts]);
           } else {
             setCapturedPages((prev) => {
               const next = [...prev, ...drafts];
               onToast(
-                `${drafts.length} halaman ML Kit siap diproses (total ${next.length} halaman).`,
+                `${drafts.length} halaman ML Kit siap diproses${
+                  detectedLabel ? ` (${detectedLabel})` : ''
+                } — total ${next.length} halaman.`,
                 'success'
               );
               return next;
@@ -804,6 +828,14 @@ export const CameraScannerView: React.FC<CameraScannerViewProps> = ({
     resolution,
     stopAllCameraEngines,
   ]);
+
+  const autoLaunched = useRef(false);
+  useEffect(() => {
+    if (mlKitAvailable && !autoLaunched.current) {
+      autoLaunched.current = true;
+      void handleMlKitDocumentScan();
+    }
+  }, [mlKitAvailable, handleMlKitDocumentScan]);
 
   // Browser Canvas-CV live document edge detection loop:
   // Runs STRICTLY when engineMode === 'live' (never runs simultaneously with CameraX on Android).

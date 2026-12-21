@@ -636,13 +636,40 @@ describe('WP-02.4 & WP-02.5: Pipeline Integration & Document Content Preservatio
       height: 2339,
       captureSource: 'mlkit',
       perspectiveAlreadyCorrected: true,
+      detectedPaperSize: 'A4/A5',
       settings: {
+        filter: 'original',
         corners: { ...FULL_FRAME_CORNERS },
         applyPerspective: false,
       },
     };
     expect(mlKitDraft.originalImage).toContain('data:image/jpeg;base64,');
     expect(mlKitDraft.perspectiveAlreadyCorrected).toBe(true);
+    expect(mlKitDraft.detectedPaperSize).toBe('A4/A5');
+    expect(mlKitDraft.settings?.filter).toBe('original');
     expect(mlKitDraft.settings?.applyPerspective).toBe(false);
+  });
+
+  it('auto-launches ML Kit in full mode without double-filtering and accurately classifies paper sizes', async () => {
+    const { detectPaperSize } = await import('../components/CameraScannerView');
+    const cameraSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/CameraScannerView.tsx'),
+      'utf8'
+    );
+
+    // Verify auto-launch, full scanner mode, and default 'original' filter to prevent double-processing
+    expect(cameraSrc).toContain("scannerMode: 'full'");
+    expect(cameraSrc).toContain('const autoLaunched = useRef(false);');
+    expect(cameraSrc).toContain("filter: 'original'");
+
+    // Paper size classification across portrait, landscape, and invalid/freeform dimensions
+    expect(detectPaperSize(1654, 2339)).toBe('A4/A5');
+    expect(detectPaperSize(2339, 1654)).toBe('A4/A5');
+    expect(detectPaperSize(1700, 2200)).toBe('Letter');
+    expect(detectPaperSize(1300, 1995)).toBe('F4/Folio');
+    expect(detectPaperSize(856, 540)).toBe('KTP/Kartu');
+    expect(detectPaperSize(1700, 2800)).toBe('Legal');
+    expect(detectPaperSize(1000, 1000)).toBe('Ukuran bebas');
+    expect(detectPaperSize(0, 1000)).toBe('Ukuran bebas');
   });
 });

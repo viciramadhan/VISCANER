@@ -32,6 +32,7 @@ export interface StoredEntitlementRecord {
 export interface StoredQuotaReservation {
   reservationId: string;
   subjectKeyHash: string;
+  ipLimitKeyHash?: string | null;
   feature: MonetizedFeatureKey;
   dayKey: string;
   refunded: boolean;
@@ -58,6 +59,10 @@ interface PersistedEntitlementFile {
   entitlements: Record<string, StoredEntitlementRecord>; // tokenHash -> record
   featureQuotaDays: Record<string, DailyFeatureUsageBucket>; // YYYY-MM-DD -> bucket
   processedRewardNonces: Record<string, number>; // nonce -> expiresAtMs
+  verifiedSsvNonces?: Record<
+    string,
+    { subjectKeyHash: string; feature: MonetizedFeatureKey; expiresAtMs: number }
+  >;
   quotaReservations: Record<string, StoredQuotaReservation>; // reservationId -> reservation
   processedRtdnEvents?: Record<string, number>; // messageId -> expiresAtMs
 }
@@ -88,6 +93,7 @@ function createEmptyStore(nowMs: number): PersistedEntitlementFile {
     entitlements: {},
     featureQuotaDays: {},
     processedRewardNonces: {},
+    verifiedSsvNonces: {},
     quotaReservations: {},
     processedRtdnEvents: {},
   };
@@ -273,6 +279,14 @@ export class PersistentEntitlementStore {
     for (const [nonce, exp] of Object.entries(this.state.processedRewardNonces)) {
       if (typeof exp !== 'number' || exp <= nowMs) {
         delete this.state.processedRewardNonces[nonce];
+      }
+    }
+
+    if (this.state.verifiedSsvNonces) {
+      for (const [nonce, entry] of Object.entries(this.state.verifiedSsvNonces)) {
+        if (!entry || typeof entry.expiresAtMs !== 'number' || entry.expiresAtMs <= nowMs) {
+          delete this.state.verifiedSsvNonces[nonce];
+        }
       }
     }
 
@@ -567,6 +581,8 @@ export class PersistentEntitlementStore {
     subjectKey: string;
     feature: MonetizedFeatureKey;
     isProActive: boolean;
+    ipLimitKey?: string;
+    ipDailyLimit?: number;
     nowMs?: number;
   }): FeatureQuotaConsumeResult {
     const nowMs = params.nowMs ?? Date.now();
@@ -591,16 +607,49 @@ export class PersistentEntitlementStore {
       };
     }
 
+    const ipKey =
+      params.ipLimitKey && params.ipLimitKey !== params.subjectKey ? params.ipLimitKey : undefined;
+    const ipCap =
+      typeof params.ipDailyLimit === 'number' && params.ipDailyLimit > 0
+        ? params.ipDailyLimit
+        : undefined;
+
+    if (ipKey && ipCap !== undefined) {
+      const bucketRead = this.state.featureQuotaDays[dayKey];
+      const ipUsed = bucketRead?.used[ipKey]?.[params.feature] ?? 0;
+      const ipRewards = bucketRead?.rewards[ipKey]?.[params.feature] ?? 0;
+      if (ipUsed >= ipCap + ipRewards) {
+        return {
+          allowed: false,
+          reason: 'FEATURE_DAILY_QUOTA_EXCEEDED',
+          message: `Kuota harian gratis jaringan ini untuk ${FEATURE_ACCESS_CONFIG[params.feature].label} sudah habis. Upgrade ke VISCANER Pro untuk akses tanpa batas.`,
+          quota: {
+            ...current,
+            remainingToday: 0,
+          },
+          dayKey,
+        };
+      }
+    }
+
     const bucket = this.getOrCreateQuotaDay(dayKey);
     if (!bucket.used[params.subjectKey]) {
       bucket.used[params.subjectKey] = {};
     }
     bucket.used[params.subjectKey][params.feature] = current.usedToday + 1;
 
+    if (ipKey) {
+      if (!bucket.used[ipKey]) {
+        bucket.used[ipKey] = {};
+      }
+      bucket.used[ipKey][params.feature] = (bucket.used[ipKey][params.feature] ?? 0) + 1;
+    }
+
     const reservationId = `rsv_${crypto.randomBytes(12).toString('hex')}`;
     this.state.quotaReservations[reservationId] = {
       reservationId,
       subjectKeyHash: hashDocKey(params.subjectKey),
+      ipLimitKeyHash: ipKey ? hashDocKey(ipKey) : null,
       feature: params.feature,
       dayKey,
       refunded: false,
@@ -622,6 +671,7 @@ export class PersistentEntitlementStore {
     subjectKey: string;
     feature: MonetizedFeatureKey;
     reservationId?: string;
+    ipLimitKey?: string;
     nowMs?: number;
   }): FeatureQuotaRefundResult {
     const nowMs = params.nowMs ?? Date.now();
@@ -658,6 +708,17 @@ export class PersistentEntitlementStore {
       bucket.used[params.subjectKey][params.feature] = currentUsed - 1;
     }
 
+    if (
+      params.ipLimitKey &&
+      reservation.ipLimitKeyHash === hashDocKey(params.ipLimitKey) &&
+      bucket?.used[params.ipLimitKey]?.[params.feature]
+    ) {
+      bucket.used[params.ipLimitKey][params.feature] = Math.max(
+        0,
+        bucket.used[params.ipLimitKey][params.feature] - 1
+      );
+    }
+
     this.persistToDisk(nowMs);
     return {
       refunded: true,
@@ -670,6 +731,9 @@ export class PersistentEntitlementStore {
     feature: MonetizedFeatureKey;
     rewardNonce: string;
     rewardVerified: boolean;
+    ipLimitKey?: string;
+    ssvVerified?: boolean;
+    clientNonce?: string;
     nowMs?: number;
   }): RewardGrantResult {
     const nowMs = params.nowMs ?? Date.now();
@@ -711,7 +775,36 @@ export class PersistentEntitlementStore {
       bucket.rewards[params.subjectKey] = {};
     }
     bucket.rewards[params.subjectKey][params.feature] = currentRewards + rule.rewardBonusPerAd;
-    this.state.processedRewardNonces[cleanNonce] = nowMs + 24 * 60 * 60 * 1000;
+
+    if (params.ipLimitKey && params.ipLimitKey !== params.subjectKey) {
+      if (!bucket.rewards[params.ipLimitKey]) {
+        bucket.rewards[params.ipLimitKey] = {};
+      }
+      bucket.rewards[params.ipLimitKey][params.feature] =
+        (bucket.rewards[params.ipLimitKey][params.feature] ?? 0) + rule.rewardBonusPerAd;
+    }
+
+    const expiresAtMs = nowMs + 24 * 60 * 60 * 1000;
+    this.state.processedRewardNonces[cleanNonce] = expiresAtMs;
+    if (params.ssvVerified) {
+      if (!this.state.verifiedSsvNonces) {
+        this.state.verifiedSsvNonces = {};
+      }
+      const subjectHash = hashDocKey(params.subjectKey);
+      this.state.verifiedSsvNonces[cleanNonce] = {
+        subjectKeyHash: subjectHash,
+        feature: params.feature,
+        expiresAtMs,
+      };
+      const cleanClientNonce = params.clientNonce?.trim();
+      if (cleanClientNonce) {
+        this.state.verifiedSsvNonces[cleanClientNonce] = {
+          subjectKeyHash: subjectHash,
+          feature: params.feature,
+          expiresAtMs,
+        };
+      }
+    }
     this.persistToDisk(nowMs);
 
     return {
@@ -719,6 +812,45 @@ export class PersistentEntitlementStore {
       message: `Kuota tambahan +${rule.rewardBonusPerAd} untuk ${rule.label} berhasil ditambahkan.`,
       quota: this.getFeatureQuota(params.subjectKey, params.feature, false, nowMs),
     };
+  }
+
+  public async isSsvRewardVerifiedAsync(params: {
+    subjectKey: string;
+    feature: MonetizedFeatureKey;
+    rewardNonce: string;
+    nowMs?: number;
+  }): Promise<boolean> {
+    const cleanNonce = params.rewardNonce.trim();
+    if (!cleanNonce) return false;
+    const nowMs = params.nowMs ?? Date.now();
+    const subjectHash = hashDocKey(params.subjectKey);
+
+    if (!this.firestore) {
+      return this.runWithLocalMutex(() => {
+        const entry = this.state.verifiedSsvNonces?.[cleanNonce];
+        return Boolean(
+          entry &&
+            entry.expiresAtMs > nowMs &&
+            entry.feature === params.feature &&
+            entry.subjectKeyHash === subjectHash
+        );
+      });
+    }
+
+    const doc = await this.firestore.getDocument<{
+      subjectKeyHash?: string;
+      feature?: string;
+      ssvVerified?: boolean;
+      expiresAtMs?: number;
+    }>(COL_REWARD_NONCES, hashDocKey(`ssv:${cleanNonce}`));
+
+    return Boolean(
+      doc &&
+        doc.ssvVerified === true &&
+        Number(doc.expiresAtMs ?? 0) > nowMs &&
+        doc.feature === params.feature &&
+        doc.subjectKeyHash === subjectHash
+    );
   }
 
   // =========================================================================
@@ -1097,6 +1229,8 @@ export class PersistentEntitlementStore {
     subjectKey: string;
     feature: MonetizedFeatureKey;
     isProActive: boolean;
+    ipLimitKey?: string;
+    ipDailyLimit?: number;
     nowMs?: number;
   }): Promise<FeatureQuotaConsumeResult> {
     if (!this.firestore) {
@@ -1107,6 +1241,14 @@ export class PersistentEntitlementStore {
     const dayKey = getUtcDayKey(nowMs);
     const subjectHash = hashDocKey(params.subjectKey);
     const docId = this.getQuotaDocId(dayKey, params.subjectKey);
+    const ipKey =
+      params.ipLimitKey && params.ipLimitKey !== params.subjectKey ? params.ipLimitKey : undefined;
+    const ipHash = ipKey ? hashDocKey(ipKey) : null;
+    const ipDocId = ipKey ? this.getQuotaDocId(dayKey, ipKey) : null;
+    const ipCap =
+      typeof params.ipDailyLimit === 'number' && params.ipDailyLimit > 0
+        ? params.ipDailyLimit
+        : undefined;
 
     if (params.isProActive) {
       const quotas = await this.getAllFeatureQuotasAsync(params.subjectKey, true, nowMs);
@@ -1119,6 +1261,10 @@ export class PersistentEntitlementStore {
 
     return this.firestore.runTransaction(async (tx) => {
       const existing = await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, docId);
+      const existingIp = ipDocId
+        ? await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, ipDocId)
+        : null;
+
       const used: Record<string, number> = { ...((existing?.used as Record<string, number>) ?? {}) };
       const rewards: Record<string, number> = {
         ...((existing?.rewards as Record<string, number>) ?? {}),
@@ -1138,6 +1284,30 @@ export class PersistentEntitlementStore {
         };
       }
 
+      const ipUsedMap: Record<string, number> = {
+        ...((existingIp?.used as Record<string, number>) ?? {}),
+      };
+      const ipRewardsMap: Record<string, number> = {
+        ...((existingIp?.rewards as Record<string, number>) ?? {}),
+      };
+
+      if (ipDocId && ipCap !== undefined) {
+        const ipUsedToday = Number(ipUsedMap[params.feature] ?? 0);
+        const ipRewardsToday = Number(ipRewardsMap[params.feature] ?? 0);
+        if (ipUsedToday >= ipCap + ipRewardsToday) {
+          return {
+            allowed: false,
+            reason: 'FEATURE_DAILY_QUOTA_EXCEEDED' as const,
+            message: `Kuota harian gratis jaringan ini untuk ${FEATURE_ACCESS_CONFIG[params.feature].label} sudah habis. Upgrade ke VISCANER Pro untuk akses tanpa batas.`,
+            quota: {
+              ...currentQuota,
+              remainingToday: 0,
+            },
+            dayKey,
+          };
+        }
+      }
+
       const nextUsed = usedToday + 1;
       used[params.feature] = nextUsed;
       const reservationId = `rsv_${crypto.randomBytes(12).toString('hex')}`;
@@ -1154,9 +1324,22 @@ export class PersistentEntitlementStore {
         expireAt: quotaExpireAt,
       });
 
+      if (ipDocId && ipHash) {
+        ipUsedMap[params.feature] = Number(ipUsedMap[params.feature] ?? 0) + 1;
+        tx.set(COL_FEATURE_QUOTAS, ipDocId, {
+          dayKey,
+          subjectKeyHash: ipHash,
+          used: ipUsedMap,
+          rewards: ipRewardsMap,
+          updatedAt: nowMs,
+          expireAt: quotaExpireAt,
+        });
+      }
+
       tx.set(COL_QUOTA_RESERVATIONS, reservationId, {
         reservationId,
         subjectKeyHash: subjectHash,
+        ipLimitKeyHash: ipHash,
         feature: params.feature,
         dayKey,
         refunded: false,
@@ -1176,12 +1359,13 @@ export class PersistentEntitlementStore {
 
   /**
    * Atomically refunds 1 consumed quota unit AT MOST ONCE for a matching single-use `reservationId`.
-   * Rejects missing, forged, mismatched, or already-refunded reservations.
+   * Internal server-only method: invoked ONLY when an AI upstream call fails on the server.
    */
   public async refundFeatureQuotaAsync(params: {
     subjectKey: string;
     feature: MonetizedFeatureKey;
     reservationId?: string;
+    ipLimitKey?: string;
     nowMs?: number;
   }): Promise<FeatureQuotaRefundResult> {
     if (!this.firestore) {
@@ -1211,6 +1395,12 @@ export class PersistentEntitlementStore {
 
       const quotaDocId = `${rsv.dayKey}__${subjectHash}`;
       const existing = await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, quotaDocId);
+      const rsvIpHash = typeof rsv.ipLimitKeyHash === 'string' && rsv.ipLimitKeyHash ? rsv.ipLimitKeyHash : null;
+      const ipQuotaDocId = rsvIpHash ? `${rsv.dayKey}__${rsvIpHash}` : null;
+      const existingIp = ipQuotaDocId
+        ? await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, ipQuotaDocId)
+        : null;
+
       const used: Record<string, number> = { ...((existing?.used as Record<string, number>) ?? {}) };
       const rewards: Record<string, number> = {
         ...((existing?.rewards as Record<string, number>) ?? {}),
@@ -1252,6 +1442,24 @@ export class PersistentEntitlementStore {
         expireAt: quotaExpireAt,
       });
 
+      if (ipQuotaDocId && rsvIpHash && existingIp) {
+        const ipUsed: Record<string, number> = {
+          ...((existingIp.used as Record<string, number>) ?? {}),
+        };
+        const ipRewards: Record<string, number> = {
+          ...((existingIp.rewards as Record<string, number>) ?? {}),
+        };
+        ipUsed[params.feature] = Math.max(0, Number(ipUsed[params.feature] ?? 0) - 1);
+        tx.set(COL_FEATURE_QUOTAS, ipQuotaDocId, {
+          dayKey: rsv.dayKey,
+          subjectKeyHash: rsvIpHash,
+          used: ipUsed,
+          rewards: ipRewards,
+          updatedAt: nowMs,
+          expireAt: quotaExpireAt,
+        });
+      }
+
       return {
         refunded: true,
         quota: this.buildFeatureQuotaUsage(
@@ -1269,6 +1477,9 @@ export class PersistentEntitlementStore {
     feature: MonetizedFeatureKey;
     rewardNonce: string;
     rewardVerified: boolean;
+    ipLimitKey?: string;
+    ssvVerified?: boolean;
+    clientNonce?: string;
     nowMs?: number;
   }): Promise<RewardGrantResult> {
     if (!this.firestore) {
@@ -1280,6 +1491,10 @@ export class PersistentEntitlementStore {
     const rule = FEATURE_ACCESS_CONFIG[params.feature];
     const subjectHash = hashDocKey(params.subjectKey);
     const quotaDocId = this.getQuotaDocId(dayKey, params.subjectKey);
+    const ipKey =
+      params.ipLimitKey && params.ipLimitKey !== params.subjectKey ? params.ipLimitKey : undefined;
+    const ipHash = ipKey ? hashDocKey(ipKey) : null;
+    const ipQuotaDocId = ipKey ? this.getQuotaDocId(dayKey, ipKey) : null;
 
     if (!params.rewardVerified) {
       const quotas = await this.getAllFeatureQuotasAsync(params.subjectKey, false, nowMs);
@@ -1307,6 +1522,10 @@ export class PersistentEntitlementStore {
     return this.firestore.runTransaction(async (tx) => {
       const existingNonce = await tx.get<{ expiresAtMs?: number }>(COL_REWARD_NONCES, nonceDocId);
       const existingQuota = await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, quotaDocId);
+      const existingIpQuota = ipQuotaDocId
+        ? await tx.get<FirestoreFeatureQuotaDoc>(COL_FEATURE_QUOTAS, ipQuotaDocId)
+        : null;
+
       const used: Record<string, number> = {
         ...((existingQuota?.used as Record<string, number>) ?? {}),
       };
@@ -1347,10 +1566,35 @@ export class PersistentEntitlementStore {
         nonceHash: nonceDocId,
         subjectKeyHash: subjectHash,
         feature: params.feature,
+        ssvVerified: Boolean(params.ssvVerified),
         expiresAtMs: rewardExpiresAtMs,
         expireAt: rewardExpireAt,
         createdAt: nowMs,
       });
+
+      if (params.ssvVerified) {
+        tx.set(COL_REWARD_NONCES, hashDocKey(`ssv:${cleanNonce}`), {
+          nonceHash: hashDocKey(`ssv:${cleanNonce}`),
+          subjectKeyHash: subjectHash,
+          feature: params.feature,
+          ssvVerified: true,
+          expiresAtMs: rewardExpiresAtMs,
+          expireAt: rewardExpireAt,
+          createdAt: nowMs,
+        });
+        const cleanClientNonce = params.clientNonce?.trim();
+        if (cleanClientNonce) {
+          tx.set(COL_REWARD_NONCES, hashDocKey(`ssv:${cleanClientNonce}`), {
+            nonceHash: hashDocKey(`ssv:${cleanClientNonce}`),
+            subjectKeyHash: subjectHash,
+            feature: params.feature,
+            ssvVerified: true,
+            expiresAtMs: rewardExpiresAtMs,
+            expireAt: rewardExpireAt,
+            createdAt: nowMs,
+          });
+        }
+      }
 
       tx.set(COL_FEATURE_QUOTAS, quotaDocId, {
         dayKey,
@@ -1360,6 +1604,24 @@ export class PersistentEntitlementStore {
         updatedAt: nowMs,
         expireAt: quotaExpireAt,
       });
+
+      if (ipQuotaDocId && ipHash) {
+        const ipUsed: Record<string, number> = {
+          ...((existingIpQuota?.used as Record<string, number>) ?? {}),
+        };
+        const ipRewards: Record<string, number> = {
+          ...((existingIpQuota?.rewards as Record<string, number>) ?? {}),
+        };
+        ipRewards[params.feature] = Number(ipRewards[params.feature] ?? 0) + rule.rewardBonusPerAd;
+        tx.set(COL_FEATURE_QUOTAS, ipQuotaDocId, {
+          dayKey,
+          subjectKeyHash: ipHash,
+          used: ipUsed,
+          rewards: ipRewards,
+          updatedAt: nowMs,
+          expireAt: quotaExpireAt,
+        });
+      }
 
       return {
         granted: true,

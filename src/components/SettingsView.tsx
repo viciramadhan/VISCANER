@@ -23,6 +23,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  User,
   Wifi,
   WifiOff,
   X,
@@ -42,6 +43,10 @@ import {
 import type { EntitlementSnapshot } from '../types/monetization';
 import {
   DEFAULT_CATEGORIES,
+  DEFAULT_DISPLAY_NAME,
+  getDisplayNameOrDefault,
+  getUserAvatarInitials,
+  isCustomUserDisplayName,
   type AppLanguage,
   type AppTheme,
   type BackupMetadataRecord,
@@ -98,6 +103,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const t = getTranslations(profile.language);
   const isEn = profile.language === 'en';
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 0. Local Nickname (saved strictly on this device)
+  const [nicknameInput, setNicknameInput] = useState<string>(() =>
+    isCustomUserDisplayName(profile.displayName) ? profile.displayName.trim() : ''
+  );
+  const [savingNickname, setSavingNickname] = useState(false);
 
   // 1. App Preferences
   const [language, setLanguage] = useState<AppLanguage>(profile.language ?? 'id');
@@ -189,6 +200,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    setNicknameInput(
+      isCustomUserDisplayName(profile.displayName) ? profile.displayName.trim() : ''
+    );
+  }, [profile.displayName]);
+
+  const handleSaveNickname = async (e?: React.FormEvent, resetToDefault = false) => {
+    e?.preventDefault();
+    setSavingNickname(true);
+    try {
+      const nextName = resetToDefault
+        ? DEFAULT_DISPLAY_NAME
+        : getDisplayNameOrDefault(nicknameInput);
+      const updated = await dbService.saveUserProfile({ displayName: nextName });
+      onUpdateProfile(updated);
+      setNicknameInput(isCustomUserDisplayName(updated.displayName) ? updated.displayName : '');
+      onToast(
+        isCustomUserDisplayName(updated.displayName)
+          ? isEn
+            ? `Display name updated to ${updated.displayName}.`
+            : `Nama panggilan disimpan: Halo, ${updated.displayName} 👋`
+          : isEn
+            ? `Display name reset to ${DEFAULT_DISPLAY_NAME}.`
+            : `Nama panggilan dikembalikan ke ${DEFAULT_DISPLAY_NAME}.`,
+        'success'
+      );
+    } catch {
+      onToast(
+        isEn ? 'Failed to save display name.' : 'Gagal menyimpan nama panggilan.',
+        'error'
+      );
+    } finally {
+      setSavingNickname(false);
+    }
+  };
 
   const handleLanguageChange = async (nextLang: AppLanguage) => {
     setLanguage(nextLang);
@@ -396,6 +443,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             : 'Atur preferensi aplikasi, standar dokumen, penyimpanan, layanan AI OCR, dan bantuan.'}
         </p>
       </div>
+
+      {/* PROFIL LOKAL / NAMA PANGGILAN */}
+      <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">
+        <div className="flex items-center gap-3.5">
+          <div className="w-12 h-12 rounded-full bg-[#EAF3FF] border border-[#C8E0FF] text-[#287FF5] font-display text-sm font-bold flex items-center justify-center shrink-0">
+            {getUserAvatarInitials(nicknameInput || profile.displayName) ?? (
+              <User className="w-5 h-5" />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 className="font-display text-base font-bold text-[#172033] truncate">
+              {isEn ? 'Nickname' : 'Nama Panggilan'}
+            </h2>
+            <p className="text-xs text-[#7A8495]">
+              {isEn
+                ? 'Saved only on this device. Leave blank to use Sobat VISCANER.'
+                : 'Nama ini hanya disimpan di HP kamu. Kosongkan untuk memakai Sobat VISCANER.'}
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveNickname(e)} className="flex flex-col sm:flex-row gap-2.5">
+          <input
+            type="text"
+            value={nicknameInput}
+            onChange={(e) => setNicknameInput(e.target.value)}
+            placeholder={DEFAULT_DISPLAY_NAME}
+            maxLength={40}
+            aria-label={isEn ? 'Nickname' : 'Nama panggilan'}
+            className="flex-1 rounded-2xl border border-[#DCE5F2] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5] focus:ring-2 focus:ring-[#287FF5]/15 px-3.5 py-2.5 text-sm font-medium text-[#172033] placeholder:text-[#9AA5B8] outline-none"
+          />
+          <div className="flex items-center gap-2">
+            <PrimaryButton type="submit" size="sm" loading={savingNickname}>
+              <Check className="w-4 h-4" />
+              {isEn ? 'Save' : 'Simpan'}
+            </PrimaryButton>
+            {isCustomUserDisplayName(profile.displayName) && (
+              <SecondaryButton
+                type="button"
+                size="sm"
+                disabled={savingNickname}
+                onClick={() => void handleSaveNickname(undefined, true)}
+              >
+                {isEn ? 'Reset' : 'Reset'}
+              </SecondaryButton>
+            )}
+          </div>
+        </form>
+      </section>
 
       {/* LANGGANAN VISCANER PRO & PRIVASI IKLAN */}
       <section className="rounded-3xl bg-white border border-[#E8EDF4] shadow-soft p-5 sm:p-6 space-y-4">

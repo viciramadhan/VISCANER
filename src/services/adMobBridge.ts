@@ -15,6 +15,12 @@ export interface AdMobConfigurationResult {
   adsDisabledForPro: boolean;
 }
 
+export interface RewardedAdShowOptions {
+  userId?: string;
+  customData?: string;
+  rewardNonce?: string;
+}
+
 export interface RewardedAdShowResult {
   supported: boolean;
   rewarded: boolean;
@@ -57,7 +63,7 @@ export interface AdMobNativePlugin {
     reason?: string;
   }>;
   hideBanner(): Promise<{ hidden: boolean }>;
-  showRewardedAd(): Promise<{
+  showRewardedAd(options?: RewardedAdShowOptions): Promise<{
     rewarded: boolean;
     amount?: number;
     type?: string;
@@ -267,7 +273,9 @@ export async function hideBannerAd(): Promise<void> {
  * Shows a voluntary Rewarded Ad on Android Free accounts.
  * Strictly returns rewarded=true ONLY if native SDK confirms reward callback + rewardNonce.
  */
-export async function showVoluntaryRewardedAd(): Promise<RewardedAdShowResult> {
+export async function showVoluntaryRewardedAd(
+  options?: RewardedAdShowOptions
+): Promise<RewardedAdShowResult> {
   if (!isAndroidAdsPlatform()) {
     return { supported: false, rewarded: false, reason: 'web_platform' };
   }
@@ -278,7 +286,7 @@ export async function showVoluntaryRewardedAd(): Promise<RewardedAdShowResult> {
     return { supported: true, rewarded: false, reason: 'consent_not_ready' };
   }
   try {
-    const res = await getActivePlugin().showRewardedAd();
+    const res = await getActivePlugin().showRewardedAd(options);
     const earned = Boolean(res?.rewarded === true && typeof res?.rewardNonce === 'string' && res.rewardNonce.trim());
     return {
       supported: true,

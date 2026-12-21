@@ -5,8 +5,15 @@ import {
   Check,
   Crown,
   Loader2,
+  User,
 } from 'lucide-react';
-import type { LocalUserProfile, NavTab, SaveStatus } from '../types/document';
+import {
+  getDisplayNameOrDefault,
+  getUserAvatarInitials,
+  type LocalUserProfile,
+  type NavTab,
+  type SaveStatus,
+} from '../types/document';
 import type { EntitlementSnapshot } from '../types/monetization';
 import { getTranslations } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -42,13 +49,8 @@ export const Layout: React.FC<LayoutProps> = ({
   children,
 }) => {
   const t = getTranslations(profile.language);
-  const initials =
-    profile.displayName
-      .split(/\s+/)
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((p) => p[0]?.toUpperCase() ?? '')
-      .join('') || 'VS';
+  const displayName = getDisplayNameOrDefault(profile.displayName);
+  const initials = getUserAvatarInitials(profile.displayName);
 
   const renderSaveStatus = () => {
     if (saveStatus === 'idle') return null;
@@ -186,11 +188,11 @@ export const Layout: React.FC<LayoutProps> = ({
             className="btn-press w-full flex items-center gap-3 rounded-2xl p-2 hover:bg-[#F7F9FC] transition-colors text-left"
           >
             <div className="w-9 h-9 rounded-full bg-[#EAF3FF] flex items-center justify-center font-display text-xs font-bold text-[#287FF5] shrink-0">
-              {initials}
+              {initials ? initials : <User className="w-4 h-4" />}
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-sm font-semibold text-[#172033] truncate">
-                {profile.displayName}
+                {displayName}
               </p>
               <p className="text-xs text-[#7A8495] truncate">{profile.workspaceLabel}</p>
             </div>

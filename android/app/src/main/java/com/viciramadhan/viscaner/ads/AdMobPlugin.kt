@@ -21,6 +21,7 @@ import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewarded.RewardedAd
 import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback
+import com.google.android.gms.ads.rewarded.ServerSideVerificationOptions
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
@@ -370,6 +371,20 @@ class AdMobPlugin : Plugin() {
                                 return
                             }
 
+                            val ssvUserId = call.getString("userId")?.trim()
+                            val ssvCustomData = call.getString("customData")?.trim()
+                            val requestedNonce = call.getString("rewardNonce")?.trim()
+                            if (!ssvUserId.isNullOrEmpty() || !ssvCustomData.isNullOrEmpty()) {
+                                val ssvBuilder = ServerSideVerificationOptions.Builder()
+                                if (!ssvUserId.isNullOrEmpty()) {
+                                    ssvBuilder.setUserId(ssvUserId)
+                                }
+                                if (!ssvCustomData.isNullOrEmpty()) {
+                                    ssvBuilder.setCustomData(ssvCustomData)
+                                }
+                                rewardedAd.setServerSideVerificationOptions(ssvBuilder.build())
+                            }
+
                             val earned = AtomicBoolean(false)
                             var rewardAmount = 0
                             var rewardType = ""
@@ -377,13 +392,16 @@ class AdMobPlugin : Plugin() {
                             rewardedAd.fullScreenContentCallback = object : FullScreenContentCallback() {
                                 override fun onAdDismissedFullScreenContent() {
                                     val didEarn = earned.get()
+                                    val resolvedNonce =
+                                        if (!requestedNonce.isNullOrEmpty()) requestedNonce
+                                        else UUID.randomUUID().toString()
                                     call.resolve(
                                         JSObject().apply {
                                             put("rewarded", didEarn)
                                             put("amount", rewardAmount)
                                             put("type", rewardType)
                                             if (didEarn) {
-                                                put("rewardNonce", UUID.randomUUID().toString())
+                                                put("rewardNonce", resolvedNonce)
                                             } else {
                                                 put("reason", "dismissed_early")
                                             }

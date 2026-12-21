@@ -27,7 +27,18 @@ interface PhotoPickerPluginInterface {
   pickImages(options?: { multiple?: boolean; limit?: number }): Promise<NativePhotoPickerResult>;
 }
 
+interface ViscanSharePluginInterface {
+  shareFiles(options: {
+    files: string[];
+    mimeType?: string;
+    title?: string;
+    text?: string;
+    dialogTitle?: string;
+  }): Promise<{ status: 'shared' | 'cancelled' }>;
+}
+
 const PhotoPickerNative = registerPlugin<PhotoPickerPluginInterface>('PhotoPicker');
+const ViscanShareNative = registerPlugin<ViscanSharePluginInterface>('ViscanShare');
 
 export function isNativePlatform(): boolean {
   return Capacitor.isNativePlatform();
@@ -87,6 +98,9 @@ export function initializeNativeAndroidApp(onBackButton: () => void): () => void
 
   // Ensure SplashScreen hides smoothly once React tree mounts
   void SplashScreen.hide({ fadeOutDuration: 220 }).catch(() => {});
+
+  // Best-effort sweep of expired temporary share/export cache files from previous sessions
+  void cleanupStaleNativeShareCache().catch(() => {});
 
   // Keep focused input visible when Android soft keyboard opens
   const kbShowPromise = Keyboard.addListener('keyboardDidShow', () => {
@@ -439,6 +453,112 @@ function sanitizeNativeRelativeFileName(fileName: string): string {
   return fileName.replace(/[\\/]+/g, '_').replace(/\.\./g, '_').trim() || `document_${Date.now()}`;
 }
 
+const NATIVE_SHARE_CACHE_DIRS = ['share', 'exports'] as const;
+const DEFAULT_SHARE_CACHE_MAX_AGE_MS = 15 * 60 * 1000;
+const MAX_SHARE_CACHE_FILES_PER_DIR = 40;
+
+async function deleteNativeCachePaths(paths: string[]): Promise<void> {
+  if (!Capacitor.isNativePlatform() || !paths.length) return;
+  await Promise.all(
+    paths.map((path) =>
+      Filesystem.deleteFile({
+        path,
+        directory: Directory.Cache,
+      }).catch(() => {
+        // Ignore already-deleted or inaccessible temp files
+      })
+    )
+  );
+}
+
+/**
+ * Prunes expired temporary share/export files inside Android `Directory.Cache`
+ * (`share/` and `exports/`) so repeated multi-page sharing never bloats storage,
+ * while keeping recently shared files alive long enough for target apps (WhatsApp,
+ * Gmail, Drive) to finish reading their FileProvider URIs.
+ */
+export async function cleanupStaleNativeShareCache(
+  maxAgeMs = DEFAULT_SHARE_CACHE_MAX_AGE_MS
+): Promise<number> {
+  if (!Capacitor.isNativePlatform() || typeof Filesystem.readdir !== 'function') {
+    return 0;
+  }
+
+  const now = Date.now();
+  let deletedCount = 0;
+
+  for (const dir of NATIVE_SHARE_CACHE_DIRS) {
+    try {
+      const listing = await Filesystem.readdir({
+        path: dir,
+        directory: Directory.Cache,
+      });
+      const files = (listing.files ?? []).filter((entry) => entry.type !== 'directory');
+      if (!files.length) continue;
+
+      const sorted = [...files].sort((a, b) => (a.mtime ?? 0) - (b.mtime ?? 0));
+      const overflowCount = Math.max(0, sorted.length - MAX_SHARE_CACHE_FILES_PER_DIR);
+
+      const toDelete: string[] = [];
+      for (let i = 0; i < sorted.length; i++) {
+        const entry = sorted[i];
+        const mtime = typeof entry.mtime === 'number' ? entry.mtime : 0;
+        const isExpired = maxAgeMs <= 0 || (mtime > 0 && now - mtime >= maxAgeMs);
+        if (isExpired || i < overflowCount) {
+          toDelete.push(`${dir}/${entry.name}`);
+        }
+      }
+
+      if (toDelete.length > 0) {
+        await deleteNativeCachePaths(toDelete);
+        deletedCount += toDelete.length;
+      }
+    } catch {
+      // Directory may not exist yet — safe to ignore
+    }
+  }
+
+  return deletedCount;
+}
+
+function inferMimeTypeForShareItem(item: ShareableBlobItem): string {
+  const blobType = (item.blob.type || '').trim().toLowerCase();
+  if (blobType && blobType !== 'application/octet-stream') {
+    return blobType;
+  }
+  const lower = item.fileName.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return '*/*';
+}
+
+export function resolveCommonShareMimeType(items: ShareableBlobItem[]): string {
+  if (!items.length) return '*/*';
+  const unique = Array.from(new Set(items.map(inferMimeTypeForShareItem)));
+  if (unique.length === 1) return unique[0];
+  const topTypes = Array.from(new Set(unique.map((m) => m.split('/')[0])));
+  if (topTypes.length === 1 && topTypes[0] !== '*') {
+    return `${topTypes[0]}/*`;
+  }
+  return '*/*';
+}
+
+async function shareNative(
+  options: Parameters<typeof Share.share>[0]
+): Promise<'shared' | 'cancelled'> {
+  try {
+    await Share.share(options);
+    return 'shared';
+  } catch (err) {
+    if (err instanceof Error && /share canceled/i.test(err.message)) {
+      return 'cancelled';
+    }
+    throw err;
+  }
+}
+
 /**
  * Saves a Blob on Android using Scoped Storage (Directory.Documents) via Capacitor Filesystem,
  * or triggers a standard browser download on Web/PWA.
@@ -474,7 +594,8 @@ export async function saveBlobToDevice(
     return { mode: 'native-documents', path: writeRes.uri };
   } catch {
     // Fallback to Cache + Native Share Sheet if Documents directory is restricted on an OEM ROM
-    const cachePath = `exports/${safeName}`;
+    void cleanupStaleNativeShareCache().catch(() => {});
+    const cachePath = `exports/${Date.now()}_${safeName}`;
     await Filesystem.writeFile({
       path: cachePath,
       data: base64Data,
@@ -485,11 +606,14 @@ export async function saveBlobToDevice(
       path: cachePath,
       directory: Directory.Cache,
     });
-    await Share.share({
+    const shareOutcome = await shareNative({
       title: safeName,
       url: uriRes.uri,
       dialogTitle: 'Simpan atau Bagikan Dokumen VISCANER',
     });
+    if (shareOutcome === 'cancelled') {
+      await deleteNativeCachePaths([cachePath]);
+    }
     return { mode: 'native-share', path: uriRes.uri };
   }
 }
@@ -507,8 +631,9 @@ export async function shareBlobViaNativeSheet(
   const safeName = sanitizeNativeRelativeFileName(fileName);
 
   if (Capacitor.isNativePlatform()) {
+    void cleanupStaleNativeShareCache().catch(() => {});
     const base64Data = await blobToBase64(blob);
-    const cachePath = `share/${safeName}`;
+    const cachePath = `share/${Date.now()}_${safeName}`;
     await Filesystem.writeFile({
       path: cachePath,
       data: base64Data,
@@ -519,12 +644,15 @@ export async function shareBlobViaNativeSheet(
       path: cachePath,
       directory: Directory.Cache,
     });
-    await Share.share({
+    const shareOutcome = await shareNative({
       title,
       text,
       url: uriRes.uri,
       dialogTitle: 'Bagikan Dokumen VISCANER',
     });
+    if (shareOutcome === 'cancelled') {
+      await deleteNativeCachePaths([cachePath]);
+    }
     return 'shared';
   }
 
@@ -571,7 +699,9 @@ export async function shareMultipleBlobsViaNativeSheet(
   }
 
   if (Capacitor.isNativePlatform()) {
+    void cleanupStaleNativeShareCache().catch(() => {});
     const batchId = Date.now();
+    const cachePaths: string[] = [];
     const uris: string[] = [];
 
     for (let i = 0; i < items.length; i++) {
@@ -588,15 +718,38 @@ export async function shareMultipleBlobsViaNativeSheet(
         path: cachePath,
         directory: Directory.Cache,
       });
+      cachePaths.push(cachePath);
       uris.push(uriRes.uri);
     }
 
-    await Share.share({
-      title,
-      text,
-      files: uris,
-      dialogTitle: 'Bagikan Gambar VISCANER',
-    });
+    const commonMime = resolveCommonShareMimeType(items);
+    let shareOutcome: 'shared' | 'cancelled' = 'shared';
+
+    if (
+      isNativeAndroid() &&
+      typeof Capacitor.isPluginAvailable === 'function' &&
+      Capacitor.isPluginAvailable('ViscanShare')
+    ) {
+      const nativeRes = await ViscanShareNative.shareFiles({
+        files: uris,
+        mimeType: commonMime,
+        title,
+        text,
+        dialogTitle: 'Bagikan Gambar VISCANER',
+      });
+      shareOutcome = nativeRes?.status === 'cancelled' ? 'cancelled' : 'shared';
+    } else {
+      shareOutcome = await shareNative({
+        title,
+        text,
+        files: uris,
+        dialogTitle: 'Bagikan Gambar VISCANER',
+      });
+    }
+
+    if (shareOutcome === 'cancelled') {
+      await deleteNativeCachePaths(cachePaths);
+    }
     return 'shared';
   }
 

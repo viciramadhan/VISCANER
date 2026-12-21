@@ -1,6 +1,8 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import {
   DEFAULT_ADJUSTMENTS,
+  DEFAULT_DISPLAY_NAME,
+  getDisplayNameOrDefault,
   type BackupMetadataRecord,
   type DocumentFolder,
   type LocalUserProfile,
@@ -262,7 +264,7 @@ export function mapDocTypeToCategory(docType?: string): string {
 
 export const DEFAULT_USER_PROFILE: LocalUserProfile = {
   id: 'local-user',
-  displayName: 'Pengguna Lokal',
+  displayName: DEFAULT_DISPLAY_NAME,
   workspaceLabel: 'Ruang Dokumen Pribadi',
   language: 'id',
   theme: 'light',
@@ -569,11 +571,17 @@ export const dbService = {
     const db = await getDB();
     const existing = await db.get('profile', 'local-user');
     if (existing) {
-      return {
+      const normalizedName = getDisplayNameOrDefault(existing.displayName);
+      const merged: LocalUserProfile = {
         ...DEFAULT_USER_PROFILE,
         ...existing,
+        displayName: normalizedName,
         customCategories: Array.isArray(existing.customCategories) ? existing.customCategories : [],
       };
+      if (existing.displayName !== normalizedName) {
+        await db.put('profile', merged);
+      }
+      return merged;
     }
     await db.put('profile', DEFAULT_USER_PROFILE);
     return DEFAULT_USER_PROFILE;
@@ -582,10 +590,15 @@ export const dbService = {
   async saveUserProfile(profile: Partial<LocalUserProfile>): Promise<LocalUserProfile> {
     const db = await getDB();
     const current = await this.getUserProfile();
+    const nextDisplayName =
+      profile.displayName !== undefined
+        ? getDisplayNameOrDefault(profile.displayName)
+        : getDisplayNameOrDefault(current.displayName);
     const next: LocalUserProfile = {
       ...current,
       ...profile,
       id: 'local-user',
+      displayName: nextDisplayName,
       updatedAt: Date.now(),
     };
     await db.put('profile', next);

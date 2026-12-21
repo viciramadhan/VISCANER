@@ -12,6 +12,7 @@ import {
   setAdsDisabledForPro,
   showVoluntaryRewardedAd,
 } from './adMobBridge';
+import { isFeatureQuotaExceededError } from './ocrService';
 import {
   FEATURE_ACCESS_CONFIG,
   SUBSCRIPTION_CONFIG,
@@ -29,6 +30,29 @@ import {
  */
 const ENTITLEMENT_SESSION_TOKEN_KEY = 'viscaner_entitlement_session_v1';
 const ALL_FEATURES = Object.keys(FEATURE_ACCESS_CONFIG) as MonetizedFeatureKey[];
+
+/**
+ * Cloud AI features whose per-feature quota deduction & automatic failure refund
+ * are enforced directly inside the backend AI endpoints (/api/ocr, /api/ai/*,
+ * /api/translate-document, /api/extract-table). The client must NOT pre-consume
+ * /api/billing/quota/consume for these features to avoid double-charging.
+ */
+const SERVER_ENFORCED_AI_FEATURES = new Set<MonetizedFeatureKey>([
+  'ai_ocr_cloud',
+  'ai_translate',
+  'scan_to_excel',
+]);
+
+function generateRewardNonce(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `vsc-rwd-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback below
+  }
+  return `vsc-rwd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
 
 export interface SubscribeActionResult {
   ok: boolean;
@@ -557,15 +581,17 @@ export interface ExecuteWithFeatureQuotaResult<T> {
 
 /**
  * Executes a monetized feature guarded by server-side quota enforcement.
- * Crucial guarantee: if the operation FAILS/throws, the consumed quota is immediately
- * refunded on the server so failed operations NEVER consume Free user quota.
+ * - Cloud AI features (ai_ocr_cloud, ai_translate, scan_to_excel) enforce quota & automatic
+ *   server-side refund directly inside their backend AI endpoints (preventing bypass and double-charging).
+ * - Local features (pdf_advanced_tools, batch_scan_pro) consume quota via /api/billing/quota/consume.
+ * - Client-initiated quota refunds are permanently disabled for security.
  */
 export async function executeWithFeatureQuota<T>(
   feature: MonetizedFeatureKey,
   operation: () => Promise<T>,
   customFetch: typeof fetch = fetch
 ): Promise<ExecuteWithFeatureQuotaResult<T>> {
-  // Pro users skip Free quota consumption altogether
+  // Pro users skip Free quota consumption altogether (backend also verifies X-VISCANER-Entitlement-Token)
   if (currentSnapshot.isProActive) {
     try {
       const value = await operation();
@@ -580,8 +606,40 @@ export async function executeWithFeatureQuota<T>(
     }
   }
 
-  let consumedOnServer = false;
-  let serverReservationId: string | undefined;
+  // Server-enforced AI endpoints handle deduction + automatic server-side failure refunds atomically
+  if (SERVER_ENFORCED_AI_FEATURES.has(feature)) {
+    try {
+      const value = await operation();
+      if (isApiProxyConfigured()) {
+        void refreshEntitlementFromServer(customFetch).catch(() => {});
+      }
+      return { ok: true, value, quotaExceeded: false, entitlement: currentSnapshot };
+    } catch (err) {
+      if (isFeatureQuotaExceededError(err)) {
+        if (err.entitlement) {
+          await applyServerSnapshot(err.entitlement);
+        } else if (isApiProxyConfigured()) {
+          await refreshEntitlementFromServer(customFetch).catch(() => {});
+        }
+        return {
+          ok: false,
+          quotaExceeded: true,
+          error:
+            err.message ||
+            `Kuota harian gratis untuk ${FEATURE_ACCESS_CONFIG[feature].label} sudah habis.`,
+          entitlement: currentSnapshot,
+        };
+      }
+      return {
+        ok: false,
+        quotaExceeded: false,
+        error: err instanceof Error ? err.message : 'Operasi gagal dijalankan.',
+        entitlement: currentSnapshot,
+      };
+    }
+  }
+
+  // Local features without a dedicated AI endpoint consume quota through /api/billing/quota/consume
   if (isApiProxyConfigured()) {
     try {
       const resp = await customFetch(resolveApiUrl('/api/billing/quota/consume'), {
@@ -591,7 +649,6 @@ export async function executeWithFeatureQuota<T>(
       });
       const data = (await resp.json().catch(() => ({}))) as {
         allowed?: boolean;
-        reservationId?: string;
         error?: string;
         entitlement?: EntitlementSnapshot;
       };
@@ -608,10 +665,6 @@ export async function executeWithFeatureQuota<T>(
           entitlement: currentSnapshot,
         };
       }
-      if (resp.ok && data.allowed) {
-        consumedOnServer = true;
-        serverReservationId = typeof data.reservationId === 'string' ? data.reservationId : undefined;
-      }
     } catch {
       // If server unreachable, allow offline/graceful execution without crashing
     }
@@ -621,28 +674,6 @@ export async function executeWithFeatureQuota<T>(
     const value = await operation();
     return { ok: true, value, quotaExceeded: false, entitlement: currentSnapshot };
   } catch (err) {
-    // Refund quota on server AT MOST ONCE using single-use reservationId so failed operations NEVER reduce Free quota
-    if (consumedOnServer && serverReservationId && isApiProxyConfigured()) {
-      try {
-        const refundResp = await customFetch(resolveApiUrl('/api/billing/quota/consume'), {
-          method: 'POST',
-          headers: buildBillingHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({
-            feature,
-            action: 'refund',
-            reservationId: serverReservationId,
-          }),
-        });
-        const refundData = (await refundResp.json().catch(() => ({}))) as {
-          entitlement?: EntitlementSnapshot;
-        };
-        if (refundData.entitlement) {
-          await applyServerSnapshot(refundData.entitlement);
-        }
-      } catch {
-        // Best-effort refund
-      }
-    }
     return {
       ok: false,
       quotaExceeded: false,
@@ -652,13 +683,22 @@ export async function executeWithFeatureQuota<T>(
   }
 }
 
+export interface RewardSsvPollOptions {
+  maxAttempts?: number;
+  pollDelayMs?: number;
+}
+
 /**
- * Voluntary Rewarded Ad flow: shows an Android AdMob Rewarded Ad and ONLY grants +1 quota
- * on the backend if the native AdMob SDK invokes OnUserEarnedRewardListener cleanly.
+ * Voluntary Rewarded Ad flow:
+ * 1. Passes installId (userId) + feature/nonce (customData) to AdMob ServerSideVerificationOptions.
+ * 2. Shows Android AdMob Rewarded Ad and waits for OnUserEarnedRewardListener.
+ * 3. Confirms credit on backend /api/billing/reward, which ONLY unlocks quota when Google AdMob SSV
+ *    has cryptographically verified the reward callback on /api/billing/admob-ssv.
  */
 export async function unlockFeatureQuotaViaRewardedAd(
   feature: MonetizedFeatureKey,
-  customFetch: typeof fetch = fetch
+  customFetch: typeof fetch = fetch,
+  pollOptions?: RewardSsvPollOptions
 ): Promise<RewardUnlockResult> {
   if (currentSnapshot.isProActive) {
     return {
@@ -669,7 +709,15 @@ export async function unlockFeatureQuotaViaRewardedAd(
     };
   }
 
-  const adRes = await showVoluntaryRewardedAd();
+  const installId = getOrCreateInstallId();
+  const clientNonce = generateRewardNonce();
+  const customData = JSON.stringify({ feature, nonce: clientNonce });
+
+  const adRes = await showVoluntaryRewardedAd({
+    userId: installId,
+    customData,
+    rewardNonce: clientNonce,
+  });
   if (!adRes.supported) {
     return {
       ok: false,
@@ -700,34 +748,63 @@ export async function unlockFeatureQuotaViaRewardedAd(
     };
   }
 
+  const maxAttempts = Math.max(1, Math.min(5, pollOptions?.maxAttempts ?? 3));
+  const pollDelayMs = Math.max(0, Math.min(3000, pollOptions?.pollDelayMs ?? 650));
+
   try {
-    const resp = await customFetch(resolveApiUrl('/api/billing/reward'), {
-      method: 'POST',
-      headers: buildBillingHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        feature,
-        rewardNonce: adRes.rewardNonce,
-        rewardVerified: true,
-      }),
-    });
-    const data = (await resp.json().catch(() => ({}))) as {
-      granted?: boolean;
-      message?: string;
-      error?: string;
-      entitlement?: EntitlementSnapshot;
-    };
+    let lastMessage = 'Verifikasi hadiah iklan dari Google AdMob sedang diproses. Coba beberapa detik lagi.';
+    let updated = currentSnapshot;
 
-    const updated = data.entitlement
-      ? await applyServerSnapshot(data.entitlement)
-      : currentSnapshot;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0 && pollDelayMs > 0) {
+        await new Promise((resolve) => globalThis.setTimeout(resolve, pollDelayMs));
+      }
 
-    return {
-      ok: Boolean(resp.ok && data.granted),
-      granted: Boolean(resp.ok && data.granted),
-      message:
+      const resp = await customFetch(resolveApiUrl('/api/billing/reward'), {
+        method: 'POST',
+        headers: buildBillingHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          feature,
+          rewardNonce: adRes.rewardNonce,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        granted?: boolean;
+        code?: string;
+        message?: string;
+        error?: string;
+        entitlement?: EntitlementSnapshot;
+      };
+
+      if (data.entitlement) {
+        updated = await applyServerSnapshot(data.entitlement);
+      }
+
+      if (resp.ok && data.granted) {
+        return {
+          ok: true,
+          granted: true,
+          message: data.message || 'Kuota tambahan berhasil dibuka!',
+          entitlement: updated,
+        };
+      }
+
+      lastMessage =
         data.message ||
         data.error ||
-        (data.granted ? 'Kuota tambahan berhasil dibuka!' : 'Gagal mencatat hadiah iklan.'),
+        'Gagal memverifikasi hadiah iklan di server.';
+
+      // Retry briefly only when waiting for Google's asynchronous SSV callback to arrive
+      const shouldRetrySsv = resp.status === 403 && data.code === 'REWARD_SSV_REQUIRED';
+      if (!shouldRetrySsv) {
+        break;
+      }
+    }
+
+    return {
+      ok: false,
+      granted: false,
+      message: lastMessage,
       entitlement: updated,
     };
   } catch {

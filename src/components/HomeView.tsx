@@ -19,12 +19,13 @@ import {
 import type { EntitlementSnapshot } from '../types/monetization';
 import { searchDocumentsSmart } from '../services/documentIntelligenceService';
 import { isNativeAndroid, pickNativeAndroidGalleryImages } from '../services/nativeBridge';
-import type {
-  DocumentFolder,
-  LocalUserProfile,
-  NavTab,
-  ScannedDocument,
-  ToolWorkspaceId,
+import {
+  getDisplayNameOrDefault,
+  type DocumentFolder,
+  type LocalUserProfile,
+  type NavTab,
+  type ScannedDocument,
+  type ToolWorkspaceId,
 } from '../types/document';
 import { groupDocumentsByDate } from '../utils/formatters';
 import { getTranslations } from '../utils/i18n';
@@ -227,13 +228,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
         className="sr-only"
       />
 
-      {/* Top Search & Desktop Welcome Row */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
-        <div className="hidden lg:block min-w-0">
-          <h1 className="font-display text-2xl font-bold text-[#172033] tracking-tight truncate">
-            {t.hello}, {profile.displayName}
+      {/* Top Search & Friendly Greeting Row */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="font-display text-xl sm:text-2xl font-bold text-[#172033] tracking-tight truncate">
+            {t.hello}, {getDisplayNameOrDefault(profile.displayName)} 👋
           </h1>
-          <p className="text-sm text-[#7A8495]">
+          <p className="text-xs sm:text-sm text-[#7A8495]">
             <span className="font-mono tabular-nums text-[#172033] font-medium">
               {activeDocuments.length}
             </span>{' '}

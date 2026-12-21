@@ -1,10 +1,17 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check } from 'lucide-react';
-import { PrimaryButton } from './DesignPrimitives';
+import { ArrowRight, Check, Lock, User } from 'lucide-react';
+import {
+  DEFAULT_DISPLAY_NAME,
+  getDisplayNameOrDefault,
+  getUserAvatarInitials,
+  isCustomUserDisplayName,
+} from '../../types/document';
+import { PrimaryButton, SecondaryButton } from './DesignPrimitives';
 import { ViscanerLogo } from './ViscanerLogo';
 
 interface OnboardingScreenProps {
-  onComplete: () => void;
+  initialDisplayName?: string;
+  onComplete: (displayName?: string) => void;
 }
 
 const SLIDES = [
@@ -27,6 +34,9 @@ const SLIDES = [
       'Gabung, pisah, putar, dan optimasi PDF secara lokal di perangkat Anda. Semua arsip tersimpan permanen dan tetap bekerja offline.',
   },
 ] as const;
+
+const TOTAL_STEPS = SLIDES.length + 1;
+const NAME_STEP_INDEX = SLIDES.length;
 
 const OnboardingIllustration: React.FC<{ id: (typeof SLIDES)[number]['id'] }> = ({ id }) => {
   if (id === 'scan') {
@@ -98,10 +108,29 @@ const OnboardingIllustration: React.FC<{ id: (typeof SLIDES)[number]['id'] }> = 
   );
 };
 
-export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({ onComplete }) => {
+export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
+  initialDisplayName,
+  onComplete,
+}) => {
   const [step, setStep] = useState(0);
-  const current = SLIDES[step];
-  const isLast = step === SLIDES.length - 1;
+  const [nickname, setNickname] = useState(() =>
+    isCustomUserDisplayName(initialDisplayName) ? (initialDisplayName ?? '').trim() : ''
+  );
+
+  const isNameStep = step === NAME_STEP_INDEX;
+  const currentSlide = !isNameStep ? SLIDES[step] : null;
+  const previewName = getDisplayNameOrDefault(nickname);
+  const previewInitials = getUserAvatarInitials(nickname);
+
+  const handleSaveNickname = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = nickname.trim().slice(0, 40);
+    onComplete(cleaned || DEFAULT_DISPLAY_NAME);
+  };
+
+  const handleSkipNickname = () => {
+    onComplete(undefined);
+  };
 
   return (
     <div className="fixed inset-0 z-50 bg-white flex flex-col justify-between p-6 sm:p-10 overflow-y-auto overscroll-contain animate-view-in">
@@ -112,33 +141,81 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({ onComplete }
             VISCANER
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onComplete}
-          className="text-sm font-medium text-[#7A8495] hover:text-[#172033] px-3 py-2 min-h-[44px]"
+        {!isNameStep && (
+          <button
+            type="button"
+            onClick={() => setStep(NAME_STEP_INDEX)}
+            className="text-sm font-medium text-[#7A8495] hover:text-[#172033] px-3 py-2 min-h-[44px]"
+          >
+            Lewati
+          </button>
+        )}
+      </div>
+
+      {isNameStep ? (
+        <form
+          id="onboarding-nickname-form"
+          onSubmit={handleSaveNickname}
+          className="max-w-md w-full mx-auto flex flex-col items-center text-center my-auto py-6"
         >
-          Lewati
-        </button>
-      </div>
+          <div className="w-20 h-20 rounded-full bg-[#EAF3FF] border-2 border-[#C8E0FF] text-[#287FF5] flex items-center justify-center mb-5 shadow-soft">
+            {previewInitials ? (
+              <span className="font-display text-2xl font-extrabold tracking-tight">
+                {previewInitials}
+              </span>
+            ) : (
+              <User className="w-9 h-9" />
+            )}
+          </div>
 
-      <div className="max-w-md w-full mx-auto flex flex-col items-center text-center my-auto py-6">
-        <div className="mb-8 flex items-center justify-center">
-          <OnboardingIllustration id={current.id} />
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#172033] tracking-tight">
+            Mau dipanggil apa?
+          </h1>
+          <p className="mt-2.5 text-sm sm:text-base text-[#7A8495] leading-relaxed max-w-xs inline-flex items-center justify-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-[#38B87C] shrink-0" />
+            Nama ini hanya disimpan di HP kamu.
+          </p>
+
+          <div className="mt-6 w-full max-w-xs space-y-2.5 text-left">
+            <input
+              type="text"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              placeholder="Contoh: Budi"
+              maxLength={40}
+              autoComplete="given-name"
+              aria-label="Nama panggilan"
+              className="w-full rounded-2xl border border-[#DCE5F2] bg-[#F7F9FC] focus:bg-white focus:border-[#287FF5] focus:ring-2 focus:ring-[#287FF5]/15 px-4 py-3.5 text-base font-medium text-[#172033] placeholder:text-[#9AA5B8] outline-none transition-all text-center"
+            />
+            <p className="text-xs text-center text-[#7A8495]">
+              Sapaan di beranda:{' '}
+              <span className="font-semibold text-[#172033]">Halo, {previewName} 👋</span>
+            </p>
+          </div>
+        </form>
+      ) : (
+        <div className="max-w-md w-full mx-auto flex flex-col items-center text-center my-auto py-6">
+          <div className="mb-8 flex items-center justify-center">
+            {currentSlide && <OnboardingIllustration id={currentSlide.id} />}
+          </div>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#172033] tracking-tight">
+            {currentSlide?.title}
+          </h1>
+          <p className="mt-3 text-sm sm:text-base text-[#7A8495] leading-relaxed max-w-sm">
+            {currentSlide?.description}
+          </p>
         </div>
-        <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#172033] tracking-tight">
-          {current.title}
-        </h1>
-        <p className="mt-3 text-sm sm:text-base text-[#7A8495] leading-relaxed max-w-sm">
-          {current.description}
-        </p>
-      </div>
+      )}
 
-      <div className="max-w-md w-full mx-auto space-y-6 pb-safe">
+      <div className="max-w-md w-full mx-auto space-y-5 pb-safe">
         {/* Progress Indicator */}
-        <div className="flex items-center justify-center gap-2" aria-label={`Langkah ${step + 1} dari ${SLIDES.length}`}>
-          {SLIDES.map((s, idx) => (
+        <div
+          className="flex items-center justify-center gap-2"
+          aria-label={`Langkah ${step + 1} dari ${TOTAL_STEPS}`}
+        >
+          {Array.from({ length: TOTAL_STEPS }).map((_, idx) => (
             <button
-              key={s.id}
+              key={idx}
               type="button"
               onClick={() => setStep(idx)}
               aria-label={`Halaman ${idx + 1}`}
@@ -149,14 +226,19 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({ onComplete }
           ))}
         </div>
 
-        {isLast ? (
-          <PrimaryButton fullWidth size="lg" onClick={onComplete}>
-            <Check className="w-4 h-4" />
-            Get Started
-          </PrimaryButton>
+        {isNameStep ? (
+          <div className="space-y-2.5">
+            <PrimaryButton type="submit" form="onboarding-nickname-form" fullWidth size="lg">
+              <Check className="w-4 h-4" />
+              Simpan
+            </PrimaryButton>
+            <SecondaryButton type="button" fullWidth size="lg" onClick={handleSkipNickname}>
+              Lewati
+            </SecondaryButton>
+          </div>
         ) : (
           <PrimaryButton fullWidth size="lg" onClick={() => setStep((s) => s + 1)}>
-            Next
+            Lanjut
             <ArrowRight className="w-4 h-4" />
           </PrimaryButton>
         )}

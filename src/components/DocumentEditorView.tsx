@@ -45,6 +45,7 @@ import {
 import {
   createDefaultPageSettings,
   DEFAULT_ADJUSTMENTS,
+  detectPaperSize,
   FULL_FRAME_CORNERS,
   type CornerPoints,
   type DocumentPage,
@@ -865,6 +866,19 @@ export const DocumentEditorView: React.FC<DocumentEditorViewProps> = ({
               Edit Halaman
             </span>
           )}
+          {(() => {
+            const paperLabel =
+              currentDraft.detectedPaperSize ||
+              detectPaperSize(currentDraft.width, currentDraft.height);
+            return paperLabel ? (
+              <span
+                title="Perkiraan ukuran kertas dari rasio sisi hasil crop"
+                className="hidden md:inline-flex items-center rounded-lg bg-[#EAF3FF] px-2.5 py-1 text-[11px] font-semibold text-[#287FF5] whitespace-nowrap shrink-0"
+              >
+                {paperLabel}
+              </span>
+            ) : null;
+          })()}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">

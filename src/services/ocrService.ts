@@ -3,6 +3,7 @@ import type {
   OcrEnginePreference,
   PageOcrResult,
 } from '../types/document';
+import type { EntitlementSnapshot, MonetizedFeatureKey } from '../types/monetization';
 import { resolveApiUrl } from './apiConfig';
 import { buildApiSecurityHeaders } from './integrityBridge';
 import {
@@ -48,6 +49,28 @@ class NonRetryableApiError extends Error {
     super(message);
     this.name = 'NonRetryableApiError';
   }
+}
+
+export class FeatureQuotaExceededError extends NonRetryableApiError {
+  readonly feature?: MonetizedFeatureKey;
+  readonly entitlement?: EntitlementSnapshot;
+
+  constructor(
+    message: string,
+    options?: { feature?: MonetizedFeatureKey; entitlement?: EntitlementSnapshot }
+  ) {
+    super(message);
+    this.name = 'FeatureQuotaExceededError';
+    this.feature = options?.feature;
+    this.entitlement = options?.entitlement;
+  }
+}
+
+export function isFeatureQuotaExceededError(err: unknown): err is FeatureQuotaExceededError {
+  return (
+    err instanceof FeatureQuotaExceededError ||
+    (err instanceof Error && err.name === 'FeatureQuotaExceededError')
+  );
 }
 
 export function extractBase64Payload(dataUrl: string): { base64: string; mimeType: string } {
@@ -175,6 +198,8 @@ async function fetchJsonWithRetry<T>(
       const payload = (await response.json().catch(() => ({}))) as {
         error?: string;
         code?: string;
+        feature?: MonetizedFeatureKey;
+        entitlement?: EntitlementSnapshot;
       } & T;
 
       if (!response.ok) {
@@ -190,6 +215,12 @@ async function fetchJsonWithRetry<T>(
             : response.status === 429
               ? 'Batas permintaan AI OCR tercapai. Tunggu sebentar lalu coba lagi.'
               : `Permintaan AI gagal dengan kode status ${response.status}.`);
+        if (response.status === 429 && payload.code === 'FEATURE_DAILY_QUOTA_EXCEEDED') {
+          throw new FeatureQuotaExceededError(msg, {
+            feature: payload.feature,
+            entitlement: payload.entitlement,
+          });
+        }
         const isQuotaOrRateBlocked =
           response.status === 429 &&
           typeof payload.code === 'string' &&

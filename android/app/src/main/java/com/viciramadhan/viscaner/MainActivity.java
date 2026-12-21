@@ -11,6 +11,7 @@ import com.viciramadhan.viscaner.ocr.MlKitTextRecognitionPlugin;
 import com.viciramadhan.viscaner.picker.PhotoPickerPlugin;
 import com.viciramadhan.viscaner.restoration.OnnxDocumentRestorationPlugin;
 import com.viciramadhan.viscaner.scanner.MlKitDocumentScannerPlugin;
+import com.viciramadhan.viscaner.share.ViscanSharePlugin;
 
 public class MainActivity extends BridgeActivity {
     @Override
@@ -23,6 +24,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(PhotoPickerPlugin.class);
         registerPlugin(PlayBillingPlugin.class);
         registerPlugin(PlayIntegrityPlugin.class);
+        registerPlugin(ViscanSharePlugin.class);
         super.onCreate(savedInstanceState);
 
         if (this.bridge != null && this.bridge.getWebView() != null) {

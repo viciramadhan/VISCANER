@@ -6,10 +6,35 @@ import {
   normalizeDocumentRecord,
   validateBackupJson,
 } from '../services/dbService';
-import type { ScannedDocument } from '../types/document';
+import {
+  DEFAULT_DISPLAY_NAME,
+  getDisplayNameOrDefault,
+  getUserAvatarInitials,
+  isCustomUserDisplayName,
+  type ScannedDocument,
+} from '../types/document';
 import { formatBytes, groupDocumentsByDate } from '../utils/formatters';
 
 describe('Storage Engine Helpers & Formatters', () => {
+  it('defaults display name to Sobat VISCANER, migrates Pengguna Lokal, and only shows initials for custom names', () => {
+    expect(DEFAULT_DISPLAY_NAME).toBe('Sobat VISCANER');
+    expect(getDisplayNameOrDefault('')).toBe('Sobat VISCANER');
+    expect(getDisplayNameOrDefault('Pengguna Lokal')).toBe('Sobat VISCANER');
+    expect(getDisplayNameOrDefault('Sobat VISCANER')).toBe('Sobat VISCANER');
+    expect(getDisplayNameOrDefault('  Budi  ')).toBe('Budi');
+
+    expect(isCustomUserDisplayName('Pengguna Lokal')).toBe(false);
+    expect(isCustomUserDisplayName('Sobat VISCANER')).toBe(false);
+    expect(isCustomUserDisplayName('Budi')).toBe(true);
+
+    // No "SV" or "PL" initials for default name — UI renders person icon instead
+    expect(getUserAvatarInitials('')).toBeNull();
+    expect(getUserAvatarInitials('Pengguna Lokal')).toBeNull();
+    expect(getUserAvatarInitials('Sobat VISCANER')).toBeNull();
+    expect(getUserAvatarInitials('Budi')).toBe('B');
+    expect(getUserAvatarInitials('Budi Santoso')).toBe('BS');
+  });
+
   it('computes deterministic fingerprints for identical images and differs for distinct inputs', () => {
     const a = 'data:image/jpeg;base64,' + 'A'.repeat(250);
     const b = 'data:image/jpeg;base64,' + 'A'.repeat(250);

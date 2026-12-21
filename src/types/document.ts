@@ -568,6 +568,7 @@ export interface DraftCapturePage {
   settings?: Partial<PageEditSettings>;
   captureSource?: 'mlkit' | 'camerax' | 'web-camera' | 'native-camera' | 'gallery';
   perspectiveAlreadyCorrected?: boolean;
+  detectedPaperSize?: string;
 }
 
 export const DEFAULT_CORNERS: CornerPoints = {
@@ -608,3 +609,64 @@ export function createDefaultPageSettings(
     adjustments: { ...DEFAULT_ADJUSTMENTS },
   };
 }
+
+export function detectPaperSize(width: number, height: number): string {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return 'Ukuran bebas';
+  }
+  const ratio = Math.max(width, height) / Math.min(width, height);
+  const sizes = [
+    ['Letter', 1.294],
+    ['A4/A5', 1.414],
+    ['F4/Folio', 1.535],
+    ['KTP/Kartu', 1.586],
+    ['Legal', 1.647],
+  ] as const;
+  const [name, r] = sizes.reduce((a, b) =>
+    Math.abs(b[1] - ratio) < Math.abs(a[1] - ratio) ? b : a
+  );
+  return Math.abs(r - ratio) / r < 0.016 ? name : 'Ukuran bebas';
+}
+
+export const DEFAULT_DISPLAY_NAME = 'Sobat VISCANER';
+export const LEGACY_DEFAULT_DISPLAY_NAME = 'Pengguna Lokal';
+
+export function isCustomUserDisplayName(name?: string | null): boolean {
+  const trimmed = (name ?? '').trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower !== DEFAULT_DISPLAY_NAME.toLowerCase() &&
+    lower !== LEGACY_DEFAULT_DISPLAY_NAME.toLowerCase()
+  );
+}
+
+export function getDisplayNameOrDefault(name?: string | null): string {
+  const trimmed = (name ?? '').trim();
+  if (!isCustomUserDisplayName(trimmed)) {
+    return DEFAULT_DISPLAY_NAME;
+  }
+  return trimmed.slice(0, 40);
+}
+
+/**
+ * Returns 1-2 uppercase initials ONLY when the user has set a personal nickname.
+ * Returns null for default "Sobat VISCANER" (so UI renders a friendly icon/logo instead of "SV").
+ */
+export function getUserAvatarInitials(name?: string | null): string | null {
+  if (!isCustomUserDisplayName(name)) {
+    return null;
+  }
+  const parts = (name ?? '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  const initials = parts
+    .slice(0, 2)
+    .map((part) => Array.from(part)[0]?.toUpperCase() ?? '')
+    .join('');
+  return initials || null;
+}
+
+

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
@@ -9,12 +10,14 @@ import {
   resolveProductionDistDir,
   resolveServerPort,
   sanitizeLogError,
+  type CreateAppOptions,
 } from '../../server';
 import {
   InMemoryTransactionalFirestoreClient,
   resolveStorageBackendFromEnv,
 } from '../server/firestoreClient';
 import { PlayBillingVerifier, type GooglePlaySubscriptionV2Payload } from '../server/billingVerifier';
+import type { AdMobSsvKeyFetcher } from '../server/adMobSsvVerifier';
 import {
   computeCanonicalRequestHash,
   type PlayIntegrityDecoderFn,
@@ -80,6 +83,23 @@ afterEach(async () => {
   }
 });
 
+function createCloudRunSsvKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+  });
+  const keyId = 3335741209;
+  const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const keyFetcher: AdMobSsvKeyFetcher = async () => ({ keys: [{ keyId, pem }] });
+  const signQuery = (unsignedQuery: string): string => {
+    const signer = crypto.createSign('SHA256');
+    signer.update(Buffer.from(unsignedQuery, 'utf8'));
+    signer.end();
+    const sig = signer.sign(privateKey).toString('base64url');
+    return `${unsignedQuery}&signature=${encodeURIComponent(sig)}&key_id=${keyId}`;
+  };
+  return { keyId, keyFetcher, signQuery };
+}
+
 async function startCloudRunInstance(options: {
   firestoreClient: InMemoryTransactionalFirestoreClient;
   verifierFn?: (input: {
@@ -93,6 +113,8 @@ async function startCloudRunInstance(options: {
   initialNowMs?: number;
   playIntegrityPolicy?: PlayIntegrityPolicy;
   playIntegrityDecoder?: PlayIntegrityDecoderFn;
+  adMobSsvKeyFetcher?: AdMobSsvKeyFetcher;
+  testAiHandlers?: CreateAppOptions['testAiHandlers'];
 }): Promise<CloudRunInstanceHandle> {
   let nowMs = options.initialNowMs ?? Date.now();
   const acknowledgeCalls: string[] = [];
@@ -115,6 +137,7 @@ async function startCloudRunInstance(options: {
         return true;
       },
       nowFn: () => nowMs,
+      adMobSsvKeyFetcher: options.adMobSsvKeyFetcher,
     },
     playIntegrity: options.playIntegrityPolicy
       ? {
@@ -123,6 +146,7 @@ async function startCloudRunInstance(options: {
           decoderFn: options.playIntegrityDecoder,
         }
       : { policy: 'optional' },
+    testAiHandlers: options.testAiHandlers,
   });
 
   const server = http.createServer(app);
@@ -577,61 +601,68 @@ describe('WP-09 — Google Cloud Run Deployment Readiness', () => {
 
       expect(allowed).toHaveLength(2);
       expect(blocked).toHaveLength(8);
-      const reservationIds = new Set(allowed.map((r) => r.body.reservationId));
-      expect(reservationIds.size).toBe(2);
+      // reservationId is intentionally kept server-internal and never leaked to clients
+      for (const item of allowed) {
+        expect(item.body.reservationId).toBeUndefined();
+      }
     });
 
-    it('enforces single-use reservationId on quota refund and blocks replays or forged refunds', async () => {
+    it('permanently disables client-side quota refunds and handles auto-refund strictly inside server AI endpoints across Cloud Run instances', async () => {
       const sharedDb = new InMemoryTransactionalFirestoreClient();
-      const instanceA = await startCloudRunInstance({ firestoreClient: sharedDb });
-      const instanceB = await startCloudRunInstance({ firestoreClient: sharedDb });
+      let failTranslate = true;
+      const translateHandler = async () => {
+        if (failTranslate) {
+          throw new Error('Simulated upstream Gemini error');
+        }
+        return {
+          sourceLanguage: 'English',
+          targetLanguage: 'Indonesia',
+          originalText: 'Hi',
+          translatedText: 'Hai',
+        };
+      };
+      const instanceA = await startCloudRunInstance({
+        firestoreClient: sharedDb,
+        testAiHandlers: { translate: translateHandler },
+      });
+      const instanceB = await startCloudRunInstance({
+        firestoreClient: sharedDb,
+        testAiHandlers: { translate: translateHandler },
+      });
 
       const installId = 'dev_refund_guard_001';
 
-      // 1. Consume 1 unit on Instance A
-      const consumeRes = await fetch(`${instanceA.baseUrl}/api/billing/quota/consume`, {
+      // 1. Upstream AI failure on Instance A -> HTTP 502 AND server auto-refunds quota cleanly on Firestore
+      failTranslate = true;
+      const failRes = await fetch(`${instanceA.baseUrl}/api/translate-document`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-viscaner-install-id': installId,
         },
-        body: JSON.stringify({ feature: 'ai_translate', action: 'consume' }),
+        body: JSON.stringify({ text: 'Hello', targetLanguage: 'Indonesia' }),
       });
-      expect(consumeRes.status).toBe(200);
-      const consumeBody = await consumeRes.json();
-      expect(consumeBody.quota.usedToday).toBe(1);
-      expect(consumeBody.reservationId).toMatch(/^rsv_[a-f0-9]{24}$/);
+      expect(failRes.status).toBeGreaterThanOrEqual(500);
 
-      // 2. Missing reservationId -> rejected with 400
-      const missingRes = await fetch(`${instanceA.baseUrl}/api/billing/quota/consume`, {
+      const statusAfterFail = await fetch(`${instanceB.baseUrl}/api/billing/status`, {
+        headers: { 'x-viscaner-install-id': installId },
+      });
+      expect((await statusAfterFail.json()).entitlement.quotas.ai_translate.usedToday).toBe(0);
+
+      // 2. Successful AI call on Instance A -> consumes 1 unit permanently on Firestore
+      failTranslate = false;
+      const okRes = await fetch(`${instanceA.baseUrl}/api/translate-document`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-viscaner-install-id': installId,
         },
-        body: JSON.stringify({ feature: 'ai_translate', action: 'refund' }),
+        body: JSON.stringify({ text: 'Hello', targetLanguage: 'Indonesia' }),
       });
-      expect(missingRes.status).toBe(400);
-      expect((await missingRes.json()).code).toBe('INVALID_RESERVATION');
+      expect(okRes.status).toBe(200);
 
-      // 3. Cross-device refund attempt -> rejected with 400
-      const wrongDeviceRes = await fetch(`${instanceB.baseUrl}/api/billing/quota/consume`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-viscaner-install-id': 'dev_attacker_0099',
-        },
-        body: JSON.stringify({
-          feature: 'ai_translate',
-          action: 'refund',
-          reservationId: consumeBody.reservationId,
-        }),
-      });
-      expect(wrongDeviceRes.status).toBe(400);
-      expect((await wrongDeviceRes.json()).code).toBe('INVALID_RESERVATION');
-
-      // 4. Valid refund on Instance B -> succeeds once and restores quota
-      const refundRes = await fetch(`${instanceB.baseUrl}/api/billing/quota/consume`, {
+      // 3. Client attempting action='refund' on Instance B -> rejected with 403 CLIENT_REFUND_DISABLED
+      const clientRefundRes = await fetch(`${instanceB.baseUrl}/api/billing/quota/consume`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -640,63 +671,87 @@ describe('WP-09 — Google Cloud Run Deployment Readiness', () => {
         body: JSON.stringify({
           feature: 'ai_translate',
           action: 'refund',
-          reservationId: consumeBody.reservationId,
+          reservationId: 'rsv_abcdef0123456789abcdef01',
         }),
       });
-      expect(refundRes.status).toBe(200);
-      const refundBody = await refundRes.json();
-      expect(refundBody.refunded).toBe(true);
-      expect(refundBody.quota.usedToday).toBe(0);
+      expect(clientRefundRes.status).toBe(403);
+      expect((await clientRefundRes.json()).code).toBe('CLIENT_REFUND_DISABLED');
 
-      // 5. Replay same reservationId on Instance A -> rejected with 400 ALREADY_REFUNDED
-      const replayRes = await fetch(`${instanceA.baseUrl}/api/billing/quota/consume`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-viscaner-install-id': installId,
-        },
-        body: JSON.stringify({
-          feature: 'ai_translate',
-          action: 'refund',
-          reservationId: consumeBody.reservationId,
-        }),
+      // 4. Quota remains consumed (usedToday === 1)
+      const statusAfterRefundAttempt = await fetch(`${instanceA.baseUrl}/api/billing/status`, {
+        headers: { 'x-viscaner-install-id': installId },
       });
-      expect(replayRes.status).toBe(400);
-      expect((await replayRes.json()).code).toBe('ALREADY_REFUNDED');
+      expect((await statusAfterRefundAttempt.json()).entitlement.quotas.ai_translate.usedToday).toBe(
+        1
+      );
     });
 
-    it('blocks duplicate rewarded-ad credit claims across separate Cloud Run instances', async () => {
+    it('verifies cryptographic AdMob SSV callbacks and blocks duplicate transaction claims across separate Cloud Run instances', async () => {
       const sharedDb = new InMemoryTransactionalFirestoreClient();
-      const instanceA = await startCloudRunInstance({ firestoreClient: sharedDb });
-      const instanceB = await startCloudRunInstance({ firestoreClient: sharedDb });
+      const ssv = createCloudRunSsvKeyPair();
+      const instanceA = await startCloudRunInstance({
+        firestoreClient: sharedDb,
+        adMobSsvKeyFetcher: ssv.keyFetcher,
+      });
+      const instanceB = await startCloudRunInstance({
+        firestoreClient: sharedDb,
+        adMobSsvKeyFetcher: ssv.keyFetcher,
+      });
 
-      const payload = {
-        feature: 'ai_translate',
-        rewardNonce: 'reward-nonce-cross-instance-001',
-        rewardVerified: true,
-      };
+      const installId = 'dev_reward_0001';
+      const nonce = 'reward-nonce-cross-instance-001';
 
-      const first = await fetch(`${instanceA.baseUrl}/api/billing/reward`, {
+      // 1. Direct client POST /api/billing/reward before AdMob SSV -> rejected with 403 REWARD_SSV_REQUIRED
+      const unverified = await fetch(`${instanceA.baseUrl}/api/billing/reward`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-viscaner-install-id': 'dev_reward_0001',
+          'x-viscaner-install-id': installId,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          feature: 'ai_translate',
+          rewardNonce: nonce,
+          rewardVerified: true,
+        }),
       });
-      expect(first.status).toBe(200);
-      expect((await first.json()).granted).toBe(true);
+      expect(unverified.status).toBe(403);
+      expect((await unverified.json()).code).toBe('REWARD_SSV_REQUIRED');
 
-      const second = await fetch(`${instanceB.baseUrl}/api/billing/reward`, {
+      // 2. Cryptographically signed Google AdMob SSV callback on Instance A -> credits +1 on Firestore
+      const unsigned = [
+        'ad_network=5450213213286189855',
+        `custom_data=${encodeURIComponent(JSON.stringify({ feature: 'ai_translate', nonce }))}`,
+        'reward_amount=1',
+        'reward_item=quota_credit',
+        'transaction_id=tx-cross-instance-001',
+        `user_id=${encodeURIComponent(installId)}`,
+      ].join('&');
+      const signedQuery = ssv.signQuery(unsigned);
+
+      const firstSsv = await fetch(`${instanceA.baseUrl}/api/billing/admob-ssv?${signedQuery}`);
+      expect(firstSsv.status).toBe(200);
+      expect((await firstSsv.json()).granted).toBe(true);
+
+      // 3. Replaying the exact same signed SSV transaction_id on Instance B -> deduplicated cleanly (granted: false, no double credit)
+      const replaySsv = await fetch(`${instanceB.baseUrl}/api/billing/admob-ssv?${signedQuery}`);
+      expect(replaySsv.status).toBe(200);
+      const replayBody = await replaySsv.json();
+      expect(replayBody.granted).toBe(false);
+      expect(replayBody.code).toBe('DUPLICATE_REWARD_NONCE');
+
+      // 4. Client confirms SSV-verified reward via POST /api/billing/reward on Instance B -> succeeds & sees exact +1 bonus
+      const confirmRes = await fetch(`${instanceB.baseUrl}/api/billing/reward`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-viscaner-install-id': 'dev_reward_0001',
+          'x-viscaner-install-id': installId,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ feature: 'ai_translate', rewardNonce: nonce }),
       });
-      expect(second.status).toBe(400);
-      expect((await second.json()).code).toBe('DUPLICATE_REWARD_NONCE');
+      expect(confirmRes.status).toBe(200);
+      const confirmBody = await confirmRes.json();
+      expect(confirmBody.granted).toBe(true);
+      expect(confirmBody.entitlement.quotas.ai_translate.rewardBonusCredits).toBe(1);
     });
 
     it('blocks Play Integrity replay nonces across separate Cloud Run instances via Firestore', async () => {
